@@ -263,6 +263,17 @@ def build(output, packages, fingerprint, gpg='gpg', previous=(), limit=SITE_LIMI
     return receipt
 
 
+def require_current_signature(status, fingerprint):
+    records = [line.split() for line in status.splitlines() if line.startswith('[GNUPG:] ')]
+    fingerprint = fingerprint.upper()
+    require(any(row[1:3] == ['VALIDSIG', fingerprint] for row in records)
+            and any(len(row) > 2 and row[1] == 'GOODSIG' and row[2] in (fingerprint[-16:], fingerprint)
+                    for row in records)
+            and not any(len(row) > 1 and row[1] in {'EXPKEYSIG', 'EXPSIG', 'REVKEYSIG', 'BADSIG', 'ERRSIG'}
+                        for row in records),
+            'Release signature requires a current, valid signature from the trusted key')
+
+
 def verify_signature(dist, public_key, fingerprint, gpg):
     require(re.fullmatch(r'[A-Fa-f0-9]{40,64}', fingerprint), 'Full trusted fingerprint required')
     with tempfile.TemporaryDirectory(prefix='trac-apt-v-', dir='/tmp') as temporary:
@@ -273,9 +284,9 @@ def verify_signature(dist, public_key, fingerprint, gpg):
         require(f':{fingerprint.upper()}:' in keys, 'Trusted public-key fingerprint differs')
         status = run([*base, '--status-fd', '1', '--verify', dist / 'Release.gpg',
                       dist / 'Release'], stderr=subprocess.PIPE).decode()
-        require('VALIDSIG ' + fingerprint.upper() + ' ' in status, 'Release signature does not match trusted key')
+        require_current_signature(status, fingerprint)
         status = run([*base, '--status-fd', '1', '--verify', dist / 'InRelease'], stderr=subprocess.PIPE).decode()
-        require('VALIDSIG ' + fingerprint.upper() + ' ' in status, 'InRelease signature does not match trusted key')
+        require_current_signature(status, fingerprint)
         clear = run([*base, '--decrypt', dist / 'InRelease'], stderr=subprocess.PIPE)
         require(clear == (dist / 'Release').read_bytes(), 'Inline/detached Release content differs')
     return paragraphs(clear.decode())[0]

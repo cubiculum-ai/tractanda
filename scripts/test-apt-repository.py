@@ -40,6 +40,18 @@ def deb(path, arch, version='0.1.0~poc.16-1', extra_control=()):
 
 
 class ControlArchiveTests(unittest.TestCase):
+    def test_mathematically_valid_signature_still_requires_a_current_key(self):
+        fingerprint = 'AB' * 20
+        signer = fingerprint[-16:]
+        proof = f'[GNUPG:] VALIDSIG {fingerprint} ...\n'
+        good = f'[GNUPG:] GOODSIG {signer} Archive\n'
+        A.require_current_signature(good + proof, fingerprint)
+        for state in ('EXPKEYSIG', 'EXPSIG', 'REVKEYSIG', 'BADSIG', 'ERRSIG'):
+            with self.subTest(state=state), self.assertRaisesRegex(ValueError, 'current'):
+                A.require_current_signature(f'[GNUPG:] {state} {signer} Archive\n' + proof, fingerprint)
+        with self.assertRaisesRegex(ValueError, 'current'):
+            A.require_current_signature('[GNUPG:] GOODSIG 0000000000000000 Other\n' + proof, fingerprint)
+
     def test_only_the_layout_inspector_may_exceed_ordinary_control_limit(self):
         payload = hashlib.shake_256(b'bounded fixture control inspector').digest(5 * 1024**2)
         with tempfile.TemporaryDirectory() as temp:
