@@ -574,6 +574,14 @@ final class DocumentJobCoordinatorTests: XCTestCase {
             try accountedBytes(page, root: root), "Never follow a canonical counterpart symlink")
     }
 
+    private func waitForPublicationSignal(_ signal: DispatchSemaphore) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: signal.wait(timeout: .now() + 30) == .success)
+            }
+        }
+    }
+
     func testFixtureCapacityAccountsForPublicationWhilePlacementIsLocked() async throws {
         let root = try GuardedFixtureDirectory.create(
             prefix: "j", source: "DocumentJobCoordinatorTests", test: name)
@@ -616,7 +624,7 @@ final class DocumentJobCoordinatorTests: XCTestCase {
         }
         let publisher = Task.detached { try content.publishPrepared(prepared) }
         do {
-            guard intended.wait(timeout: .now() + 30) == .success else {
+            guard await waitForPublicationSignal(intended) else {
                 throw TractandaError("testTimeout", "Fixture writer did not reach its locked intent.")
             }
             try Data([1]).write(to: temporary)
@@ -631,7 +639,7 @@ final class DocumentJobCoordinatorTests: XCTestCase {
             XCTAssertEqual(
                 try accountedBytes(temporary, root: root), UInt64(DocumentContentStore.maximumPageBytes))
             releaseIntent.signal()
-            guard renamed.wait(timeout: .now() + 30) == .success else {
+            guard await waitForPublicationSignal(renamed) else {
                 throw TractandaError("testTimeout", "Fixture writer did not reach its locked rename.")
             }
             XCTAssertEqual(try accountedBytes(page, root: root), UInt64(pageBytes))
