@@ -298,7 +298,8 @@ final class PeerSyncSchedulerTests: XCTestCase {
             let owner = currentOwners[index]
             let operations = PersonalPeerOperations(
                 validate: { try await owner.personalPeerValidate($0) },
-                handle: { try await owner.personalPeerRequest($0, request: $1) })
+                handle: { try await owner.personalPeerRequest($0, request: $1) },
+                protocolAllowed: { _, generation, _ in XCTAssertEqual(generation, .rolling) })
             let installed = CurrentSchedulerConnections()
             _ = try await ClientBootstrap(group: group).connectTimeout(.seconds(3))
                 .channelInitializer { channel in

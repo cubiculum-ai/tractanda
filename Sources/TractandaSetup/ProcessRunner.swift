@@ -55,6 +55,11 @@ public struct FoundationProcessRunner: SetupProcessRunning {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        // Service-account helpers use absolute store and executable paths. The
+        // operator can start Setup from a home directory the daemon cannot enter.
+        if executable == "/usr/bin/sudo" && arguments.starts(with: ["-n", "-u"]) {
+            process.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
+        }
         process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"]
             .merging(environment) { _, replacement in replacement }
         process.standardInput = FileHandle.nullDevice

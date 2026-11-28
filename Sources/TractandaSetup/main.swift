@@ -270,6 +270,14 @@ do {
         exit(0)
     }
     let (command, options, dataRoot, indexRoot) = try parse()
+    if let node = options.uuidNode {
+        // Setup issues UUIDv1s for its installation receipt before launching the
+        // service. Use the same explicit issuer for both processes.
+        guard setenv("TRACTANDA_UUID_NODE", node, 1) == 0 else {
+            throw SetupError("Cannot configure the UUID node for Setup.")
+        }
+        _ = try UUIDHardwareNode.current()
+    }
     let base = SetupRoots()
     let roots = SetupRoots(platform: base.platform, data: dataRoot, indexes: indexRoot)
     let waitsForStartup = ["install", "upgrade", "start", "restart"].contains(command)

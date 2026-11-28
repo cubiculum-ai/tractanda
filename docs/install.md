@@ -20,7 +20,7 @@ The account invoking `sudo` becomes the initial admitted user; use `--sample` in
 
 Follow the [signed APT setup](apt.md) to verify the archive key, add the preview source and install `tractanda`. Packages target amd64 and arm64 on Kali Rolling. A clean Debian 13.7 arm64 system can authenticate the repository, but its libraries are too old for the published poc.20-1 package. Use `apt-get -s install tractanda` to check dependencies on another distribution.
 
-If a VM reports `uuidNodeUnavailable` during installation, it has no permanent hardware MAC that Tractanda can discover. Configure its UUID node for that issuer before retrying. The fixed synthetic node in the [build guide](build.md) is for disposable test stores only.
+If a VM reports `uuidNodeUnavailable`, Tractanda could not discover a permanent hardware MAC for the issuer. Set `ISSUER_MAC` to the globally administered unicast hardware address assigned to that issuer. Pass it to package configuration with `sudo env TRACTANDA_UUID_NODE="$ISSUER_MAC" apt install tractanda` and add `--uuid-node "$ISSUER_MAC"` to the Setup command below. The fixed synthetic node in the [build guide](build.md) is for disposable test stores only.
 
 After installing the package, run the following as the local user who should own the sample items. Setup creates the store and starts its service.
 

@@ -141,7 +141,8 @@ final class PersonalEnrollmentRuntimeTests: XCTestCase {
                 validate: { _ in throw PersonalEnrollmentError.invalid() },
                 handle: { _, _ in throw PersonalEnrollmentError.invalid() },
                 enrollmentValidate: { _, purpose in XCTAssertEqual(purpose, .invitation) },
-                enrollmentHandle: { _, _, _ in throw PersonalEnrollmentError.invalid() })
+                enrollmentHandle: { _, _, _ in throw PersonalEnrollmentError.invalid() },
+                protocolAllowed: { _, generation, _ in XCTAssertEqual(generation, .rolling) })
             let pairing = try PeerPairing(enrollment: remote)
             _ = try await ClientBootstrap(group: group).channelInitializer { channel in
                 PersonalPeerConnection.install(on: channel, pairing: pairing, operations: ops)
@@ -221,7 +222,8 @@ final class PersonalEnrollmentRuntimeTests: XCTestCase {
                         try Task.checkCancellation()
                     }
                     return Data("{\"staged\":true}".utf8)
-                })
+                },
+                protocolAllowed: { _, generation, _ in XCTAssertEqual(generation, .rolling) })
             _ = try await ClientBootstrap(group: group).channelInitializer { channel in
                 PersonalPeerConnection.install(on: channel, pairing: pairing, operations: ops).map {
                     clients.add($0)
@@ -309,7 +311,9 @@ final class PersonalEnrollmentRuntimeTests: XCTestCase {
             defer { try? await listener.close().get() }
             let clients = Connections()
             let pairing = try PeerPairing(credential: remote)
-            let ops = PersonalPeerOperations(validate: { _ in }, handle: { _, _ in Data("{}".utf8) })
+            let ops = PersonalPeerOperations(
+                validate: { _ in }, handle: { _, _ in Data("{}".utf8) },
+                protocolAllowed: { _, generation, _ in XCTAssertEqual(generation, .rolling) })
             _ = try await ClientBootstrap(group: group).channelInitializer { channel in
                 PersonalPeerConnection.install(on: channel, pairing: pairing, operations: ops).map {
                     clients.add($0)

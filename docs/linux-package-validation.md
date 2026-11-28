@@ -4,6 +4,13 @@
 
 Actual package results belong to the exact artifact-bound receipts from each native guest run. This validator requires complete packages, admitted Linux runtime/model identities and suitable native guests. Its small synthetic metadata and command fixtures verify the harness; package, readiness and installer acceptance require execution in the isolated native guest.
 
+For a fresh-install check, start Setup from the operator’s private home directory.
+On a disposable VM that needs an explicit UUID node, supply the node to package
+configuration and pass `--uuid-node` to Setup with `TRACTANDA_UUID_NODE` unset
+in the Setup process. Verify that the admitted owner can save an item and find
+its exact ID by literal search. Restart the managed service and read back the
+same revision and body.
+
 ## One owned command after the artifact/resource gate
 
 From the same reviewed source snapshot, copy this script and mount/copy the already approved package files and D3 receipts read-only into the guest. Select one native architecture per invocation. The external controller owns native-host architecture proof, pinned guest image/identity, actual backing-filesystem capacity, memory/CPU limits, and the exact owner/child PID and exit record. Guest virtual free space alone is insufficient. Reuse the existing native-guest controller pattern; this validator does not create another controller framework. Elapsed-time limits remain available for finite CI runs, but a healthy local lifecycle run can opt out of elapsed-time deadlines.
