@@ -29,6 +29,8 @@ class PagesTests(unittest.TestCase):
         with tarfile.open(target, 'w:gz') as stream:
             raw = b'pinned public key'; info = tarfile.TarInfo(name); info.size = len(raw)
             stream.addfile(info, io.BytesIO(raw))
+            dist = tarfile.TarInfo('apt/dists/preview'); dist.type = tarfile.DIRTYPE
+            stream.addfile(dist)
         (self.root / 'SHA256SUMS').write_text(hashlib.sha256(target.read_bytes()).hexdigest() + '  apt-site.tar.gz\n')
 
     def tool_run(self, args, **kwargs):
@@ -46,7 +48,8 @@ class PagesTests(unittest.TestCase):
         self.assertEqual((output / 'index.html').read_text(), 'docs/index.html')
         self.assertEqual((output / 'apt/tractanda-archive-keyring.asc').read_bytes(), b'pinned public key')
         self.assertEqual(result['release'], 'v0.1.0-poc.16')
-        verify.assert_called_once_with(output / 'apt', self.root / 'docs/apt/tractanda-archive-keyring.asc', 'A' * 40)
+        verify.assert_called_once_with(output / 'apt', self.root / 'docs/apt/tractanda-archive-keyring.asc', 'A' * 40,
+                                       for_retention=False, refreshed_metadata=None)
 
     def test_checksum_traversal_and_missing_release_fail(self):
         for defect in ('checksum', 'traversal', 'missing'):
@@ -73,10 +76,36 @@ class PagesTests(unittest.TestCase):
         self.archive(); key = self.root / 'old-public.asc'; key.write_bytes(b'pinned public key')
         with patch.object(P, 'ROOT', self.root), patch.object(P.apt, 'run', side_effect=self.tool_run), \
                 patch.object(P.apt, 'verify', return_value={'verified': True}) as verify:
-            P.assemble(self.root / 'rotation', 'owner/repo', public_key=key, trusted_fingerprint='B' * 40)
-            verify.assert_called_once_with(self.root / 'rotation/apt', key, 'B' * 40)
+            P.assemble(self.root / 'rotation', 'owner/repo', public_key=key, trusted_fingerprint='B' * 40, for_retention=True)
+            verify.assert_called_once_with(self.root / 'rotation/apt', key, 'B' * 40,
+                                           for_retention=True, refreshed_metadata=None)
             with self.assertRaisesRegex(ValueError, 'are a pair'):
                 P.assemble(self.root / 'unpaired', 'owner/repo', public_key=key)
+
+    def test_pages_uses_refresh_only_for_the_selected_release_tag(self):
+        overlay = self.root / 'docs/apt/refresh/v0.1.0-poc.16'
+        overlay.mkdir(parents=True)
+        for name in P.apt.SIGNED_METADATA:
+            (overlay / name).write_text(name)
+        self.archive()
+        archive_digest = P.apt.sha(self.root / 'apt-site.tar.gz')
+        output = self.root / 'with-refresh'
+        with patch.object(P, 'ROOT', self.root), patch.object(P.apt, 'run', side_effect=self.tool_run), \
+                patch.object(P.apt, 'verify', return_value={'verified': True}) as verify:
+            P.assemble(output, 'owner/repo')
+            verify.assert_called_once_with(output / 'apt', self.root / 'docs/apt/tractanda-archive-keyring.asc', 'A' * 40,
+                                           for_retention=False, refreshed_metadata=overlay)
+            for name in P.apt.SIGNED_METADATA:
+                self.assertEqual((output / 'apt/dists/preview' / name).read_text(), name)
+            verify.reset_mock()
+            output = self.root / 'retention'
+            P.assemble(output, 'owner/repo', for_retention=True)
+            self.assertIsNone(verify.call_args.kwargs['refreshed_metadata'])
+            self.assertFalse((output / 'apt/dists/preview/InRelease').exists())
+            overlay.rename(overlay.with_name('v0.1.0-poc.15'))
+            P.assemble(self.root / 'unmatched-tag', 'owner/repo')
+            self.assertIsNone(verify.call_args.kwargs['refreshed_metadata'])
+        self.assertEqual(P.apt.sha(self.root / 'apt-site.tar.gz'), archive_digest)
 
 
 if __name__ == '__main__': unittest.main(verbosity=2)

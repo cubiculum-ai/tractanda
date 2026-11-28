@@ -22,6 +22,7 @@ import tempfile
 import tarfile
 
 ARCHES = ('amd64', 'arm64')
+SIGNED_METADATA = ('Release', 'InRelease', 'Release.gpg')
 SITE_LIMIT = 950 * 1024**2  # Includes manual, signatures and metadata below Pages' 1 GB cap.
 CONTROL_METADATA_LIMIT = 4 * 1024**2
 CONTROL_INSPECTOR_LIMIT = 128 * 1024**2
@@ -184,8 +185,27 @@ def package(path):
     return path, fields, 'pool/main/t/tractanda/' + name
 
 
-def build(output, packages, fingerprint, gpg='gpg', previous=(), limit=SITE_LIMIT):
+def validity_fields(valid_until_days):
+    stamp = datetime.now(timezone.utc)
+    fields = f'Date: {email.utils.format_datetime(stamp, usegmt=True)}\n'
+    if valid_until_days is not None:
+        require(type(valid_until_days) is int and 0 < valid_until_days <= (datetime.max.replace(tzinfo=timezone.utc) - stamp).days,
+                'Validity period must be a positive, representable number of days')
+        expires = stamp + timedelta(days=valid_until_days)
+        fields += f'Valid-Until: {email.utils.format_datetime(expires, usegmt=True)}\n'
+    return fields
+
+
+def sign_metadata(dist, release, fingerprint, gpg):
+    (dist / 'Release').write_text(release)
+    for mode, destination in (('--clearsign', 'InRelease'), ('--detach-sign', 'Release.gpg')):
+        run([gpg, '--batch', '--yes', '--local-user', fingerprint, '--digest-algo', 'SHA256',
+             '--output', dist / destination, mode, dist / 'Release'])
+
+
+def build(output, packages, fingerprint, gpg='gpg', previous=(), limit=SITE_LIMIT, *, valid_until_days=None):
     require(re.fullmatch(r'[A-Fa-f0-9]{40,64}', fingerprint), 'Full signing-key fingerprint required')
+    dates = validity_fields(valid_until_days)
     output = Path(output)
     require(not output.exists(), 'Build into a new directory; publish as one complete site')
     current = [package(p) for p in packages]
@@ -231,17 +251,11 @@ def build(output, packages, fingerprint, gpg='gpg', previous=(), limit=SITE_LIMI
             hashed.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, hashed)
             metadata.append(path)
-    stamp = datetime.now(timezone.utc)
     release = ('Origin: Tractanda\nLabel: Tractanda preview\nSuite: preview\nCodename: preview\n'
                'Architectures: amd64 arm64\nComponents: main\nAcquire-By-Hash: yes\n'
-               'Description: Signed Tractanda preview packages\n'
-               f'Date: {email.utils.format_datetime(stamp, usegmt=True)}\n'
-               f'Valid-Until: {email.utils.format_datetime(stamp + timedelta(days=90), usegmt=True)}\nSHA256:\n')
+               'Description: Signed Tractanda preview packages\n' + dates + 'SHA256:\n')
     release += ''.join(f' {sha(p)} {p.stat().st_size:16d} {p.relative_to(dist).as_posix()}\n' for p in metadata)
-    (dist / 'Release').write_text(release)
-    for mode, destination in (('--clearsign', 'InRelease'), ('--detach-sign', 'Release.gpg')):
-        run([gpg, '--batch', '--yes', '--local-user', fingerprint, '--digest-algo', 'SHA256',
-             '--output', dist / destination, mode, dist / 'Release'])
+    sign_metadata(dist, release, fingerprint, gpg)
     receipt = verify(output, output / 'tractanda-archive-keyring.asc', fingerprint, gpg=gpg)
     receipt.update(retainedPrevious=retained, bytes=sum(p.stat().st_size for p in output.rglob('*') if p.is_file()))
     require(receipt['bytes'] < limit, 'Complete site exceeds capacity')
@@ -249,8 +263,7 @@ def build(output, packages, fingerprint, gpg='gpg', previous=(), limit=SITE_LIMI
     return receipt
 
 
-def verify(root, public_key, fingerprint, gpg='gpg'):
-    root = Path(root)
+def verify_signature(dist, public_key, fingerprint, gpg):
     require(re.fullmatch(r'[A-Fa-f0-9]{40,64}', fingerprint), 'Full trusted fingerprint required')
     with tempfile.TemporaryDirectory(prefix='trac-apt-v-', dir='/tmp') as temporary:
         os.chmod(temporary, 0o700)
@@ -258,15 +271,33 @@ def verify(root, public_key, fingerprint, gpg='gpg'):
         run([*base, '--import', public_key], stderr=subprocess.PIPE)
         keys = run([*base, '--with-colons', '--fingerprint']).decode()
         require(f':{fingerprint.upper()}:' in keys, 'Trusted public-key fingerprint differs')
-        status = run([*base, '--status-fd', '1', '--verify', root / 'dists/preview/Release.gpg',
-                      root / 'dists/preview/Release'], stderr=subprocess.PIPE).decode()
+        status = run([*base, '--status-fd', '1', '--verify', dist / 'Release.gpg',
+                      dist / 'Release'], stderr=subprocess.PIPE).decode()
         require('VALIDSIG ' + fingerprint.upper() + ' ' in status, 'Release signature does not match trusted key')
-        clear = run([*base, '--decrypt', root / 'dists/preview/InRelease'], stderr=subprocess.PIPE)
-        require(clear == (root / 'dists/preview/Release').read_bytes(), 'Inline/detached Release content differs')
-    release = paragraphs((root / 'dists/preview/Release').read_text())[0]
-    require(release.get('Architectures') == 'amd64 arm64' and release.get('Acquire-By-Hash') == 'yes', 'Release architecture/by-hash contract differs')
-    require(email.utils.parsedate_to_datetime(release['Valid-Until']) > datetime.now(timezone.utc), 'Expired repository metadata')
+        status = run([*base, '--status-fd', '1', '--verify', dist / 'InRelease'], stderr=subprocess.PIPE).decode()
+        require('VALIDSIG ' + fingerprint.upper() + ' ' in status, 'InRelease signature does not match trusted key')
+        clear = run([*base, '--decrypt', dist / 'InRelease'], stderr=subprocess.PIPE)
+        require(clear == (dist / 'Release').read_bytes(), 'Inline/detached Release content differs')
+    return paragraphs(clear.decode())[0]
+
+
+def verify(root, public_key, fingerprint, gpg='gpg', *, for_retention=False, refreshed_metadata=None):
+    root = Path(root)
     dist = root / 'dists/preview'
+    release = verify_signature(dist, public_key, fingerprint, gpg)
+    if refreshed_metadata is not None:
+        refreshed = verify_signature(Path(refreshed_metadata), public_key, fingerprint, gpg)
+        require({k: v for k, v in release.items() if k not in ('Date', 'Valid-Until')}
+                == {k: v for k, v in refreshed.items() if k not in ('Date', 'Valid-Until')},
+                'Refreshed metadata may only change Date and Valid-Until')
+        require(email.utils.parsedate_to_datetime(refreshed['Date']) > email.utils.parsedate_to_datetime(release['Date']),
+                'Refreshed metadata requires a newer Date')
+        release = refreshed
+    require(release.get('Architectures') == 'amd64 arm64' and release.get('Acquire-By-Hash') == 'yes', 'Release architecture/by-hash contract differs')
+    if 'Valid-Until' in release:
+        expires = email.utils.parsedate_to_datetime(release['Valid-Until'])
+        require(expires.tzinfo is not None, 'Repository expiration requires a time zone')
+        require(for_retention or expires > datetime.now(timezone.utc), 'Expired repository metadata')
     signed_paths = set()
     for line in release['SHA256'].splitlines():
         if not line.strip(): continue
@@ -294,18 +325,49 @@ def verify(root, public_key, fingerprint, gpg='gpg'):
     return {'profile': 'tractanda.apt-repository.v1', 'fingerprint': fingerprint.upper(), 'packages': found}
 
 
+def refresh_metadata(root, output, public_key, fingerprint, gpg, valid_until_days=None):
+    require(not output.exists(), 'Write refreshed metadata into a new directory')
+    dates = validity_fields(valid_until_days)
+    verify(root, public_key, fingerprint, gpg, for_retention=True)
+    previous = (root / 'dists/preview/Release').read_text().splitlines(keepends=True)
+    require(email.utils.parsedate_to_datetime(paragraphs(dates)[0]['Date'])
+            > email.utils.parsedate_to_datetime(paragraphs(''.join(previous))[0]['Date']),
+            'Refreshed metadata requires a newer Date')
+    release = ''.join(dates if line.startswith('Date:') else line
+                      for line in previous if not line.startswith('Valid-Until:'))
+    output.mkdir(parents=True)
+    sign_metadata(output, release, fingerprint, gpg)
+    return verify(root, public_key, fingerprint, gpg, refreshed_metadata=output)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('build', 'verify'))
+    parser.add_argument('action', choices=('build', 'verify', 'refresh-metadata'))
     parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--output', type=Path, help='New directory for the three refreshed metadata files')
     parser.add_argument('--fingerprint', required=True)
     parser.add_argument('--gpg', default='gpg')
     parser.add_argument('--package', action='append', default=[])
     parser.add_argument('--previous-package', action='append', default=[])
     parser.add_argument('--public-key', type=Path)
+    parser.add_argument('--valid-until-days', type=int, help='Optional lifetime for newly signed metadata')
+    parser.add_argument('--for-retention', action='store_true', help='Verify an old snapshot solely to retain its package bytes')
     args = parser.parse_args()
-    result = (build(args.root, args.package, args.fingerprint, args.gpg, args.previous_package)
-              if args.action == 'build' else verify(args.root, args.public_key or args.root / 'tractanda-archive-keyring.asc', args.fingerprint, args.gpg))
+    if args.for_retention and args.action != 'verify':
+        parser.error('--for-retention is for verification')
+    if (args.output is not None) != (args.action == 'refresh-metadata'):
+        parser.error('--output is required for refreshing metadata and only applies to that action')
+    key = args.public_key or args.root / 'tractanda-archive-keyring.asc'
+    if args.action == 'build':
+        result = build(args.root, args.package, args.fingerprint, args.gpg, args.previous_package,
+                       valid_until_days=args.valid_until_days)
+    elif args.action == 'refresh-metadata':
+        result = refresh_metadata(args.root, args.output, key, args.fingerprint, args.gpg, args.valid_until_days)
+    else:
+        if args.valid_until_days is not None:
+            parser.error('--valid-until-days is for signing metadata')
+        result = verify(args.root, key, args.fingerprint,
+                        args.gpg, for_retention=args.for_retention)
     print(json.dumps(result, indent=2))
 
 

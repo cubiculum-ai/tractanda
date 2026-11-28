@@ -1496,6 +1496,9 @@ class Pipeline:
         output = self.directory / 'apt-site/apt'
         args = [sys.executable, 'scripts/apt-repository.py', 'build', '--root', output,
                 '--fingerprint', fingerprint, '--gpg', self.settings.get('aptGPG', 'gpg')]
+        valid_until_days = self.settings.get('aptValidUntilDays')
+        if valid_until_days is not None:
+            args += ['--valid-until-days', str(valid_until_days)]
         for row in self.state['delivery']['linuxAssets']:
             args += ['--package', self.directory / row['name']]
         previous = self.directory / 'previous-pages'
@@ -1505,13 +1508,14 @@ class Pipeline:
             raise RuntimeError('APT rotation requires both reviewed previous public key and full fingerprint.')
         if not previous.exists():
             prior_args = [sys.executable, 'scripts/assemble-pages.py', '--output', previous,
-                          '--repository', self.settings['repository']]
+                          '--repository', self.settings['repository'], '--for-retention']
             if previous_key: prior_args += ['--public-key', previous_key, '--fingerprint', previous_fingerprint]
             self.run_command('apt-previous', prior_args)
         if (previous / 'apt/repository.json').is_file():
             record = json.loads(command([sys.executable, 'scripts/apt-repository.py', 'verify',
                 '--root', previous / 'apt', '--public-key', previous_key or self.source / 'docs/apt/tractanda-archive-keyring.asc',
-                '--fingerprint', previous_fingerprint or fingerprint, '--gpg', self.settings.get('aptGPG', 'gpg')],
+                '--fingerprint', previous_fingerprint or fingerprint, '--gpg', self.settings.get('aptGPG', 'gpg'),
+                '--for-retention'],
                 cwd=self.source, env=self.environment))
             version = record['packages'][0]['Version']
             prior = [r for r in record['packages'] if r['Version'] == version]

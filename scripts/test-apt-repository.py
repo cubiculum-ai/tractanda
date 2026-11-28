@@ -5,6 +5,8 @@ import importlib.util
 import io
 import os
 import getpass
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 import shutil
 import subprocess
@@ -129,6 +131,60 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual({r['Architecture'] for r in receipt['packages']}, set(A.ARCHES))
         self.assertFalse(receipt['retainedPrevious'])
         self.assertLess(receipt['bytes'], A.SITE_LIMIT)
+        release = A.paragraphs((site / 'dists/preview/Release').read_text())[0]
+        self.assertIn('Date', release)
+        self.assertNotIn('Valid-Until', release)
+
+    def test_explicit_validity_expires_for_publication_but_allows_package_retention(self):
+        site = self.site()
+        A.build(site, self.packages, self.fingerprint, self.gpg, valid_until_days=1)
+        release = A.paragraphs((site / 'dists/preview/Release').read_text())[0]
+        expires = parsedate_to_datetime(release['Valid-Until'])
+        self.assertEqual(expires - parsedate_to_datetime(release['Date']), timedelta(days=1))
+        key = site / 'tractanda-archive-keyring.asc'
+        with patch.object(A, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = expires.astimezone(timezone.utc)
+            with self.assertRaisesRegex(ValueError, 'Expired repository metadata'):
+                A.verify(site, key, self.fingerprint, self.gpg)
+            retained = A.verify(site, key, self.fingerprint, self.gpg, for_retention=True)
+            self.assertEqual(len(retained['packages']), 2)
+            index = site / 'dists/preview/main/binary-amd64/Packages'
+            index.write_bytes(index.read_bytes() + b'tampered')
+            with self.assertRaisesRegex(ValueError, 'Signed index size/hash differs'):
+                A.verify(site, key, self.fingerprint, self.gpg, for_retention=True)
+
+    def test_invalid_validity_rejected_without_output(self):
+        for invalid in (0, -1, True, 1.5, 10**8):
+            with self.subTest(invalid=invalid):
+                site = self.site()
+                with self.assertRaisesRegex(ValueError, 'Validity period'):
+                    A.build(site, self.packages, self.fingerprint, self.gpg, valid_until_days=invalid)
+                self.assertFalse(site.exists())
+
+    def test_refresh_preserves_signed_indexes_and_rejects_metadata_changes(self):
+        site = self.site()
+        with patch.object(A, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = datetime.now(timezone.utc) - timedelta(days=2)
+            original = A.build(site, self.packages, self.fingerprint, self.gpg, valid_until_days=1)
+        output = self.site()
+        key = site / 'tractanda-archive-keyring.asc'
+        original_release = site / 'dists/preview/Release'
+        previous_bytes = original_release.read_bytes()
+        refreshed = A.refresh_metadata(site, output, key, self.fingerprint, self.gpg)
+        self.assertEqual(set(p.name for p in output.iterdir()), set(A.SIGNED_METADATA))
+        self.assertEqual(refreshed['packages'], original['packages'])
+        self.assertEqual(original_release.read_bytes(), previous_bytes)
+        # A signer can extend availability, but the overlay cannot change the
+        # archive identity or the indexes authorized by the release checksum.
+        raw = (output / 'Release').read_text()
+        self.assertNotIn('Valid-Until:', raw)
+        A.sign_metadata(output, raw.replace('Label: Tractanda preview', 'Label: Foreign archive'),
+                        self.fingerprint, self.gpg)
+        with self.assertRaisesRegex(ValueError, 'may only change Date and Valid-Until'):
+            A.verify(site, key, self.fingerprint, self.gpg, refreshed_metadata=output)
+        A.sign_metadata(output, previous_bytes.decode(), self.fingerprint, self.gpg)
+        with self.assertRaisesRegex(ValueError, 'requires a newer Date'):
+            A.verify(site, key, self.fingerprint, self.gpg, refreshed_metadata=output)
 
     def test_tampered_index_package_signature_and_wrong_trust_rejected(self):
         for relative in ('dists/preview/main/binary-amd64/Packages', 'dists/preview/Release',

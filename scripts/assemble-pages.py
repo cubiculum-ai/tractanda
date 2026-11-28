@@ -17,7 +17,7 @@ apt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(apt)
 
 
-def assemble(output, repository, tag=None, public_key=None, trusted_fingerprint=None):
+def assemble(output, repository, tag=None, public_key=None, trusted_fingerprint=None, *, for_retention=False):
     apt.require(re.fullmatch(r'[\w.-]+/[\w.-]+', repository), 'Invalid repository identity')
     output = Path(output)
     apt.require(not output.exists(), 'Pages output must be new')
@@ -65,8 +65,18 @@ def assemble(output, repository, tag=None, public_key=None, trusted_fingerprint=
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with stream.extractfile(member) as source, target.open('xb') as destination:
                         shutil.copyfileobj(source, destination)
-        verified = apt.verify(output / 'apt', key, fingerprint)
+        tag = selected['tag_name']
+        refreshed = None
+        if not for_retention and re.fullmatch(r'v[0-9][A-Za-z0-9.+~-]*', tag):
+            candidate = ROOT / 'docs/apt/refresh' / tag
+            if candidate.exists():
+                refreshed = candidate
+        verified = apt.verify(output / 'apt', key, fingerprint, for_retention=for_retention,
+                              refreshed_metadata=refreshed)
         apt.require((output / 'apt/tractanda-archive-keyring.asc').read_bytes() == key.read_bytes(), 'Site key differs from reviewed source key')
+        if refreshed is not None:
+            for name in apt.SIGNED_METADATA:
+                shutil.copyfile(refreshed / name, output / 'apt/dists/preview' / name)
     apt.require(sum(p.stat().st_size for p in output.rglob('*') if p.is_file()) < apt.SITE_LIMIT, 'Manual plus APT exceed Pages budget')
     return {'release': selected['tag_name'], 'apt': verified, 'manual': 'docs/index.html'}
 
@@ -78,5 +88,7 @@ if __name__ == '__main__':
     parser.add_argument('--tag')
     parser.add_argument('--public-key', type=Path, help='Explicit reviewed prior public key for a key-rotation preparation')
     parser.add_argument('--fingerprint', help='Full fingerprint paired with the explicit prior public key')
+    parser.add_argument('--for-retention', action='store_true', help='Extract a prior snapshot solely to retain its package bytes')
     args = parser.parse_args()
-    print(json.dumps(assemble(args.output, args.repository, args.tag, args.public_key, args.fingerprint), indent=2))
+    print(json.dumps(assemble(args.output, args.repository, args.tag, args.public_key, args.fingerprint,
+                              for_retention=args.for_retention), indent=2))
