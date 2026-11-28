@@ -227,7 +227,7 @@ def resumed_storage_identity(identity, settings, *, verify=storage.verify):
             raise RuntimeError('Recorded disposable run differs from its configured location.')
         storage.private_directory(parent)
         # st_dev can be reassigned on reboot. verify() still checks the mounted
-        # volume UUID, the run inode and ownership, device membership and reserve.
+        # volume UUID, the run inode and ownership, and device membership.
         identity = {**identity, 'device': os.stat(mount).st_dev}
     verify(identity)
     return identity
@@ -1072,6 +1072,9 @@ class Pipeline:
             self.state['disposableStorage'] = identity
             self.save()
         self.disposable = Path(identity['path'])
+        fs = os.statvfs(self.disposable)
+        if fs.f_frsize <= 0 or fs.f_bavail * fs.f_frsize < storage.RESERVE:
+            raise RuntimeError('Disposable volume lacks the 10 GiB free-space reserve.')
         self.environment['CLANG_MODULE_CACHE_PATH'] = str(self.disposable / 'module-cache')
         self.environment['TRACTANDA_TEST_SCRATCH'] = str(self.disposable / 'verification')
         temporary = self.disposable / 'tmp'

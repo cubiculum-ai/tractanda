@@ -17,6 +17,24 @@ V = '0.1.0-poc.15'
 
 
 class ResumedStorageTests(unittest.TestCase):
+    def test_resume_preserves_a_verified_run_while_waiting_for_space(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            run = root/'disposable-fallback'/'macos-release-existing'
+            run.mkdir(mode=0o700, parents=True)
+            run.parent.chmod(0o700)
+            identity = {'path': str(run), 'device': run.stat().st_dev, 'inode': run.stat().st_ino,
+                        'mount': None, 'volumeUUID': None}
+            state = {'version': V, 'directory': str(root), 'configuration': {},
+                     'steps': {}, 'disposableStorage': identity}
+            p = R.Pipeline(state)
+            with patch.object(R.os, 'statvfs', return_value=SimpleNamespace(f_frsize=4096, f_bavail=1)):
+                with self.assertRaisesRegex(RuntimeError, 'free-space reserve'):
+                    p.prepare_disposable()
+            self.assertTrue(run.is_dir())
+            self.assertEqual(state['disposableStorage'], identity)
+            self.assertFalse(state.get('retiredDisposableStorage'))
+
     def test_remount_refreshes_only_device_of_the_same_private_run(self):
         with tempfile.TemporaryDirectory() as temporary, patch.object(R.storage, 'RESERVE', 0):
             mount = Path(temporary).resolve()
