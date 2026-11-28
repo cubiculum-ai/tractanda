@@ -1,0 +1,25 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA256
+
+Origin: Tractanda
+Label: Tractanda preview
+Suite: preview
+Codename: preview
+Architectures: amd64 arm64
+Components: main
+Acquire-By-Hash: yes
+Description: Signed Tractanda preview packages
+Date: Sat, 28 Nov 2026 12:08:12 GMT
+SHA256:
+ 8541cb63ed1bc2d6c0fa46d8394d63c696669ce818b3ea4f03ce79d2a68dd25e             3266 main/binary-amd64/Packages
+ 21ba9c8e83eaf8728d4f1633db094b7d6688b2c98fbaf59f9b031d40980c55a5             1024 main/binary-amd64/Packages.xz
+ 73d6a9043c5b108486f09c4608b9386e195f79cff1118235a6eeff5b40bd63df             3254 main/binary-arm64/Packages
+ 1e5be40acb3cd79bbfe9f30b25fc48a190cd4b9a40bb6ec55f6a356df0dbec26             1020 main/binary-arm64/Packages.xz
+-----BEGIN PGP SIGNATURE-----
+
+iJEEARYIADkWIQRGinVODyPp7UWCrPEHlo6aUfeypwUCawrELBsUgAAAAAAEAA5t
+YW51MiwyLjUrMS4xMiwwLDMACgkQB5aOmlH3sqdM+gD/Y/C9gPKrZYnbi28xx9h5
+btYvx8ju3egQCrAMVnk+knIA/13cEg6SanfXnY7R7SYQq4hJeoufjSJ75AbsMJ2E
+c0sK
+=6ueT
+-----END PGP SIGNATURE-----
