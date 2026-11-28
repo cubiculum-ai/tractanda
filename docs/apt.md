@@ -1,6 +1,8 @@
 # Signed Debian preview channel
 
-The preview repository serves Debian 13 packages for `amd64` and `arm64` from the existing [Tractanda Pages site](https://cubiculum-ai.github.io/tractanda/). It contains package bytes under `/apt/pool/`, signed metadata under `/apt/dists/preview/`, and the dedicated public archive key. Package installation preserves an existing compatible store; it does not create cluster membership or OS accounts.
+The preview repository serves `.deb` packages for `amd64` and `arm64`. Kali Rolling is the Linux build baseline. A clean Debian 13.7 arm64 installation can authenticate the repository, but its libraries are too old for poc.20-1, including the required glibc 2.43 and OpenSSL 3.6.5. Use `apt-get -s install tractanda` to check the dependencies on your distribution. [Signed repository](https://cubiculum-ai.github.io/tractanda/) · [Installation guide](install.md)
+
+The repository contains package bytes under `/apt/pool/`, signed metadata under `/apt/dists/preview/`, and the dedicated public archive key. Package installation preserves an existing compatible store. Cluster enrollment is a separate operation.
 
 Download the public key, inspect its complete fingerprint, and compare it with [the reviewed fingerprint](apt/fingerprint.txt) in the release's source before installing it. The archive key is separate from GitHub and Apple signing identities.
 
