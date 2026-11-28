@@ -4,32 +4,50 @@ import Testing
 @testable import TractandaClient
 
 private actor ScriptedTransport: ItemTransport {
+    enum FixtureError: Error {
+        case malformedRequest
+        case unexpectedRequest(method: String)
+    }
+
     var responses: [Data]
     var requests: [Data] = []
     var discoveryRequests: [Data] = []
     var stateRequests: [Data] = []
     let itemState: String?
-    init(_ responses: [Data], itemState: String? = nil) {
+    let beforeReply: (@Sendable () async -> Void)?
+    init(
+        _ responses: [Data], itemState: String? = nil, beforeReply: (@Sendable () async -> Void)? = nil
+    ) {
         self.responses = responses
         self.itemState = itemState
+        self.beforeReply = beforeReply
     }
     func send(_ request: Data) async throws -> Data {
-        let envelope = try JSONSerialization.jsonObject(with: request) as! [String: Any]
-        let call = (envelope["methodCalls"] as! [[Any]])[0]
-        if call[0] as? String == "TractandaSession/get" {
-            discoveryRequests.append(request)
-            return try discoveryReply(callID: call[2] as! String)
+        guard let envelope = try JSONSerialization.jsonObject(with: request) as? [String: Any],
+            let calls = envelope["methodCalls"] as? [[Any]], let call = calls.first, call.count == 3,
+            let method = call[0] as? String, let tag = call[2] as? String
+        else {
+            throw FixtureError.malformedRequest
         }
-        if let itemState, call[0] as? String == "TractandaItem/get",
+        if method == "TractandaSession/get" {
+            discoveryRequests.append(request)
+            return try discoveryReply(callID: tag)
+        }
+        if let itemState, method == "TractandaItem/get",
             let args = call[1] as? [String: Any], let ids = args["ids"] as? [String], ids.isEmpty
         {
             stateRequests.append(request)
             return try reply(
                 "TractandaItem/get", ["list": [], "notFound": [], "state": itemState],
-                tag: call[2] as! String)
+                tag: tag)
         }
         requests.append(request)
-        return responses.removeFirst()
+        guard !responses.isEmpty else {
+            throw FixtureError.unexpectedRequest(method: method)
+        }
+        let response = responses.removeFirst()
+        await beforeReply?()
+        return response
     }
 }
 
@@ -550,12 +568,23 @@ func object(_ value: some Encodable) throws -> Any {
 
 @Test func pendingOriginalIntegrityRetryRemainsCancellable() async throws {
     let pending = try reply("error", ["type": "attachmentVerifying", "description": "Pending"])
-    let transport = ScriptedTransport([pending])
-    let task = Task {
-        try await ItemClient(transport: transport).finishAttachment(uploadID: Identifier.make())
+    let (requests, requestStarted) = AsyncStream<Void>.makeStream()
+    let (replyGate, releaseReply) = AsyncStream<Never>.makeStream()
+    let transport = ScriptedTransport([pending]) {
+        requestStarted.yield(())
+        var gate = replyGate.makeAsyncIterator()
+        _ = await gate.next()
     }
-    while await transport.requests.isEmpty { await Task.yield() }
+    let task = Task {
+        defer { requestStarted.finish() }
+        return try await ItemClient(transport: transport).finishAttachment(uploadID: Identifier.make())
+    }
+    defer { task.cancel() }
+    // Hold the pending response until cancellation so a busy executor cannot race the retry.
+    var observedRequests = requests.makeAsyncIterator()
+    try #require(await observedRequests.next() != nil)
     task.cancel()
+    releaseReply.finish()
     await #expect(throws: CancellationError.self) { try await task.value }
     #expect(await transport.requests.count == 1)
 }

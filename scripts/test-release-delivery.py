@@ -592,6 +592,32 @@ class SourceEquivalenceTests(unittest.TestCase):
             self.attach(proof)
             self.assertEqual(len(D.verify_linux(self.state, self.context)), 2)
 
+    def test_client_fixture_reuse_requires_unchanged_reviewed_library_layout(self):
+        self.git('reset', '--hard', self.origin)
+        sdk_manifest = self.repo / D.CLIENT_MANIFEST
+        case = self.repo / D.REVIEWED_CLIENT_TEST_FILE
+        case.parent.mkdir(parents=True)
+        sdk_manifest.write_text('// swift-tools-version: 6.4\nimport PackageDescription\n\n'
+                                'let package = Package(\n'
+                                '    name: "TractandaClient",\n'
+                                '    platforms: [.macOS(.v14), .iOS(.v17)],\n'
+                                '    products: [.library(name: "TractandaClient", targets: ["TractandaClient"])],\n'
+                                '    targets: [\n        .target(name: "TractandaClient"),\n'
+                                '        .testTarget(name: "TractandaClientTests", dependencies: ["TractandaClient"]),\n'
+                                '    ],\n    swiftLanguageModes: [.v6]\n)\n')
+        self.assertEqual(D.digest(sdk_manifest.read_bytes()), D.CLIENT_TEST_LAYOUT_SHA256)
+        case.write_text('original cancellation fixture')
+        self.commit(); self.origin = self.git('rev-parse', 'HEAD').strip()
+        case.write_text('synchronized cancellation fixture')
+        self.commit(); self.capture()
+        proof = self.regenerate()
+        self.assertEqual([row['path'] for row in proof['changes']], [D.REVIEWED_CLIENT_TEST_FILE])
+        sdk_manifest.write_text(sdk_manifest.read_text().replace('.target(name: "TractandaClient")',
+                                  '.target(name: "TractandaClient", path: "Tests/TractandaClientTests")'))
+        self.commit(); self.capture()
+        with self.assertRaisesRegex(RuntimeError, 'reviewed client SDK test layout'):
+            self.regenerate()
+
     def test_reviewed_memory_manifest_admits_existing_default_core_test_correction(self):
         test = self.reviewed_memory_manifest_history()
         with patch.object(D, 'REVIEWED_PACKAGE_SHA256', self.reviewed_packages):

@@ -102,6 +102,10 @@ REVIEWED_PACKAGE_SHA256 = {
 }
 DEVELOPMENT_ONLY = {'scripts/release-delivery.py', 'scripts/release-macos.py',
                     'scripts/test-release-delivery.py'}
+REVIEWED_CLIENT_TEST_FILE = 'Packages/TractandaClient/Tests/TractandaClientTests/ClientTests.swift'
+CLIENT_MANIFEST = 'Packages/TractandaClient/Package.swift'
+# This manifest exports only the default Sources/TractandaClient library.
+CLIENT_TEST_LAYOUT_SHA256 = 'c4e69ac2b36a660f00961c4f2c6017cc7a4015c0288f0fc637eaad18a541b33b'
 EVIDENCE_INPUTS = {'inventory': None, 'bundle-manifest': 'bundleManifest',
                    'bundle-build': 'bundleBuildReceipt',
                    'producer-source-inputs': 'producerSourceInputs',
@@ -198,10 +202,15 @@ def source_equivalence(state, context, origin_commit, assets):
     require(not re.search(r'"(?:\./)?Tests(?:/|")', package),
             'Explicit Tests target/resource mapping is not eligible for source equivalence')
     targets = set(re.findall(r'\.testTarget\s*\(\s*name:\s*"([^"\n]+)"', package))
+    if REVIEWED_CLIENT_TEST_FILE in changed:
+        sdk = new.get(CLIENT_MANIFEST)
+        require(sdk and sdk == old.get(CLIENT_MANIFEST) and sdk['kind'] == 'blob' and sdk['mode'] == '100644'
+                and digest(git_bytes(root, 'cat-file', 'blob', sdk['oid'])) == CLIENT_TEST_LAYOUT_SHA256,
+                'Unchanged reviewed client SDK test layout required')
     for path in changed:
         test = re.fullmatch(r'Tests/([^/]+Tests)/[^/]+\.swift', path)
         allowed = path in DEVELOPMENT_ONLY or path.startswith('.github/workflows/') and path.endswith(('.yml', '.yaml'))
-        allowed = allowed or bool(test and test.group(1) in targets)
+        allowed = allowed or bool(test and test.group(1) in targets) or path == REVIEWED_CLIENT_TEST_FILE
         require(allowed and path in old and path in new
                 and old[path]['mode'] == new[path]['mode'] and new[path]['mode'] in ('100644', '100755')
                 and old[path]['kind'] == new[path]['kind'] == 'blob',
