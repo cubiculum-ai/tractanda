@@ -214,6 +214,25 @@ def public_steps(settings):
     return [step for step in PUBLIC_STEPS if step not in ('install', 'health')]
 
 
+def resumed_storage_identity(identity, settings, *, verify=storage.verify):
+    """Reopen the same private run on its configured volume after a remount."""
+    if identity['mount']:
+        configured = storage.validate_settings(settings)
+        if configured is None:
+            raise RuntimeError('External disposable storage is no longer configured.')
+        mount, parent, expected_uuid = configured
+        run = storage.physical(identity['path'])
+        if (str(mount) != identity['mount'] or expected_uuid.upper() != identity['volumeUUID']
+                or run.parent != parent or not run.name.startswith('macos-release-')):
+            raise RuntimeError('Recorded disposable run differs from its configured location.')
+        storage.private_directory(parent)
+        # st_dev can be reassigned on reboot. verify() still checks the mounted
+        # volume UUID, the run inode and ownership, device membership and reserve.
+        identity = {**identity, 'device': os.stat(mount).st_dev}
+    verify(identity)
+    return identity
+
+
 def validate_signing_environment(settings):
     # Inspect certificate identity metadata only. Xcode owns account authentication
     # during export; no password, API key or separate notarytool profile is needed.
@@ -1036,7 +1055,13 @@ class Pipeline:
         identity = self.state.get('disposableStorage')
         if identity:
             try:
-                storage.verify(identity)
+                resumed = resumed_storage_identity(identity, self.settings)
+                if resumed['device'] != identity['device']:
+                    self.state.setdefault('disposableRemounts', []).append({
+                        'at': now(), 'previousDevice': identity['device'], 'device': resumed['device'],
+                        'volumeUUID': resumed['volumeUUID'], 'inode': resumed['inode']})
+                    self.state['disposableStorage'] = identity = resumed
+                    self.save()
             except (OSError, RuntimeError, subprocess.SubprocessError):
                 self.retire_disposable()
                 identity = None

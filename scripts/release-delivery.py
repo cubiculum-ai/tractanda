@@ -91,13 +91,14 @@ def active(state):
 # products. Changing a recipe, resource, dependency, or target mapping requires a
 # normal producer run. The original producer receipts always remain untouched.
 EQUIVALENCE_PROFILE = 'tractanda.release-linux-source-equivalence.v1'
-# Reviewed poc.19 G and poc.20 C manifests: release targets use Sources/Tools;
-# Tests contains default test targets. C adds the default TractandaMemory and
-# TractandaMemoryTests targets plus exact parser dependencies. Other manifests
+# Reviewed manifests use Sources/Tools for products and default paths for the
+# Tests targets. Poc.20 adds TractandaMemory and its tests. Poc.24 adds the
+# Setup runtime admission resource, with all test target mappings unchanged. Other manifests
 # require a normal producer run or separate admission review; Swift is not evaluated.
 REVIEWED_PACKAGE_SHA256 = {
     '58971af17f8c0b6871f7d42da6bb6c4dbc109cc589eb5aac67bcff96e1908176',
     'c167088d7ff9168d6989d8e5fd3b551cddb225ef5d1e73b0ec1d60473af587c6',
+    '1d547aa2c7c2d0216afd073d68b8aff08d9a4aaabceba4a20f8c78facc326580',
 }
 DEVELOPMENT_ONLY = {'scripts/release-delivery.py', 'scripts/release-macos.py',
                     'scripts/test-release-delivery.py'}

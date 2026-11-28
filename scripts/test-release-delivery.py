@@ -16,6 +16,34 @@ D = R.delivery
 V = '0.1.0-poc.15'
 
 
+class ResumedStorageTests(unittest.TestCase):
+    def test_remount_refreshes_only_device_of_the_same_private_run(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(R.storage, 'RESERVE', 0):
+            mount = Path(temporary).resolve()
+            parent = mount / 'scratch'
+            parent.mkdir(mode=0o700)
+            run = parent / 'macos-release-example'
+            run.mkdir(mode=0o700)
+            volume = '12345678-1234-4ABC-8DEF-1234567890AB'
+            config = {'disposableRoot': str(parent), 'disposableVolumeMount': str(mount),
+                      'disposableVolumeUUID': volume}
+            identity = {'mount': str(mount), 'path': str(run), 'inode': run.stat().st_ino,
+                        'volumeUUID': volume, 'device': run.stat().st_dev + 1}
+            def check(record, observed=volume):
+                R.storage.verify(record, mounted=lambda path: str(path) == str(mount), uuid=lambda _: observed)
+            actual = R.resumed_storage_identity(identity, config, verify=check)
+            self.assertEqual(actual, {**identity, 'device': run.stat().st_dev})
+            for altered in ({'inode': identity['inode'] + 1}, {'volumeUUID': str(uuid.uuid4()).upper()},
+                            {'path': str(parent / 'elsewhere' / run.name)}):
+                with self.subTest(altered=altered), self.assertRaises(RuntimeError):
+                    R.resumed_storage_identity({**identity, **altered}, config, verify=check)
+            with self.assertRaises(RuntimeError):
+                R.resumed_storage_identity(identity, config, verify=lambda record: check(record, str(uuid.uuid4()).upper()))
+            run.chmod(0o755)
+            with self.assertRaises(RuntimeError):
+                R.resumed_storage_identity(identity, config, verify=check)
+
+
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='tractanda-release-delivery-')
@@ -509,12 +537,22 @@ class SourceEquivalenceTests(unittest.TestCase):
         return D.source_equivalence(self.state, self.context, self.origin,
                                     [D.asset_binding(e) for e in self.entries])[0]
 
-    def reviewed_memory_manifest_history(self):
+    def reviewed_memory_manifest_history(self, *, setup_resource=False):
         self.git('reset', '--hard', self.origin)
         # Exact published poc.20 bytes, available in shallow and exported source checkouts.
         manifest = Path(__file__).with_name('fixtures').joinpath('reviewed-poc20-package.swift').read_bytes()
         self.assertEqual(D.digest(manifest),
                          'c167088d7ff9168d6989d8e5fd3b551cddb225ef5d1e73b0ec1d60473af587c6')
+        if setup_resource:
+            # The only poc.20 -> poc.24 package manifest change adds the Setup
+            # resource before the following CTractandaTerminal declaration.
+            marker = b']),\n        .target(name: "CTractandaTerminal"),'
+            self.assertEqual(manifest.count(marker), 1)
+            manifest = manifest.replace(
+                marker, b'], resources: [.copy("Resources/runtime-source-admissions.json")]),\n'
+                        b'        .target(name: "CTractandaTerminal"),')
+            self.assertEqual(D.digest(manifest),
+                             '1d547aa2c7c2d0216afd073d68b8aff08d9a4aaabceba4a20f8c78facc326580')
         self.assertIn(D.digest(manifest), self.reviewed_packages)
         self.repo.joinpath('Package.swift').write_bytes(manifest)
         test = self.repo / 'Tests/TractandaCoreTests/PersonalPeerDaemonTests.swift'
@@ -527,6 +565,14 @@ class SourceEquivalenceTests(unittest.TestCase):
         test.write_text('corrected existing default test')
         self.commit(); self.capture()
         return test
+
+    def test_reviewed_runtime_manifest_admits_existing_default_core_test_correction(self):
+        test = self.reviewed_memory_manifest_history(setup_resource=True)
+        with patch.object(D, 'REVIEWED_PACKAGE_SHA256', self.reviewed_packages):
+            proof = self.regenerate()
+            self.assertEqual([row['path'] for row in proof['changes']], [test.relative_to(self.repo).as_posix()])
+            self.attach(proof)
+            self.assertEqual(len(D.verify_linux(self.state, self.context)), 2)
 
     def test_reviewed_memory_manifest_admits_existing_default_core_test_correction(self):
         test = self.reviewed_memory_manifest_history()

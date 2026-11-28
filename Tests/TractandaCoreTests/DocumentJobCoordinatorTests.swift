@@ -1,4 +1,3 @@
-import CTractandaPlatform
 import Crypto
 import Foundation
 import TractandaClient
@@ -157,7 +156,6 @@ enum GuardedFixtureDirectory {
 }
 
 final class DocumentJobCoordinatorTests: XCTestCase {
-    private var publicationContentionForTesting: (() -> Void)?
     private var beforeDirectoryOpenForTesting: ((URL) throws -> Void)?
     private struct Transport: TractandaClient.ItemTransport {
         let coordinator: ServiceCoordinator
@@ -318,7 +316,8 @@ final class DocumentJobCoordinatorTests: XCTestCase {
                     }
                     if exists, entry.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) {
                         try scan(url)
-                    } else if !exists, let promoted = try promotedEntry(url, root: root),
+                    } else if !exists, !stagingDependencyTemporary(url, root: root),
+                        let promoted = try promotedEntry(url, root: root),
                         promoted.1.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
                     {
                         try scan(promoted.0)
@@ -575,7 +574,7 @@ final class DocumentJobCoordinatorTests: XCTestCase {
             try accountedBytes(page, root: root), "Never follow a canonical counterpart symlink")
     }
 
-    func testFixtureCapacityWaitsForConfirmedInFlightPublication() async throws {
+    func testFixtureCapacityAccountsForPublicationWhilePlacementIsLocked() async throws {
         let root = try GuardedFixtureDirectory.create(
             prefix: "j", source: "DocumentJobCoordinatorTests", test: name)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -597,39 +596,54 @@ final class DocumentJobCoordinatorTests: XCTestCase {
         let page = prepared.stage.reduce(store) { $0.appendingPathComponent($1) }
             .appendingPathComponent("pages/0/1.json")
         let pageBytes = try Data(contentsOf: page).count
+        let temporary = page.deletingLastPathComponent()
+            .appendingPathComponent(".dependency-" + UUID().uuidString + ".tmp")
+        let intended = DispatchSemaphore(value: 0)
+        let releaseIntent = DispatchSemaphore(value: 0)
         let renamed = DispatchSemaphore(value: 0)
-        let release = DispatchSemaphore(value: 0)
+        let releaseRename = DispatchSemaphore(value: 0)
+        content.afterPlacementIntentForTesting = {
+            intended.signal()
+            guard releaseIntent.wait(timeout: .now() + 30) == .success else {
+                throw TractandaError("testTimeout", "Fixture inventory did not finish before rename.")
+            }
+        }
         content.afterDirectoryRenameForTesting = {
             renamed.signal()
-            guard release.wait(timeout: .now() + 30) == .success else {
-                throw TractandaError(
-                    "testTimeout", "Fixture inventory did not observe publication contention.")
+            guard releaseRename.wait(timeout: .now() + 30) == .success else {
+                throw TractandaError("testTimeout", "Fixture inventory did not finish after rename.")
             }
         }
-        var contentionCount = 0
-        publicationContentionForTesting = {
-            contentionCount += 1
-            release.signal()
-        }
-        defer { publicationContentionForTesting = nil }
-        var publisher: Task<DocumentContentReference, Error>?
+        let publisher = Task.detached { try content.publishPrepared(prepared) }
         do {
+            guard intended.wait(timeout: .now() + 30) == .success else {
+                throw TractandaError("testTimeout", "Fixture writer did not reach its locked intent.")
+            }
+            try Data([1]).write(to: temporary)
+            var removed = false
             try capacity(root) { url in
-                if url.path == page.path {
-                    publisher = Task.detached { try content.publishPrepared(prepared) }
-                    guard renamed.wait(timeout: .now() + 30) == .success else {
-                        throw TractandaError("testTimeout", "Fixture publication did not reach its rename.")
-                    }
+                if url.path == temporary.path && !removed {
+                    try FileManager.default.removeItem(at: temporary)
+                    removed = true
                 }
             }
+            XCTAssertTrue(removed)
+            XCTAssertEqual(
+                try accountedBytes(temporary, root: root), UInt64(DocumentContentStore.maximumPageBytes))
+            releaseIntent.signal()
+            guard renamed.wait(timeout: .now() + 30) == .success else {
+                throw TractandaError("testTimeout", "Fixture writer did not reach its locked rename.")
+            }
+            XCTAssertEqual(try accountedBytes(page, root: root), UInt64(pageBytes))
+            try capacity(root)
         } catch {
-            release.signal()
-            _ = await publisher?.result
+            releaseIntent.signal()
+            releaseRename.signal()
+            _ = await publisher.result
             throw error
         }
-        let publication = try XCTUnwrap(publisher)
-        let reference = try await publication.value
-        XCTAssertGreaterThan(contentionCount, 0, "The exact post-rename placement lock must be observed")
+        releaseRename.signal()
+        let reference = try await publisher.value
         XCTAssertEqual(try accountedBytes(page, root: root), UInt64(pageBytes))
         let canonical = try content.pageURLForTesting(reference, number: 1)
         try FileManager.default.removeItem(at: canonical)
@@ -654,7 +668,14 @@ final class DocumentJobCoordinatorTests: XCTestCase {
                 path: ["documents", ".staging", id + ".publication.json"],
                 maximumBytes: DocumentContentStore.maximumNodeBytes),
             let receipt = try? DocumentValue.strictDecode(DocumentPublicationReceipt.self, data: bytes),
+            receipt.manifest.schema == "tractanda.document-manifest.v2",
             receipt.manifest.publicationID == id, DocumentHashNode.isDigest(receipt.preparedSHA256),
+            Timestamp.parse(receipt.manifest.extractedAt) != nil,
+            (0...8).contains(receipt.manifest.rootLevel),
+            receipt.manifest.rootByteCount > 0,
+            receipt.manifest.rootByteCount <= DocumentContentStore.maximumNodeBytes,
+            (try? receipt.manifest.source.validate()) != nil,
+            (try? receipt.manifest.identity.validate()) != nil,
             let manifestBytes = try? JSON.encode(receipt.manifest),
             let reference = try? DocumentContentReference(
                 contentID: receipt.manifest.contentID,
@@ -663,11 +684,11 @@ final class DocumentJobCoordinatorTests: XCTestCase {
                 pageCount: receipt.manifest.pageCount, totalEncodedBytes: receipt.manifest.totalEncodedBytes,
                 coverage: receipt.manifest.coverage)
         else { return nil }
-        let content = DocumentContentStore(root: store, ownerUID: getuid())
-        guard let publication = try publicationDirectory(content, reference: reference),
-            publication.0 == receipt.manifest
+        guard
+            let publication = try publicationDirectory(
+                files, reference: reference, manifestBytes: manifestBytes)
         else { return nil }
-        let components = publication.1 + Array(parts.dropFirst())
+        let components = publication + Array(parts.dropFirst())
         var path = store
         var metadata = stat()
         for (index, component) in components.enumerated() {
@@ -686,28 +707,46 @@ final class DocumentJobCoordinatorTests: XCTestCase {
         return directory || sealed ? (path, metadata) : nil
     }
 
+    private struct FixturePlacementIntent: Codable {
+        let descriptor: DocumentContentReference
+        let path: String
+    }
+
     private func publicationDirectory(
-        _ content: DocumentContentStore, reference: DocumentContentReference
-    ) throws -> (DocumentManifest, [String])? {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(30))
-        while true {
-            do {
-                return (try content.manifest(reference), try content.directory(reference.contentID))
-            } catch {
-                // tractanda_lock resets its thread-local cause on every attempt. Inspect it
-                // immediately after this exact placement-lock failure, before any other lookup.
-                let busy = tractanda_lock_was_busy() != 0
-                guard let failure = error as? TractandaError, failure.code == "documentIntegrity",
-                    failure.message == "Document placement is busy or unsafe.", busy
-                else { return nil }
-                publicationContentionForTesting?()
-                guard clock.now < deadline else {
-                    throw TractandaError("testTimeout", "Fixture publication placement remained busy.")
-                }
-                Thread.sleep(forTimeInterval: 0.001)
-            }
+        _ files: DocumentContentFiles, reference: DocumentContentReference, manifestBytes: Data
+    ) throws -> [String]? {
+        // The publisher owns placement and the index. Accounting reads only the
+        // immutable intent it wrote before rename and the exact sealed manifest.
+        let base = ["documents", ".placements", reference.contentID]
+        var published: [String]?
+        for sequence in 0..<1024 {
+            guard
+                let bytes = try files.readIfPresent(
+                    path: base + [String(sequence) + ".json"], maximumBytes: 4096)
+            else { return published }
+            let intent = try DocumentValue.strictDecode(FixturePlacementIntent.self, data: bytes)
+            guard intent.descriptor == reference else { return nil }
+            try DocumentPlacement.validate(intent.path, id: reference.contentID)
+            let path = intent.path.split(separator: "/").map(String.init)
+            guard
+                let data = try files.readIfPresent(
+                    path: path + ["manifest.json"], maximumBytes: DocumentContentStore.maximumNodeBytes)
+            else { continue }
+            guard data == manifestBytes, published == nil || published == path else { return nil }
+            published = path
         }
+        return published
+    }
+
+    private func stagingDependencyTemporary(_ url: URL, root: URL) -> Bool {
+        let staging = root.appendingPathComponent("store/documents/.staging").path + "/"
+        let name = url.lastPathComponent
+        guard url.path.hasPrefix(staging), name.hasPrefix(".dependency-"), name.hasSuffix(".tmp"),
+            UUID(uuidString: String(name.dropFirst(12).dropLast(4))) != nil
+        else { return false }
+        let parts = url.path.dropFirst(staging.count).split(separator: "/")
+        return parts.count == 1
+            || (parts.count >= 2 && UUID(uuidString: String(parts[0]))?.version1Components != nil)
     }
 
     private var temporaryDirectory: URL {
@@ -730,6 +769,11 @@ final class DocumentJobCoordinatorTests: XCTestCase {
             return metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) ? UInt64(metadata.st_size) : 0
         }
         let failure = errno
+        if failure == ENOENT, stagingDependencyTemporary(url, root: root) {
+            // Atomic staging temporaries disappear before promotion. Charge the
+            // full possible size without consulting the placement state.
+            return UInt64(DocumentContentStore.maximumPageBytes)
+        }
         if failure == ENOENT, let promoted = try promotedEntry(url, root: root),
             promoted.1.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
         {
@@ -746,19 +790,6 @@ final class DocumentJobCoordinatorTests: XCTestCase {
             // RebuildJournal.save stages only <=16KiB before atomic rename/unlink.
             // The durable .rebuild-status.json and all canonical paths still fail closed.
             return 16 * 1024
-        }
-        if failure == ENOENT, url.path.hasPrefix(staging), name.hasPrefix(".dependency-"),
-            name.hasSuffix(".tmp"), UUID(uuidString: String(name.dropFirst(12).dropLast(4))) != nil
-        {
-            let parts = url.path.dropFirst(staging.count).split(separator: "/")
-            let tree = parts.count >= 2 && UUID(uuidString: String(parts[0]))?.version1Components != nil
-            guard parts.count == 1 || tree
-            else {
-                throw NSError(
-                    domain: NSPOSIXErrorDomain, code: Int(failure), userInfo: [NSFilePathErrorKey: url.path])
-            }
-            // DocumentContentFiles.write publishes/unlinks these staging-only files atomically.
-            return UInt64(DocumentContentStore.maximumPageBytes)
         }
         if failure == ENOENT, url.deletingLastPathComponent().path + "/" == staging,
             name.hasSuffix(".publication.json"),
