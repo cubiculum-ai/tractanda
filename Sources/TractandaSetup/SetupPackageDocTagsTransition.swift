@@ -66,13 +66,15 @@ struct SetupDocTagsPackageTransition: Codable {
             incoming.upgrade == .coordinatedMaintenance,
             incoming.manifestSHA256 != original.manifestSHA256,
             incoming.semanticProfile == original.semanticProfile, incoming.arch == original.arch,
-            incoming.embedding == original.embedding, incoming.documentExtraction == original.documentExtraction,
+            incoming.embedding == original.embedding,
+            incoming.documentExtraction == original.documentExtraction,
             !before.capabilities.contains(capability), !before.writeCapabilities.contains(capability),
-            after == CanonicalFormatSupport(
-                readerLevel: before.readerLevel, writerLevel: before.writerLevel,
-                read: before.read, write: before.write,
-                capabilities: (before.capabilities + [capability]).sorted(),
-                writeCapabilities: (before.writeCapabilities + [capability]).sorted())
+            after
+                == CanonicalFormatSupport(
+                    readerLevel: before.readerLevel, writerLevel: before.writerLevel,
+                    read: before.read, write: before.write,
+                    capabilities: (before.capabilities + [capability]).sorted(),
+                    writeCapabilities: (before.writeCapabilities + [capability]).sorted())
         else { throw SetupError("Package differs from the reviewed coordinated DocTags transition.") }
     }
 }
@@ -91,7 +93,8 @@ extension SetupEngine {
             roots.installation.appendingPathComponent(Transition.preparationFile))
         let intent = try Transition.decodeCanonical(Transition.self, bytes: preparation)
         let release = try Transition.decodeCanonical(
-            Transition.Release.self, bytes: captureProtectedPackageFile(
+            Transition.Release.self,
+            bytes: captureProtectedPackageFile(
                 roots.installation.appendingPathComponent(Transition.releaseFile)))
         let participants = intent.participants.map(\.replicaID)
         guard intent.profile == "tractanda.doctags-package-preparation.v1",
@@ -108,11 +111,17 @@ extension SetupEngine {
             local.oldManifestSHA256 == original.manifestSHA256,
             local.newManifestSHA256 == incoming.manifestSHA256,
             zip(intent.participants, release.participants).allSatisfy({ planned, installed in
-                Transition.validUUID(planned.replicaID) && planned.newManifestSHA256 == installed.manifestSHA256
-                    && [planned.oldManifestSHA256, planned.newManifestSHA256, planned.artifactSHA256,
-                        planned.stoppedProofSHA256, installed.installedStoppedProofSHA256]
-                        .allSatisfy(SetupPackageCompatibility.isDigest)
+                Transition.validUUID(planned.replicaID)
+                    && planned.newManifestSHA256 == installed.manifestSHA256
+                    && [
+                        planned.oldManifestSHA256, planned.newManifestSHA256, planned.artifactSHA256,
+                        planned.stoppedProofSHA256, installed.installedStoppedProofSHA256,
+                    ]
+                    .allSatisfy(SetupPackageCompatibility.isDigest)
             })
-        else { throw SetupError("Package activation requires evidence of each stopped member's exact installed payload.") }
+        else {
+            throw SetupError(
+                "Package activation requires evidence of each stopped member's exact installed payload.")
+        }
     }
 }

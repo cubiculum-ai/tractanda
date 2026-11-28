@@ -511,7 +511,8 @@ class SourceEquivalenceTests(unittest.TestCase):
 
     def reviewed_memory_manifest_history(self):
         self.git('reset', '--hard', self.origin)
-        manifest = Path(__file__).resolve().parents[1].joinpath('Package.swift').read_bytes()
+        # Exact published poc.20 bytes, available in shallow and exported source checkouts.
+        manifest = Path(__file__).with_name('fixtures').joinpath('reviewed-poc20-package.swift').read_bytes()
         self.assertEqual(D.digest(manifest),
                          'c167088d7ff9168d6989d8e5fd3b551cddb225ef5d1e73b0ec1d60473af587c6')
         self.assertIn(D.digest(manifest), self.reviewed_packages)
