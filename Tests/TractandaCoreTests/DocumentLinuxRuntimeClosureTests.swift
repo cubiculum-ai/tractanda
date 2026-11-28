@@ -2,6 +2,7 @@
     import Crypto
     import Foundation
     import Glibc
+    import TractandaClient
     import XCTest
     @testable import TractandaCore
 
@@ -14,7 +15,7 @@
             try AttachmentFixtureCapacity.requireFree()
             let root = try GuardedFixtureDirectory.create(
                 prefix: "closure-", source: #fileID, test: #function)
-            for relative in ["", "lib", "lib/tractanda"] {
+            for relative in ["", "lib", "lib/tractanda", "licenses", "licenses/RuntimeSources"] {
                 try FileManager.default.createDirectory(
                     at: root.appendingPathComponent(relative),
                     withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -30,10 +31,25 @@
                 let arch = "amd64"
                 let machine = 62
             #endif
+            let manifestBytes = Data("fixture source manifest".utf8)
+            let manifestPath = "licenses/RuntimeSources/fixture.json"
+            let manifest = root.appendingPathComponent(manifestPath)
+            try manifestBytes.write(to: manifest)
+            try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: manifest.path)
+            let identity = DocumentConverterIdentity()
             let descriptor: [String: Any] = [
-                "schema": "tractanda.document-native-closure.v1", "operatingSystem": "linux",
+                "schema": "tractanda.document-native-closure.v2", "operatingSystem": "linux",
                 "architecture": arch, "backend": "tractanda.linux-raster.v1-pdfium-agg-srgb",
-                "runtimeBaseRevision": "61a4b20d4ad01b10466e8fc94c50402a9f994430",
+                "runtimeBaseRevision": "fixture-vmlx-revision",
+                "runtimeSource": [
+                    "schema": "tractanda.runtime-source-payload.v1",
+                    "vmlxRevision": "fixture-vmlx-revision", "mlxRevision": "fixture-mlx-revision",
+                    "runtimeCodeSHA256": identity.runtimeRevision,
+                    "executionSHA256": String(repeating: "b", count: 64),
+                    "sourceReceiptSHA256": String(repeating: "c", count: 64),
+                    "sourceManifestPath": manifestPath, "sourceManifestSHA256": digest(manifestBytes),
+                    "qualificationSHA256": String(repeating: "d", count: 64),
+                ],
                 "modelAssetsSHA256": "64894c93726b0b76d2eb5c20f001c61d6fc2eea1ef848b23773ba60cae9e00ef",
                 "preprocessing": "opaque-rgb-content-crop-hf4561-pillow123-grid-v2",
                 "parser": "doctags-strict-v1",
@@ -43,7 +59,11 @@
                     [
                         "path": "lib/private-fixture", "sha256": digest(bytes), "size": bytes.count,
                         "mode": 0o444,
-                    ]
+                    ],
+                    [
+                        "path": manifestPath, "sha256": digest(manifestBytes), "size": manifestBytes.count,
+                        "mode": 0o444,
+                    ],
                 ],
                 "privateDependencies": [
                     [
@@ -73,6 +93,35 @@
             XCTAssertEqual(try verify(value), value.1)
             // This focused guard fixture neither executes nor admits its fake ELF declaration.
             // OS entries are ABI/provider metadata, not SDK file hash/path pins.
+        }
+        func testHistoricalAndMismatchedSourceCannotReplaceSelectedSource() throws {
+            let value = try fixture()
+            defer { try? FileManager.default.removeItem(at: value.0) }
+            let path = value.0.appendingPathComponent(DocumentLinuxRuntimeClosure.relativePath)
+            let original = try Data(contentsOf: path)
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+            var source = try XCTUnwrap(object["runtimeSource"] as? [String: Any])
+            source["runtimeCodeSHA256"] = String(repeating: "e", count: 64)
+            object["runtimeSource"] = source
+            var altered = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+            try altered.write(to: path)
+            XCTAssertThrowsError(
+                try DocumentLinuxRuntimeClosure.verify(
+                    prefix: value.0.path, expected: digest(altered), architecture: value.2, owner: getuid())
+            ) {
+                XCTAssertTrue(String(describing: $0).contains("Selected native source provenance differs"))
+            }
+            object.removeValue(forKey: "runtimeSource")
+            object["schema"] = "tractanda.document-native-closure.v1"
+            object["runtimeBaseRevision"] = "61a4b20d4ad01b10466e8fc94c50402a9f994430"
+            altered = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+            try altered.write(to: path)
+            XCTAssertThrowsError(
+                try DocumentLinuxRuntimeClosure.verify(
+                    prefix: value.0.path, expected: digest(altered), architecture: value.2, owner: getuid())
+            ) {
+                XCTAssertTrue(String(describing: $0).contains("Historical native closure cannot stand in"))
+            }
         }
         func testChangedDescriptorAndChangedPrivateFileFailClosed() throws {
             let value = try fixture()

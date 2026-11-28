@@ -1099,15 +1099,15 @@ final class PersonalEnrollmentDaemonTests: XCTestCase, @unchecked Sendable {
             let offlineJob = try await privateCall(
                 bSocket, "status", ["operationID": secondMetadata.operationID])
             let reason = try XCTUnwrap(offlineJob["lastErrorCode"] as? String)
+            // Socket errors from a failed dial can reach enrollment as untyped transport errors.
+            // Enrollment reports those as enrollmentUnavailable.
             XCTAssertTrue(
-                ["membersOffline", "connectionFailed"].contains(reason),
-                "Expected the retained-member connection failure.")
+                ["membersOffline", "connectionFailed", "enrollmentUnavailable"].contains(reason),
+                "Expected the retained-member connection failure, got \(reason).")
             XCTAssertEqual(offlineJob["operationID"] as? String, secondMetadata.operationID)
-            XCTAssertTrue((offlineJob["stagedMembers"] as? [String] ?? []).isEmpty)
-            XCTAssertTrue((offlineJob["committedMembers"] as? [String] ?? []).isEmpty)
-            XCTAssertFalse(
-                ["staging", "committing", "copyingBaseline", "complete"].contains(
-                    offlineJob["phase"] as? String ?? ""))
+            XCTAssertEqual(offlineJob["phase"] as? String, "awaitingTarget")
+            XCTAssertEqual(offlineJob["stagedMembers"] as? [String], [])
+            XCTAssertEqual(offlineJob["committedMembers"] as? [String], [])
             let offlineB = try await status(bSocket)
             let offlineC = try await status(cSocket)
             XCTAssertEqual(offlineB.canonical.personal?.currentMembership, previous)
