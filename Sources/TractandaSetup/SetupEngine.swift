@@ -242,6 +242,8 @@ public final class SetupEngine {
             if let previous, previous.state == .active, previous.manifestSHA256 != digest, !upgrade {
                 throw SetupError("This instance already has another release. Use upgrade.")
             }
+            let coordinatedMacUpgrade = try admitMacCoordinatedUpgrade(
+                previous: previous, manifest: manifest, digest: digest, bundle: options.bundle)
             let layout17Original = try layout17MacOriginal(previous, manifest: manifest, digest: digest)
             let layout17WasRunning =
                 try layout17Original != nil && previous != nil
@@ -262,7 +264,7 @@ public final class SetupEngine {
             let account = try SystemAccountDirectory().user(named: roots.platform.serviceUser)
             guard account.uid != 0 else { throw SetupError("The server account must be unprivileged.") }
             let release = releaseURL(options, manifest: manifest, digest: digest)
-            if let old = previous?.embedding, manifest.embedding != old,
+            if let old = previous?.embedding, !EmbeddingPayload.sameModelRecipe(manifest.embedding, old),
                 !isSupportedBundledEmbeddingTransition(from: old, to: manifest.embedding)
             {
                 throw SetupError(
@@ -344,7 +346,9 @@ public final class SetupEngine {
             }
             let embeddingUpgrade =
                 previous.flatMap { previous in
-                    guard let old = previous.embedding, old != manifest.embedding else { return false }
+                    guard let old = previous.embedding,
+                        !EmbeddingPayload.sameModelRecipe(old, manifest.embedding)
+                    else { return false }
                     return isSupportedBundledEmbeddingTransition(from: old, to: manifest.embedding)
                 } ?? false
             if embeddingUpgrade { try prepareBundledEmbeddingUpgrade(&receipt) }
@@ -470,6 +474,7 @@ public final class SetupEngine {
                         if try semanticConfigurationSnapshot(receipt) != oldSemanticConfiguration {
                             try restoreSemanticConfiguration(oldSemanticConfiguration, after: receipt)
                         }
+                        receipt.embeddingConfigured = false
                     } catch {
                         semanticRollbackError = error
                     }
@@ -490,15 +495,25 @@ public final class SetupEngine {
                     try writeReceipt(receipt)
                     throw SetupError(receipt.recoveryReason!)
                 }
+                if coordinatedMacUpgrade {
+                    try blockCanonicalRollback(&receipt, error: error)
+                    throw SetupError(
+                        "Coordinated upgrade failed. Services remain stopped for recovery with the installed reader. "
+                            + error.localizedDescription)
+                }
                 do {
                     if let previous, previous.state == .active {
                         try requireCanonicalReader(previous, quiescent: true)
                     }
-                } catch {
-                    try blockCanonicalRollback(&receipt, error: error)
+                } catch let rollbackError {
+                    let original = (error as? TractandaError)?.description ?? error.localizedDescription
+                    let causes =
+                        "Initial installation failure: \(original) "
+                        + "Rollback verification failure: \(rollbackError.localizedDescription)"
+                    try blockCanonicalRollback(&receipt, error: SetupError(causes))
                     throw SetupError(
                         "Installation failed; canonical compatibility blocks rollback. Services remain stopped, the preparing receipt and all data/backups are retained. "
-                            + error.localizedDescription)
+                            + causes)
                 }
                 if profilesPublished { try? restoreGlobalProfiles(oldProfiles) }
                 if let semanticRollbackError {

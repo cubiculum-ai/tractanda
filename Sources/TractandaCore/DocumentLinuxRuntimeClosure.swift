@@ -24,12 +24,24 @@
             let version: String
             let requiredSymbolVersions: [String]
         }
+        struct RuntimeSource: Decodable {
+            let schema: String
+            let vmlxRevision: String
+            let mlxRevision: String
+            let runtimeCodeSHA256: String
+            let executionSHA256: String
+            let sourceReceiptSHA256: String
+            let sourceManifestPath: String
+            let sourceManifestSHA256: String
+            let qualificationSHA256: String
+        }
         struct Descriptor: Decodable {
             let schema: String
             let operatingSystem: String
             let architecture: String
             let backend: String
             let runtimeBaseRevision: String
+            let runtimeSource: RuntimeSource?
             let modelAssetsSHA256: String
             let preprocessing: String
             let parser: String
@@ -49,6 +61,21 @@
             try current.validate()  // Well-formed stored provenance and supported semantics.
             try current.validateCurrent()
             let prefix = "tractanda.docling-native.v2-idefics3-gelu-f32+linux-raster."
+            if current.converter == "tractanda.docling-native.v3-shared-source" {
+                #if arch(x86_64)
+                    let architecture = "amd64"
+                #elseif arch(arm64)
+                    let architecture = "arm64"
+                #else
+                    throw TractandaError("documentConverter", "Unsupported Linux document architecture")
+                #endif
+                guard
+                    let digest = DocumentConverterIdentity.approvedLinuxDescriptorSHA256(
+                        architecture: architecture, baseline: .compiled)
+                else { throw TractandaError("documentConverter", "Linux source descriptor is not admitted") }
+                try require(isHash(digest), "Invalid compiled source descriptor commitment")
+                return digest
+            }
             try require(current.converter.hasPrefix(prefix), "Linux native document profile is not admitted")
             let digest = String(current.converter.dropFirst(prefix.count))
             try require(isHash(digest), "Invalid compiled native descriptor commitment")
@@ -107,11 +134,12 @@
             ).data
             try require(sha256(data) == expected, "Native descriptor commitment differs")
             let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-            let keys: Set<String> = [
+            var keys: Set<String> = [
                 "schema", "operatingSystem", "architecture", "backend", "runtimeBaseRevision",
                 "modelAssetsSHA256", "preprocessing", "parser", "sourceRevisions", "patchSHA256s",
                 "buildProvenanceSHA256", "files", "privateDependencies", "osDependencies",
             ]
+            if object?["runtimeSource"] != nil { keys.insert("runtimeSource") }
             try require(Set(object?.keys.map { $0 } ?? []) == keys, "Unknown native closure fields")
             let rawFiles = object?["files"] as? [[String: Any]]
             try require(
@@ -121,16 +149,37 @@
             let descriptor = try JSONDecoder().decode(Descriptor.self, from: data)
             let identity = DocumentConverterIdentity()
             try require(
-                descriptor.schema == "tractanda.document-native-closure.v1"
+                descriptor.schema
+                    == (descriptor.runtimeSource == nil
+                        ? "tractanda.document-native-closure.v1" : "tractanda.document-native-closure.v2")
                     && descriptor.operatingSystem == "linux"
                     && descriptor.architecture == architecture
                     && descriptor.backend == "tractanda.linux-raster.v1-pdfium-agg-srgb"
-                    && descriptor.runtimeBaseRevision == "61a4b20d4ad01b10466e8fc94c50402a9f994430"
+                    && descriptor.runtimeBaseRevision
+                        == (descriptor.runtimeSource?.vmlxRevision
+                            ?? "61a4b20d4ad01b10466e8fc94c50402a9f994430")
                     && descriptor.modelAssetsSHA256
                         == "64894c93726b0b76d2eb5c20f001c61d6fc2eea1ef848b23773ba60cae9e00ef"
                     && descriptor.preprocessing == identity.preprocessing
                     && descriptor.parser == identity.parser && isHash(descriptor.buildProvenanceSHA256),
                 "Native profile/provenance differs")
+            if let source = descriptor.runtimeSource {
+                try require(
+                    source.schema == "tractanda.runtime-source-payload.v1"
+                        && identity.converter == "tractanda.docling-native.v3-shared-source"
+                        && source.runtimeCodeSHA256 == identity.runtimeRevision
+                        && isHash(source.runtimeCodeSHA256) && isHash(source.executionSHA256)
+                        && isHash(source.sourceReceiptSHA256) && isHash(source.qualificationSHA256)
+                        && descriptor.patchSHA256s.isEmpty
+                        && source.sourceManifestPath.hasPrefix("licenses/RuntimeSources/")
+                        && descriptor.files.contains {
+                            $0.path == source.sourceManifestPath && $0.sha256 == source.sourceManifestSHA256
+                        }, "Selected native source provenance differs from the compiled current profile")
+            } else {
+                try require(
+                    identity.runtimeRevision == "61a4b20d4ad01b10466e8fc94c50402a9f994430",
+                    "Historical native closure cannot stand in for a selected-source runtime")
+            }
             try require(
                 !descriptor.files.isEmpty && descriptor.files.count <= 256
                     && Set(descriptor.files.map(\.path)).count == descriptor.files.count,

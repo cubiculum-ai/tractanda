@@ -9,6 +9,25 @@ func clusterStatusCommand(
     sendForTesting: CLIRequestSender? = nil
 ) throws -> Bool {
     guard arguments.first == "cluster" else { return false }
+    if arguments.dropFirst().first == "features" || arguments.dropFirst().first == "enable-feature" {
+        let request: PeerExchangeRequest
+        switch Array(arguments.dropFirst()) {
+        case ["features"], ["features", "--json"]: request = .init("features.status")
+        default:
+            guard arguments.count == 3, arguments[1] == "enable-feature" else {
+                throw TractandaError("usage", "Use cluster features or cluster enable-feature FEATURE.")
+            }
+            request = .init("features.enable", ["feature": .text(arguments[2])])
+        }
+        var selected = options
+        selected.startsService = false
+        let object = try JSONSerialization.jsonObject(with: JSON.encode(request))
+        output(
+            try call(
+                selected.resolve(), "TractandaPeerPersonal/admin", object,
+                responseWait: .untilCompletion, sendForTesting: sendForTesting))
+        return true
+    }
     guard arguments == ["cluster", "status"] || arguments == ["cluster", "status", "--json"] else {
         throw TractandaError(
             "usage", "Use tractanda [--profile NAME | --socket PATH] cluster status [--json].")
@@ -48,6 +67,13 @@ func clusterStatusText(_ status: PeerOperatorStatus) -> String {
         "Loaded configuration: \(safe(runtime.configurationPath)); digest: \(safe(runtime.settingsDigest))",
     ]
     if let personal = canonical.personal {
+        if let installed = personal.installedFeatures, let enabled = personal.enabledFeatures {
+            lines.append(
+                "Installed feature readers: "
+                    + (installed.isEmpty ? "none" : installed.joined(separator: ", ")))
+            lines.append(
+                "Enabled feature writes: " + (enabled.isEmpty ? "none" : enabled.joined(separator: ", ")))
+        }
         lines.append("Current membership: \(safe(personal.currentMembershipDigest))")
         if let membership = personal.currentMembership {
             for member in membership.members.sorted(by: { $0.replicaID < $1.replicaID }) {

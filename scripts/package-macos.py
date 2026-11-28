@@ -53,15 +53,142 @@ def copy_tree(source, target):
     shutil.copytree(source, target, dirs_exist_ok=True)
 
 
-def embedding_descriptor(host, model_directory, runner=None):
+def selected_runtime_receipt(path):
+    spec = importlib.util.spec_from_file_location('package_vmlx_source', ROOT / 'scripts/vmlx-source.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024**2:
+        raise ValueError('Runtime source receipt must be a bounded regular JSON file.')
+    receipt = json.loads(path.read_text())
+    if receipt.get('schema') == 'tractanda.vmlx-public-source.v1':
+        public_runtime_record(receipt)
+    else:
+        module.validate_receipt(receipt)
+    return receipt
+
+
+def public_runtime_record(receipt):
+    """Publish exact source identity without exposing private paths or held-stack rows."""
+    keys = {'schema', 'repository', 'publicRepository', 'revision', 'tree', 'submodules',
+            'gitmodules', 'runtimeCodeSHA256', 'behaviorSources', 'captureReceiptSHA256'}
+    if receipt.get('schema') == 'tractanda.vmlx-public-source.v1':
+        if set(receipt) != keys:
+            raise ValueError('Invalid public runtime source fields.')
+        result = receipt
+    else:
+        spec = importlib.util.spec_from_file_location('public_vmlx_source', ROOT / 'scripts/vmlx-source.py')
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        module.validate_receipt(receipt)
+        result = {key: receipt[key] for key in ('repository', 'revision', 'tree', 'submodules',
+                  'runtimeCodeSHA256', 'behaviorSources')}
+        result.update(schema='tractanda.vmlx-public-source.v1',
+                      publicRepository=receipt['repository'] if receipt['mode'] != 'local' else
+                          'https://github.com/cubiculum-ai/vmlx-swift.git',
+                      gitmodules=receipt.get('gitmodules', []), captureReceiptSHA256=receipt['receiptSHA256'])
+    if (result['repository'] not in ('local-shared', 'https://github.com/cubiculum-ai/vmlx-swift.git',
+                                     'https://github.com/osaurus-ai/vmlx-swift.git')
+            or result['publicRepository'] not in ('https://github.com/cubiculum-ai/vmlx-swift.git',
+                                                 'https://github.com/osaurus-ai/vmlx-swift.git')
+            or not re.fullmatch('[0-9a-f]{40}', result['revision'])
+            or not re.fullmatch('[0-9a-f]{40}', result['tree'])
+            or any(not re.fullmatch('[0-9a-f]{64}', result[key]) for key in
+                   ('runtimeCodeSHA256', 'captureReceiptSHA256'))):
+        raise ValueError('Invalid public runtime source identity.')
+    for key in ('submodules', 'gitmodules', 'behaviorSources'):
+        if not isinstance(result[key], list) or len(result[key]) > 256:
+            raise ValueError('Public source provenance inventory exceeds its bound.')
+        for row in result[key]:
+            path = row.get('path', '')
+            if not isinstance(path, str) or path.startswith('/') or '..' in Path(path).parts:
+                raise ValueError('Public source provenance paths must be repository-relative.')
+    raw = json.dumps(result, sort_keys=True)
+    if '/Users/' in raw or 'held' in result or 'stacks' in result:
+        raise ValueError('Private runtime capture annotations cannot enter a public payload.')
+    return result
+
+
+def runtime_execution_sha256(record):
+    stable = {'runtimeCodeSHA256': record['runtimeCodeSHA256'],
+              'behaviorSources': sorted(record['behaviorSources'], key=lambda row: row['path'])}
+    return hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def verify_selected_runtime_candidate(host, receipt=None, runner=None):
+    """Source binding is evidence, never runtime qualification or an admission grant."""
+    invoke = run if runner is None else runner
+    try:
+        raw = invoke(str(host), '--runtime-source-v1')
+    except RuntimeError:
+        if receipt is not None:
+            raise ValueError('Selected helper has no compiled runtime source binding.')
+        return None  # Historical helper; finite historical descriptor validation still applies.
+    try:
+        metadata = json.loads(raw)
+    except (TypeError, ValueError) as error:
+        raise ValueError('Invalid compiled runtime source binding.') from error
+    keys = {'schema', 'vmlxRevision', 'mlxRevision', 'runtimeCodeSHA256', 'receiptSHA256', 'qualified'}
+    if (not isinstance(metadata, dict) or set(metadata) != keys
+            or metadata['schema'] != 'tractanda.compiled-runtime-source.v1'
+            or not re.fullmatch('[0-9a-f]{40}', metadata['vmlxRevision'])
+            or not re.fullmatch('[0-9a-f]{40}', metadata['mlxRevision'])
+            or not re.fullmatch('[0-9a-f]{64}', metadata['receiptSHA256'])
+            or not re.fullmatch('[0-9a-f]{64}', metadata['runtimeCodeSHA256'])
+            or type(metadata['qualified']) is not bool):
+        raise ValueError('Invalid compiled runtime source binding.')
+    if receipt is not None:
+        mlx = next(row['revision'] for row in receipt['submodules'] if row['path'] == 'Source/Cmlx/mlx')
+        capture_sha = receipt.get('receiptSHA256', receipt.get('captureReceiptSHA256'))
+        if (metadata['vmlxRevision'], metadata['mlxRevision'], metadata['runtimeCodeSHA256'], metadata['receiptSHA256']) != (
+                receipt['revision'], mlx, receipt['runtimeCodeSHA256'], capture_sha):
+            raise ValueError('Compiled helper differs from selected runtime source receipt.')
+    return metadata
+
+
+def runtime_source_payload(receipt, role, platform, arch, admitted=True):
+    spec = importlib.util.spec_from_file_location('package_vmlx_binding', ROOT / 'scripts/vmlx-source.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    record = public_runtime_record(receipt)
+    mlx = next(row['revision'] for row in record['submodules'] if row['path'] == 'Source/Cmlx/mlx')
+    execution = runtime_execution_sha256(record)
+    registry = json.loads((ROOT / 'Sources/TractandaSetup/Resources/runtime-source-admissions.json').read_text())
+    if registry.get('schema') != 'tractanda.runtime-source-admissions.v1':
+        raise ValueError('Invalid selected runtime admission registry.')
+    matches = [entry for entry in registry['entries'] if entry['component'] == role
+               and entry['platform'] == platform and entry['arch'] == arch
+               and entry['runtimeCodeSHA256'] == receipt['runtimeCodeSHA256']
+               and entry['executionSHA256'] == execution]
+    if len(matches) > 1 or (admitted and (len(matches) != 1 or matches[0]['qualificationSHA256'] == '0' * 64)):
+        raise ValueError('Selected runtime requires focused qualification and finite package admission.')
+    raw = (json.dumps(record, indent=2, sort_keys=True) + '\n').encode()
+    return {'schema': 'tractanda.runtime-source-payload.v1', 'vmlxRevision': receipt['revision'],
+            'mlxRevision': mlx, 'runtimeCodeSHA256': receipt['runtimeCodeSHA256'], 'executionSHA256': execution, 'sourceReceiptSHA256': record['captureReceiptSHA256'],
+            'sourceManifestPath': 'licenses/RuntimeSources/' + role + '.json',
+            'sourceManifestSHA256': hashlib.sha256(raw).hexdigest(),
+            'qualificationSHA256': matches[0]['qualificationSHA256'] if matches else '0' * 64}
+
+
+def embedding_descriptor(host, model_directory, runner=None, runtime_source=None, platform='macos', arch='arm64'):
     """Require the actual helper's pinned profile; weights may be provisioned on demand."""
     profile = json.loads((run if runner is None else runner)(str(host), '--describe'))
+    source = None
+    runtime_revision = '61a4b20d4ad01b10466e8fc94c50402a9f994430'
+    if runtime_source is not None:
+        verify_selected_runtime_candidate(host, runtime_source, runner)
+        source = runtime_source_payload(runtime_source, 'embeddings', platform, arch)
+        runtime_revision = source['vmlxRevision']
     if (profile.get('alias') != 'tractanda-granite-embedding-311m-multilingual-r2-vmlx-fp32-44399559'
             or profile.get('modelRevision') != '44399559930365213510b1ee2eb15ded83374f0e'
-            or profile.get('vmlxRevision') != '61a4b20d4ad01b10466e8fc94c50402a9f994430'
+            or profile.get('vmlxRevision') != runtime_revision
             or profile.get('dimensions') != 768 or profile.get('pooling') != 'cls'
             or profile.get('normalization') != 'l2'):
         raise ValueError('The embedding helper does not describe the bundled Granite profile.')
+    if source is not None:
+        expected_revision = ('44399559930365213510b1ee2eb15ded83374f0e:weights-bf16:compute-f32:'
+            'dcb6431bfa6e817fe100a2b0521360cec3383963b03fa966b685de18ca310d31:runtime-code-'
+            + source['runtimeCodeSHA256'])
+        if profile.get('revision') != expected_revision:
+            raise ValueError('Embedding semantic recipe differs from the captured runtime code identity.')
     artifact = model_artifacts()['granite-embedding-311m-multilingual-r2']
     assets = profile.get('assets')
     expected_assets = {entry['path']: entry['sha256'] for entry in artifact['files']}
@@ -69,12 +196,15 @@ def embedding_descriptor(host, model_directory, runner=None):
         raise ValueError('The embedding helper has no pinned model asset set.')
     if model_directory is not None:
         validate_artifact_directory(model_directory, artifact)
-    return {
+    result = {
         'backend': 'vmlx-granite-embedding-f32-v1',
         'modelDirectory': 'models/granite-embedding-311m-multilingual-r2',
         'model': profile['alias'], 'modelRevision': profile['revision'],
         'dimensions': profile['dimensions'],
     }
+    if source is not None:
+        result['runtimeSource'] = source
+    return result
 
 
 def metal_resource_identity(path):
@@ -247,15 +377,19 @@ def verify_document_protocols(converter):
     return value
 
 
-def document_descriptor(converter, model_directory):
+def document_descriptor(converter, model_directory, runtime_source=None):
     if converter.is_symlink() or not stat.S_ISREG(converter.stat().st_mode) or not os.access(converter, os.X_OK):
         raise ValueError('Document converter must be a regular executable.')
     if run('/usr/bin/lipo', '-archs', str(converter)).strip() != 'arm64':
         raise ValueError('Document converter must target macOS arm64.')
     verify_document_protocols(converter)
+    metadata = verify_selected_runtime_candidate(converter, runtime_source)
+    if metadata is not None and runtime_source is None:
+        raise ValueError('Selected document helper requires its exact runtime-source.json; historical identity cannot be relabelled.')
+    source = runtime_source_payload(runtime_source, 'documents', 'macos', 'arm64') if runtime_source else None
     manifest = ROOT / MODEL_MANIFEST
     patches = ROOT / 'Packages/TractandaDocuments/RuntimePatches/manifest.json'
-    if digest(manifest) != MODEL_MANIFEST_SHA or digest(patches) != PATCH_MANIFEST_SHA:
+    if digest(manifest) != MODEL_MANIFEST_SHA or (source is None and digest(patches) != PATCH_MANIFEST_SHA):
         raise ValueError('Pinned Docling model/runtime manifest differs.')
     artifacts = model_artifacts()
     docling_artifact = artifacts['granite-docling-258m-mlx']
@@ -263,7 +397,7 @@ def document_descriptor(converter, model_directory):
     if model_directory is not None:
         validate_artifact_directory(model_directory, docling_artifact)
         validate_docling_model(model_directory)
-    return {
+    result = {
         'converterPath': 'bin/tractanda-document-converter',
         'identity': {'converter': 'tractanda.docling-native.v2-idefics3-gelu-f32',
                      'model': 'ibm-granite/granite-docling-258M-mlx',
@@ -288,6 +422,15 @@ def document_descriptor(converter, model_directory):
                         'licenses/optional-embedding-host/vmlx-swift/LICENSE',
                         'licenses/optional-embedding-host/vmlx-swift/ACKNOWLEDGMENTS.md'],
     }
+    if source is not None:
+        for key in list(result):
+            if key.startswith('runtimePatch'):
+                del result[key]
+        result['runtimeSource'] = source
+        result['runtimeRepository'] = runtime_source['repository']
+        result['identity']['runtimeRevision'] = source['runtimeCodeSHA256']
+        result['identity']['converter'] = 'tractanda.docling-native.v3-shared-source'
+    return result
 
 
 def validate_docling_source_artifact(artifact):
@@ -298,7 +441,15 @@ def validate_docling_source_artifact(artifact):
         raise ValueError('Docling artifact entries differ from the pinned source model manifest.')
 
 
-def copy_docling_payload(converter, model_directory, output, descriptor):
+def copy_runtime_source(output, summary, receipt):
+    destination = output / summary['sourceManifestPath']
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(json.dumps(public_runtime_record(receipt), indent=2, sort_keys=True) + '\n')
+    if digest(destination) != summary['sourceManifestSHA256']:
+        raise ValueError('Selected runtime source manifest changed during copy.')
+
+
+def copy_docling_payload(converter, model_directory, output, descriptor, runtime_source=None):
     shutil.copy2(converter, output / descriptor['converterPath'])
     for bundle in selected_resource_bundles(converter.parent):
         merge_resource_bundle(bundle, output / 'bin' / bundle.name)
@@ -312,9 +463,12 @@ def copy_docling_payload(converter, model_directory, output, descriptor):
     for name in ('Granite-Docling-LICENSE', 'Granite-Docling-MODEL-NOTICE.md', 'Pillow-LICENSE'):
         shutil.copyfile(notices / name, destination / name)
     shutil.copyfile(ROOT / MODEL_MANIFEST, output / descriptor['modelManifestPath'])
-    patches = ROOT / 'Packages/TractandaDocuments/RuntimePatches'
-    shutil.copyfile(patches / 'manifest.json', output / descriptor['runtimePatchManifestPath'])
-    shutil.copyfile(patches / 'vmlx-61a4b20-idefics3-gelu-f32.patch', output / descriptor['runtimePatchPath'])
+    if runtime_source is None:
+        patches = ROOT / 'Packages/TractandaDocuments/RuntimePatches'
+        shutil.copyfile(patches / 'manifest.json', output / descriptor['runtimePatchManifestPath'])
+        shutil.copyfile(patches / 'vmlx-61a4b20-idefics3-gelu-f32.patch', output / descriptor['runtimePatchPath'])
+    else:
+        copy_runtime_source(output, descriptor['runtimeSource'], runtime_source)
     for path in descriptor['noticePaths']:
         if not (output / path).is_file():
             raise ValueError('Missing document runtime/model notice: ' + path)
@@ -371,6 +525,8 @@ def main():
     parser.add_argument('--document-converter', type=Path, required=True,
                         help='Built local document converter; model weights are optional.')
     parser.add_argument('--document-model-directory', type=Path)
+    parser.add_argument('--embedding-runtime-source', type=Path, help='Exact runtime-source.json from the helper compiler.')
+    parser.add_argument('--document-runtime-source', type=Path, help='Exact runtime-source.json from the helper compiler.')
     parser.add_argument('--include-model-weights', action='store_true',
                         help='Include both complete pinned model directories for offline operation.')
     args = parser.parse_args()
@@ -389,7 +545,11 @@ def main():
         parser.error('--include-model-weights requires both complete model directories; omit both for a slim package.')
     if bool(args.model_directory) != bool(args.document_model_directory):
         parser.error('Offline packages must include both model directories or neither.')
-    document = (document_descriptor(args.document_converter, args.document_model_directory)
+    embedding_source = selected_runtime_receipt(args.embedding_runtime_source) if args.embedding_runtime_source else None
+    document_source = selected_runtime_receipt(args.document_runtime_source) if args.document_runtime_source else None
+    preflight_embedding = embedding_descriptor(args.embeddings_host, args.model_directory,
+        runtime_source=embedding_source) if args.embeddings_host else None
+    document = (document_descriptor(args.document_converter, args.document_model_directory, document_source)
                 if args.document_converter else None)
     resource_roots = [products]
     if args.embeddings_host:
@@ -420,7 +580,9 @@ def main():
     embedding = None
     if args.embeddings_host:
         host = args.embeddings_host.resolve()
-        embedding = embedding_descriptor(host, args.model_directory.resolve() if args.model_directory else None)
+        embedding = preflight_embedding
+        if embedding_source is not None:
+            copy_runtime_source(output, embedding['runtimeSource'], embedding_source)
         shutil.copy2(host, output / 'bin/tractanda-embeddings')
         identifiers['tractanda-embeddings'] = 'ai.tractanda.embeddings'
         for bundle in selected_resource_bundles(host.parent):
@@ -434,7 +596,7 @@ def main():
             if not (output / 'licenses/Granite' / name).is_file():
                 raise ValueError('Missing bundled Granite/tokenizer notice: ' + name)
     if document:
-        copy_docling_payload(args.document_converter, args.document_model_directory, output, document)
+        copy_docling_payload(args.document_converter, args.document_model_directory, output, document, document_source)
         identifiers['tractanda-document-converter'] = 'ai.tractanda.document-converter'
     prepare_signed_metal_layout(output)
     scan = []

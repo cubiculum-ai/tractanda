@@ -7,6 +7,7 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 IFS= read -r release < "$script_dir/release-path"
 base='/Library/Tractanda/Software'
 installation='/Library/Tractanda/Installation'
+configuration='/Library/Tractanda/Configuration'
 case "$release" in "$base/releases/"*) ;; *) echo 'Invalid release destination.' >&2; exit 1;; esac
 
 for directory in /Library /Library/Tractanda "$base" "$base/releases" "$release"; do
@@ -23,6 +24,10 @@ for directory in /Library /Library/Tractanda "$base" "$base/releases" "$release"
 done
 
 : > "$script_dir/stopped-instances"
+if [ -f "$script_dir/coordinated-capability" ]; then
+    . "$script_dir/coordinated-upgrade.sh"
+    if require_coordinated_hold; then exit 0; fi
+fi
 # New releases have new paths and do not overwrite running binaries. When
 # reinstalling an existing release, verify it before pausing its registered peers.
 if [ -d "$release" ]; then

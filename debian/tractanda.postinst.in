@@ -31,7 +31,7 @@ TRACTANDA_PACKAGE_DESCRIPTOR_EOF
 esac
 if [ -x "$helper" ]; then
  if [ "$lifecycle" = configure ]; then
-  set -- configure-helper "$helper"
+  set -- configure-helper "$helper" "$descriptor"
  else
   set -- verify-helper "$helper"
  fi

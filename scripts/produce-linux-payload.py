@@ -36,6 +36,7 @@ PRODUCTS = ('tractanda', 'tractanda-tui', 'tractanda-mcp', 'tractanda-auth-helpe
 PROBE_BYTES = 64 * 1024
 COMPILER_THREADS = 4
 SWIFT_6_4 = re.compile(r'Swift version 6\.4(?:\.[0-9]+)?(?:\s|$)')
+# Historical registry identity only. New compiler candidates bind runtimeSource explicitly.
 RUNTIME = '61a4b20d4ad01b10466e8fc94c50402a9f994430'
 MODELS = {'embeddings': '44399559930365213510b1ee2eb15ded83374f0e',
           'documents': 'a8b999991fe8c521a0cec749973414eaaf823731'}
@@ -48,12 +49,68 @@ SOURCE_FILES = ('Package.swift', 'Package.resolved', 'VERSION', 'scripts/produce
                 'scripts/package-linux.py', 'scripts/package-macos.py', 'scripts/validate-docling-model.py',
                 'config/model-artifacts.json', 'debian/linux-runtime-inputs.json')
 EXECUTION_SOURCE_PROFILE = 'tractanda.linux-helper-execution-source.v1'
+SELECTED_EXECUTION_SOURCE_PROFILE = 'tractanda.linux-helper-execution-source.v2'
 EXECUTION_PACKAGES = {'embeddings': 'Packages/TractandaEmbeddings', 'documents': 'Packages/TractandaDocuments'}
 EXECUTION_RECIPES = ('scripts/build-linux-ml-component.py', 'scripts/produce-linux-payload.py',
                      'scripts/package-linux.py', 'scripts/package-macos.py')
+RETAINED_ARTIFACT_REVIEW_PATHS = {
+    'scripts/produce-linux-payload.py',
+    'Packages/TractandaClient/Sources/TractandaClient/GeneratedLinuxDocumentConverterDigests.swift',
+    'Packages/TractandaDocuments/Sources/TractandaDocumentConverter/GeneratedLinuxDocumentClosure.swift',
+}
+DOCTAGS_SDK_REVIEW_PATHS = {
+    'Packages/TractandaClient/Sources/TractandaClient/AttachmentDocument.swift',
+    'Packages/TractandaClient/Sources/TractandaClient/DoclingPage.swift',
+    'Packages/TractandaClient/Sources/TractandaClient/DoclingStoredInterpretation.swift',
+}
+RUNTIME_ADMISSIONS = 'Sources/TractandaSetup/Resources/runtime-source-admissions.json'
 
 
-def execution_source(root, role, compiled_files=None):
+def selected_runtime_module():
+    spec = importlib.util.spec_from_file_location('selected_vmlx_source', ROOT / 'scripts/vmlx-source.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def github_pin_locations(location):
+    """Return a direct GitHub HTTPS repository and its optional Git suffix alias."""
+    if isinstance(location, str):
+        match = re.fullmatch(
+            r'(https://github\.com/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/([A-Za-z0-9_.-]+?))(?:\.git)?', location)
+        if match and match[2] not in ('.', '..') and not match[2].endswith('.git'):
+            return match[1], match[1] + '.git'
+    return (location,)
+
+
+def selected_consumer_pins(pins):
+    """Compare the workspace graph independently of the selected vmlx package."""
+    result = []
+    for pin in pins:
+        if pin['identity'] == 'vmlx-swift':
+            continue
+        # Transitive manifests may supply either spelling. Retain the actual
+        # resolved locks and normalize only the comparison.
+        if pin.get('kind') == 'remoteSourceControl' and 'location' in pin:
+            pin = {**pin, 'location': github_pin_locations(pin['location'])[0]}
+        result.append(pin)
+    return result
+
+
+def runtime_lock_bytes(data):
+    value = json.loads(data, object_pairs_hook=B.unique)
+    if (not isinstance(value, dict) or not isinstance(value.get('pins'), list)
+            or any(not isinstance(pin, dict) or not isinstance(pin.get('identity'), str) for pin in value['pins'])
+            or len({pin['identity'] for pin in value['pins']}) != len(value['pins'])):
+        raise ValueError('Selected consumer lockfile has an invalid pinned graph.')
+    # The reviewed selector supplies vmlx separately. GitHub location aliases
+    # normalize without changing any dependency kind, identity or state.
+    value = {key: item for key, item in value.items() if key != 'originHash'}
+    value['pins'] = selected_consumer_pins(value['pins'])
+    return B.canonical(value)
+
+
+def execution_source(root, role, compiled_files=None, runtime_source=None):
     """Bind helper execution inputs, independently of document/cluster semantics.
 
     This is a conservative package source closure, not a claim that every file
@@ -65,7 +122,13 @@ def execution_source(root, role, compiled_files=None):
     """
     root = Path(root).resolve(strict=True)
     pending = [root / EXECUTION_PACKAGES[role]]
-    selected = list(EXECUTION_RECIPES) + ['Packages/TractandaDocuments/RuntimePatches']
+    selected = list(EXECUTION_RECIPES)
+    if runtime_source is None:
+        selected.append('Packages/TractandaDocuments/RuntimePatches')
+    runtime = selected_runtime_module() if runtime_source is not None else None
+    if runtime is not None:
+        runtime.validate_receipt(runtime_source)
+        selected += ['scripts/vmlx-source.py', 'scripts/build-vmlx-helper.py', 'scripts/snapshot-vmlx-source.py']
     seen = set()
     while pending:
         package = Path(os.path.normpath(pending.pop()))
@@ -82,6 +145,10 @@ def execution_source(root, role, compiled_files=None):
         if lock.exists() or lock.is_symlink():
             selected.append(lock.relative_to(root).as_posix())
         text = B.captured_bytes(manifest, 1024**2).decode('utf-8')
+        if 'let runtimeDependency: Package.Dependency' in text:
+            if runtime is None:
+                raise ValueError('Selected runtime source receipt is required for the reviewed shared dependency.')
+            text = runtime.consumer_manifest(text)
         calls = re.findall(r'\.package\s*\(([^()]*)\)', text)
         if len(calls) != len(re.findall(r'\.package\b', text)):
             raise ValueError('Execution source package declarations require reviewed literal syntax.')
@@ -94,12 +161,49 @@ def execution_source(root, role, compiled_files=None):
             elif not re.search(r'\burl\s*:\s*"[^"\\]+"', call):
                 raise ValueError('Execution source package declarations require reviewed literal syntax.')
     files = rows(root, roots=selected, skip=SKIP)
+    generated, normalized_lock = None, None
+    if runtime is not None:
+        package = root / EXECUTION_PACKAGES[role]
+        target = 'TractandaDocumentConverter' if role == 'documents' else 'TractandaEmbeddingsHost'
+        generated = (package / 'Sources' / target / 'RuntimeBuildIdentity.swift').relative_to(root).as_posix()
+        expected = runtime.stamp_bytes(package, runtime_source)
+        template = runtime.template_bytes(package)
+        actual = B.captured_bytes(root / generated, 64 * 1024)
+        if actual not in (template, expected):
+            raise ValueError('Runtime build identity is neither the exact template nor selected-source stamp.')
+        files = [{**row, 'sha256': sha(expected), 'size': len(expected)} if row['path'] == generated else row
+                 for row in files]
+        lock = package / 'Package.resolved'
+        if lock.exists():
+            normalized_lock = lock.relative_to(root).as_posix()
+            lock_data = B.captured_bytes(lock, 1024**2)
+            normalized_data = runtime_lock_bytes(lock_data)
+            files = [{**row, 'sha256': sha(normalized_data), 'size': len(normalized_data)}
+                     if row['path'] == normalized_lock else row for row in files]
     if compiled_files is not None:
         captured = {row['path']: row for row in compiled_files}
+        if generated is not None and generated in captured:
+            row = captured[generated]
+            if row['sha256'] == sha(template) and row['size'] == len(template):
+                captured[generated] = {**row, 'sha256': sha(expected), 'size': len(expected)}
+        if normalized_lock is not None and normalized_lock in captured:
+            row = captured[normalized_lock]
+            # Input receipts captured before resolve bind the tracked source lock.
+            # Only its origin hash/runtime pin may differ; all transitive pins remain bound.
+            original_lock = ROOT / normalized_lock
+            candidates = [lock_data]
+            if original_lock.exists():
+                candidates.append(B.captured_bytes(original_lock, 1024**2))
+            if any(row['sha256'] == sha(data) and row['size'] == len(data)
+                   and runtime_lock_bytes(data) == normalized_data for data in candidates):
+                captured[normalized_lock] = {**row, 'sha256': sha(normalized_data), 'size': len(normalized_data)}
         if len(captured) != len(compiled_files) or any(captured.get(row['path']) != row for row in files):
             raise ValueError('Execution source closure differs from the actual frozen compiler input receipt.')
-    return {'profile': EXECUTION_SOURCE_PROFILE, 'component': role,
-            'files': files, 'filesSHA256': sha(B.canonical(files))}
+    result = {'profile': SELECTED_EXECUTION_SOURCE_PROFILE if runtime is not None else EXECUTION_SOURCE_PROFILE,
+              'component': role, 'files': files, 'filesSHA256': sha(B.canonical(files))}
+    if runtime is not None:
+        result['runtimeSource'] = runtime_source
+    return result
 
 
 def core_products(version):
@@ -214,8 +318,11 @@ def source_rows(root=ROOT):
 
 def registry(arch, build_os=B.PRIMARY_BUILD_OS):
     value = B.read_json(REGISTRY)
-    if (not isinstance(value, dict) or set(value) != {'profile', 'runtimeRevision', 'baselines'}
-            or value['profile'] != 'tractanda.linux-runtime-inputs.v2' or value['runtimeRevision'] != RUNTIME
+    historical = (isinstance(value, dict) and set(value) == {'profile', 'runtimeRevision', 'baselines'}
+                  and value['profile'] == 'tractanda.linux-runtime-inputs.v2' and value['runtimeRevision'] == RUNTIME)
+    selected = (isinstance(value, dict) and set(value) == {'profile', 'baselines'}
+                and value['profile'] == 'tractanda.linux-runtime-inputs.v3')
+    if (not (historical or selected)
             or not isinstance(value['baselines'], dict) or set(value['baselines']) != set(B.GLIBC_LIMITS)):
         raise ValueError('Tracked packaging input registry is invalid.')
     for architectures in value['baselines'].values():
@@ -248,20 +355,64 @@ def file_entry(value):
     return value
 
 
+def validate_component_execution(value, role, arch, expected_manifest, compiled_files=None):
+    runtime_source = value.get('runtimeSource')
+    actual = value['executionSource']
+    current = execution_source(ROOT, role, compiled_files=compiled_files, runtime_source=runtime_source)
+    if actual == current:
+        return
+
+    # Finite reuse of a retained helper keeps its real compiler receipt. A
+    # reviewed tuple binds both complete closures and the exact manifest that
+    # names the verified artifact tree. The reviewed DocTags SDK edits concern
+    # interpretation of saved pages. Neither native helper consumes those types.
+    if runtime_source is not None and value['baseline']['buildOS'] == B.PRIMARY_BUILD_OS:
+        allowed = RETAINED_ARTIFACT_REVIEW_PATHS
+        added = set()
+        if (ROOT / 'VERSION').read_text().strip() in ('0.1.0-poc.22', '0.1.0-poc.23', '0.1.0-poc.24'):
+            allowed = allowed | DOCTAGS_SDK_REVIEW_PATHS
+            added = {'Packages/TractandaClient/Sources/TractandaClient/DoclingStoredInterpretation.swift'}
+        payload = B.MAC.runtime_source_payload(runtime_source, role, 'linux', B.ARCH[arch][0])
+        registry = B.read_json(ROOT / RUNTIME_ADMISSIONS)
+        reviewed = {
+            'componentManifestSHA256': expected_manifest,
+            'compilerFilesSHA256': sha(B.canonical(actual['files'])),
+            'packageFilesSHA256': current['filesSHA256'],
+        }
+        if (actual['filesSHA256'] == reviewed['compilerFilesSHA256']
+                and {**actual, 'files': current['files'], 'filesSHA256': current['filesSHA256']} == current
+                and [row['path'] for row in actual['files']] == [row['path'] for row in current['files']
+                    if row['path'] not in added]
+                and [row for row in actual['files'] if row['path'] not in allowed]
+                == [row for row in current['files'] if row['path'] not in allowed]
+                and any(entry['component'] == role and entry['platform'] == 'linux'
+                        and entry['arch'] == B.ARCH[arch][0]
+                        and all(entry[key] == payload[key] for key in (
+                            'runtimeCodeSHA256', 'executionSHA256', 'qualificationSHA256'))
+                        and entry.get('retainedLinuxArtifact') == reviewed for entry in registry['entries'])):
+            return
+    raise ValueError('Component execution source is missing or changed; rebuild and review admission: ' + role)
+
+
 def component(path, root, role, arch, expected, build_os=B.DEBIAN_BUILD_OS):
     value = B.read_json(path, 16 * 1024**2)
     if isinstance(value, dict) and 'executionSource' not in value:
         raise ValueError('Component execution source binding is missing; rebuild and review admission: ' + role)
     keys = {'profile', 'component', 'arch', 'baseline', 'modelRevision', 'runtimeRevision', 'sourceInputsSHA256', 'executionSource',
             'recipe', 'patches', 'toolchain', 'files', 'dynamicLoads', 'runtimeNotices', 'documentExtraction'}
+    runtime_source = value.get('runtimeSource') if isinstance(value, dict) else None
+    if runtime_source is not None:
+        selected_runtime_module().validate_receipt(runtime_source)
+        keys.add('runtimeSource')
     if (not isinstance(value, dict) or set(value) != keys or sha(B.canonical(value)) != expected
-            or value['profile'] != 'tractanda.linux-component-artifacts.v2' or value['component'] != role
-            or value['arch'] != arch or value['runtimeRevision'] != RUNTIME or value['modelRevision'] != MODELS[role]
+            or value['profile'] != ('tractanda.linux-component-artifacts.v3' if runtime_source else 'tractanda.linux-component-artifacts.v2') or value['component'] != role
+            or value['arch'] != arch or value['runtimeRevision'] != (runtime_source['revision'] if runtime_source else RUNTIME) or value['modelRevision'] != MODELS[role]
             or not hash_string(value['sourceInputsSHA256'])
             or value['baseline'] != {'buildOS': build_os, 'minimumCPU': B.ARCH[arch][2], 'swiftABI': '6.4'}):
         raise ValueError('Unapproved or mismatched normalized component manifest: ' + role)
-    if value['executionSource'] != execution_source(ROOT, role):
-        raise ValueError('Component execution source is missing or changed; rebuild and review admission: ' + role)
+    validate_component_execution(value, role, arch, expected)
+    if runtime_source is not None:
+        B.MAC.runtime_source_payload(runtime_source, role, 'linux', B.ARCH[arch][0])
     tool = value['toolchain']
     if (not isinstance(tool, dict) or set(tool) != {'version', 'swiftSHA256', 'swiftFrontendSHA256', 'clangSHA256'}
             or not isinstance(tool['version'], str) or not SWIFT_6_4.match(tool['version'])
@@ -483,8 +634,11 @@ def child(arguments, work, environment, maximum, timeout=DEFAULT_BUILD_TIMEOUT_S
 
 def descriptor_runner(work, environment, maximum, storage_guard=None):
     def describe(*arguments):
-        if len(arguments) != 2 or arguments[1] != '--describe' or Path(arguments[0]).name != 'tractanda-embeddings':
-            raise ValueError('Only the fixed embedding descriptor probe is permitted.')
+        allowed = {('tractanda-embeddings', '--describe'),
+                   ('tractanda-embeddings', '--runtime-source-v1'),
+                   ('tractanda-document-converter', '--runtime-source-v1')}
+        if len(arguments) != 2 or (Path(arguments[0]).name, arguments[1]) not in allowed:
+            raise ValueError('Only the fixed embedding descriptor or runtime-source metadata probe is permitted.')
         fixed = (str(Path(arguments[0]).absolute()), arguments[1])
         if storage_guard is None:
             return child(fixed, work, environment, maximum, timeout=60, capture=True)
@@ -561,7 +715,7 @@ def mirrored_pins(source, mirrors):
     supplied = B.read_json(mirrors)
     if not isinstance(supplied, dict) or set(supplied) != {p['identity'] for p in pins}:
         raise ValueError('Offline mirrors must cover exactly the frozen root Package.resolved pins.')
-    config = []
+    config = {}
     for pin in pins:
         mirror = Path(supplied[pin['identity']])
         if not mirror.is_absolute() or mirror.is_symlink() or not mirror.is_dir():
@@ -582,8 +736,17 @@ def mirrored_pins(source, mirrors):
                     pass
             if revision not in matches or any(v != revision for v in matches):
                 raise ValueError('Offline mirror version tags do not match the lock.')
-        config.append({'original': pin['location'], 'mirror': mirror.as_uri()})
-    return {'version': 1, 'object': config}
+        # SwiftPM can write the transitive alias from another manifest back
+        # into Package.resolved before the graph probe consults the mirror map.
+        original = pin['location']
+        locations = (original,)
+        if pin['identity'] != 'vmlx-swift' and pin.get('kind') == 'remoteSourceControl':
+            locations = github_pin_locations(original)
+        uri = mirror.as_uri()
+        for location in locations:
+            if config.setdefault(location, uri) != uri:
+                raise ValueError('Offline repository aliases refer to different verified mirrors.')
+    return {'version': 1, 'object': [{'original': original, 'mirror': uri} for original, uri in config.items()]}
 
 
 def produce(args):
@@ -606,8 +769,8 @@ def produce(args):
     if frozen_hashes.get('debian/linux-runtime-inputs.json') != sha(registry_snapshot):
         raise ValueError('Runtime packaging approvals changed before source freeze.')
     for value in components.values():
-        if value['executionSource'] != execution_source(ROOT, value['component'], compiled_files=original):
-            raise ValueError('Component execution source changed before the frozen payload snapshot.')
+        role = value['component']
+        validate_component_execution(value, role, args.arch, admitted[role], compiled_files=original)
         for commitment in [value['recipe'], *value['patches']]:
             if frozen_hashes.get(commitment['path']) != commitment['sha256']:
                 raise ValueError('Component recipe/patch changed before the frozen source snapshot.')
@@ -646,7 +809,8 @@ def produce(args):
     embedding_runner = descriptor_runner(work, environment, work_limit, storage_guard=build_storage)
     B.MAC.embedding_descriptor(args.embeddings_root / 'bin/tractanda-embeddings',
                                args.embeddings_model if args.include_model_weights else None,
-                               runner=embedding_runner)
+                               runner=embedding_runner, runtime_source=components['embeddings'].get('runtimeSource'),
+                               platform='linux', arch=B.ARCH[args.arch][0])
     merge_files(ROOT, work / 'source', original, work_limit)
     write_json(work / 'source/.swiftpm/configuration/mirrors.json', mirrored_pins(work / 'source', args.mirrors))
     flags = core_build_flags(args.arch, build_os)

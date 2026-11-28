@@ -217,6 +217,10 @@ extension SetupEngine {
         }
     }
     func capturePackageDescriptor(_ url: URL) throws -> SetupPackageCompatibility {
+        try SetupPackageCompatibility.decode(captureProtectedPackageFile(url))
+    }
+
+    func captureProtectedPackageFile(_ url: URL) throws -> Data {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw SetupError("Cannot open package compatibility descriptor safely.") }
         defer { close(fd) }
@@ -245,8 +249,8 @@ extension SetupEngine {
             ManagedPeerFile(bytes: data, metadata: info).same(ManagedPeerFile(bytes: data, metadata: after)),
             tractanda_peer_configuration_no_mutation_acl(fd) == 0
         else {
-            throw SetupError("Package descriptor changed during capture.")
+            throw SetupError("Protected package file changed during capture.")
         }
-        return try SetupPackageCompatibility.decode(data)
+        return data
     }
 }

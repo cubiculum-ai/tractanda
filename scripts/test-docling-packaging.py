@@ -50,7 +50,7 @@ class PackageTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_slim_descriptor_binds_current_identity_manifest_without_loading_weights(self):
-        with patch.object(packager, 'run', return_value='arm64'), patch.object(packager, 'verify_document_protocols'), patch.object(packager, 'validate_docling_model') as validate:
+        with patch.object(packager, 'run', return_value='arm64'), patch.object(packager, 'verify_document_protocols'), patch.object(packager, 'verify_selected_runtime_candidate', return_value=None), patch.object(packager, 'validate_docling_model') as validate:
             result = packager.document_descriptor(self.converter(), None)
         validate.assert_not_called()
         self.assertEqual(result['workerProtocol'], 'tractanda.native-document-worker.v1')
@@ -110,7 +110,7 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(artifact, pinned, 'Both validations must use the selected pinned catalog artifact')
             return actual_validator(directory, tiny)
         with patch.object(packager, 'run', return_value='arm64'), \
-                patch.object(packager, 'verify_document_protocols'), \
+                patch.object(packager, 'verify_document_protocols'), patch.object(packager, 'verify_selected_runtime_candidate', return_value=None), \
                 patch.object(packager, 'validate_artifact_directory', side_effect=verify_tiny) as inventory, \
                 patch.object(packager, 'validate_docling_model', return_value={'revision': pinned['revision']}) as validate:
             descriptor = packager.document_descriptor(converter, model)
@@ -242,6 +242,8 @@ class PackageTests(unittest.TestCase):
             if args[0] == '/usr/bin/install_name_tool' and args[1:3] == ('-add_rpath', '@executable_path/../lib'):
                 self.assertTrue(Path(args[3]).is_file())
                 return ''
+            if len(args) == 2 and args[1] == '--runtime-source-v1':
+                raise RuntimeError('Historical fixture has no source metadata command')
             if len(args) == 2 and args[1] == 'protocols-v1':
                 return json.dumps(packager.DOCUMENT_PROTOCOLS)
             if args[0] == '/usr/bin/codesign':

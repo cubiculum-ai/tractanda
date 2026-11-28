@@ -1,11 +1,12 @@
-# Bundled Granite embedding model
+# Granite embedding model
 
 Model: IBM Granite Embedding 311M Multilingual R2.
 Source: https://huggingface.co/ibm-granite/granite-embedding-311m-multilingual-r2
 Pinned revision: `44399559930365213510b1ee2eb15ded83374f0e`.
 
-The nine runtime files are copied without modification. Original BF16 model
-weights have SHA-256 `dcb6431bfa6e817fe100a2b0521360cec3383963b03fa966b685de18ca310d31`.
+Standard packages provision the nine pinned runtime files from IBM's published
+revision. Offline packages can include the same verified files. Original BF16
+model weights have SHA-256 `dcb6431bfa6e817fe100a2b0521360cec3383963b03fa966b685de18ca310d31`.
 The host verifies every weight, tokenizer and configuration input before loading.
 Computation uses FP32, CLS pooling and L2 normalization, returning 768 dimensions.
 
@@ -22,7 +23,8 @@ https://ai.google.dev/gemma/prohibited_use_policy
 Google Developers page content is provided under CC BY 4.0 unless otherwise noted;
 local notice copies preserve the legal text and link to its source.
 
-Runtime: upstream osaurus-ai/vmlx-swift at
-`61a4b20d4ad01b10466e8fc94c50402a9f994430`, including the merged tokenizer
-fixes #487 and #514. No separate patch stack or fork is required.
-Runtime notices are retained under `licenses/optional-embedding-host/`.
+The embedding host uses the selected vMLX runtime. The released helper's exact
+vMLX and MLX revisions and recursive code identity are recorded in the package's
+`licenses/RuntimeSources/embeddings.json`. For public builds, the embedding
+helper's SwiftPM lockfile pins the `cubiculum-ai/vmlx-swift` shared branch.
+Runtime notices are distributed under `licenses/optional-embedding-host/`.

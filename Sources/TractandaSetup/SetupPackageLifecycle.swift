@@ -402,6 +402,19 @@ extension SetupEngine {
         let existing = try readPackageState()
         let receipts = try installationReceipts()
         let bridgePackage = SetupLayout17Release.upgrade(for: incoming.version) != nil
+        if let existing, existing.original?.version == "0.1.0-poc.20",
+            incoming.version == "0.1.0-poc.21", incoming.embedding?.runtimeSource != nil,
+            existing.incoming != incoming
+        {
+            let commitment = SHA256.hash(data: try incoming.encoded()).map {
+                String(format: "%02x", $0)
+            }.joined()
+            guard existing.phase == .quiesced,
+                existing.recoveryReason == SetupPackageCompatibility.selectedSourcePreUnpack + commitment
+            else {
+                throw SetupError("Selected runtime violates its protected pre-unpack package commitment.")
+            }
+        }
         if existing == nil {
             guard receipts.isEmpty else {
                 throw SetupError(
@@ -547,7 +560,11 @@ extension SetupEngine {
         _ receipt: inout InstallationReceipt,
         manifest: BundleManifest, incoming: SetupPackageCompatibility
     ) throws {
-        guard receipt.embedding == manifest.embedding,
+        let embeddingChanges = !EmbeddingPayload.sameModelRecipe(receipt.embedding, manifest.embedding)
+        guard
+            !embeddingChanges
+                || (incoming.embedding == manifest.embedding
+                    && incoming.permitsBundledEmbeddingUpgrade(from: receipt.embedding)),
             try receipt.documentExtraction?.identity.storedSemanticProfile()
                 == manifest.documentExtraction?.identity.storedSemanticProfile()
         else {
@@ -555,9 +572,13 @@ extension SetupEngine {
         }
         try verifyRegistration(receipt)
         try verifyPeerConfigurationForLoad(receipt)
+        if embeddingChanges {
+            try prepareBundledEmbeddingUpgrade(&receipt)
+        }
         // Configure already verified the actual incoming bundle and exact payload.
         // Keep the instance stopped, but pin future starts to that current full recipe.
         receipt.documentExtraction = manifest.documentExtraction
+        receipt.embedding = manifest.embedding
         receipt.release = packagePayload.path
         receipt.manifestSHA256 = incoming.manifestSHA256
         receipt.releases = [packagePayload.path: incoming.manifestSHA256]
@@ -578,6 +599,7 @@ extension SetupEngine {
             receipt.embeddingDefinitionSHA256 = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }
                 .joined()
         }
+        try configureStoppedBundledEmbedding(&receipt)
         receipt.state = receipt.peerRuntimePrevious == nil ? .active : .preparing
         receipt.recoveryReason =
             receipt.peerRuntimePrevious == nil

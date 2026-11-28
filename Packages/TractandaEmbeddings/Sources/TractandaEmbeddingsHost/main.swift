@@ -21,6 +21,19 @@ import MLX
 
     private static func start() async throws {
         let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments == ["--runtime-source-v1"] {
+            let metadata: [String: Any] = [
+                "schema": "tractanda.compiled-runtime-source.v1",
+                "vmlxRevision": RuntimeBuildIdentity.vmlxRevision,
+                "mlxRevision": RuntimeBuildIdentity.mlxRevision,
+                "receiptSHA256": RuntimeBuildIdentity.receiptSHA256,
+                "runtimeCodeSHA256": RuntimeBuildIdentity.runtimeCodeSHA256,
+                "qualified": RuntimeBuildIdentity.qualified,
+            ]
+            let data = try JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys])
+            print(String(decoding: data, as: UTF8.self))
+            return
+        }
         if arguments == ["--describe"] {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]

@@ -297,6 +297,11 @@ actor PersonalEnrollmentRuntime {
             })
         else { throw TractandaError("membersOffline", "Waiting for the claimed target connection.") }
         if job.plan == nil {
+            guard let featureDecisions = snapshot.featureDecisions else {
+                throw TractandaError(
+                    "canonicalFeatureAdmissionRequired",
+                    "Certify every active canonical feature before preparing a new member.")
+            }
             let data = try await runtime.privateRequest(
                 binding: continuation.binding,
                 request: .init("enrollment.target.status", ["operationID": .text(job.invitation.operationID)])
@@ -348,7 +353,7 @@ actor PersonalEnrollmentRuntime {
                 nonce: try UUID.makeVersion1().uuidString.lowercased(),
                 previousMembership: snapshot.identity.membership,
                 configuration: configuration, admission: job.admission,
-                endpoints: endpoints)
+                endpoints: endpoints, featureDecisions: featureDecisions)
             try plan.validate()
             let old = job
             job.plan = plan

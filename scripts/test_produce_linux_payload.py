@@ -103,6 +103,75 @@ class ProducerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'actual frozen compiler input receipt'):
                 P.execution_source(self.root, 'embeddings', altered)
 
+    def test_retained_shared_execution_requires_exact_arch_artifact_and_two_reviewed_closures(self):
+        path = 'scripts/produce-linux-payload.py'
+        stable = 'Packages/TractandaEmbeddings/Sources/Helper.swift'
+        before = [dict(path=stable, sha256='1' * 64, size=1, mode=0o644),
+                  dict(path=path, sha256='2' * 64, size=2, mode=0o644)]
+        after = [before[0], {**before[1], 'sha256': '3' * 64, 'size': 3}]
+        compiler = dict(profile=P.SELECTED_EXECUTION_SOURCE_PROFILE, component='embeddings',
+                        files=before, filesSHA256=P.sha(P.B.canonical(before)))
+        package = {**compiler, 'files': after, 'filesSHA256': P.sha(P.B.canonical(after))}
+        source = dict(runtimeCodeSHA256='a' * 64, executionSHA256='b' * 64, qualificationSHA256='c' * 64)
+        artifact = 'd' * 64
+        review = dict(componentManifestSHA256=artifact, compilerFilesSHA256=compiler['filesSHA256'],
+                      packageFilesSHA256=package['filesSHA256'])
+        entry = dict(component='embeddings', platform='linux', arch='x86_64',
+                     retainedLinuxArtifact=review, **source)
+        value = dict(executionSource=compiler, runtimeSource=source, baseline={'buildOS': P.B.PRIMARY_BUILD_OS})
+        with (mock.patch.object(P, 'execution_source', return_value=package) as capture,
+              mock.patch.object(P.B.MAC, 'runtime_source_payload', return_value=source),
+              mock.patch.object(P.B, 'read_json', return_value={'entries': [entry]})):
+            frozen = [dict(path='core-file')]
+            P.validate_component_execution(value, 'embeddings', 'amd64', artifact, compiled_files=frozen)
+            capture.assert_called_once_with(P.ROOT, 'embeddings', compiled_files=frozen, runtime_source=source)
+            for arch, identity in (('arm64', artifact), ('amd64', 'e' * 64)):
+                with self.subTest(arch=arch, identity=identity), self.assertRaisesRegex(ValueError, 'execution source'):
+                    P.validate_component_execution(value, 'embeddings', arch, identity)
+            with self.assertRaisesRegex(ValueError, 'execution source'):
+                P.validate_component_execution({**value, 'executionSource': {**compiler, 'filesSHA256': 'e' * 64}},
+                                               'embeddings', 'amd64', artifact)
+            for unreviewed in (
+                [{**after[0], 'sha256': '9' * 64}, after[1]],
+                [*after, dict(path=next(path for path in P.RETAINED_ARTIFACT_REVIEW_PATHS if path != after[1]['path']),
+                              sha256='f' * 64, size=1, mode=0o644)],
+            ):
+                capture.return_value = {**package, 'files': unreviewed,
+                                        'filesSHA256': P.sha(P.B.canonical(unreviewed))}
+                review['packageFilesSHA256'] = capture.return_value['filesSHA256']
+                with self.assertRaisesRegex(ValueError, 'execution source'):
+                    P.validate_component_execution(value, 'embeddings', 'amd64', artifact)
+
+    def test_poc24_retained_documents_require_exact_review_of_doctags_sdk_changes(self):
+        path = 'Packages/TractandaClient/Sources/TractandaClient/'
+        original = dict(path=path + 'DoclingPage.swift', sha256='1' * 64, size=1, mode=0o644)
+        changed = {**original, 'sha256': '2' * 64, 'size': 2}
+        added = {**original, 'path': path + 'DoclingStoredInterpretation.swift', 'sha256': '3' * 64}
+        before, after = [original], [changed, added]
+        compiler = dict(profile=P.SELECTED_EXECUTION_SOURCE_PROFILE, component='documents',
+                        files=before, filesSHA256=P.sha(P.B.canonical(before)))
+        package = {**compiler, 'files': after, 'filesSHA256': P.sha(P.B.canonical(after))}
+        source = dict(runtimeCodeSHA256='a' * 64, executionSHA256='b' * 64, qualificationSHA256='c' * 64)
+        artifact = 'd' * 64
+        review = dict(componentManifestSHA256=artifact, compilerFilesSHA256=compiler['filesSHA256'],
+                      packageFilesSHA256=package['filesSHA256'])
+        entry = dict(component='documents', platform='linux', arch='arm64',
+                     retainedLinuxArtifact=review, **source)
+        value = dict(executionSource=compiler, runtimeSource=source, baseline={'buildOS': P.B.PRIMARY_BUILD_OS})
+        version = self.put(self.root / 'VERSION', b'0.1.0-poc.24\n')
+        with (mock.patch.object(P, 'ROOT', self.root),
+              mock.patch.object(P, 'execution_source', return_value=package),
+              mock.patch.object(P.B.MAC, 'runtime_source_payload', return_value=source),
+              mock.patch.object(P.B, 'read_json', return_value={'entries': [entry]})):
+            P.validate_component_execution(value, 'documents', 'arm64', artifact)
+            review['packageFilesSHA256'] = 'f' * 64
+            with self.assertRaisesRegex(ValueError, 'execution source'):
+                P.validate_component_execution(value, 'documents', 'arm64', artifact)
+            review['packageFilesSHA256'] = package['filesSHA256']
+            version.write_bytes(b'0.1.0-poc.25\n')
+            with self.assertRaisesRegex(ValueError, 'execution source'):
+                P.validate_component_execution(value, 'documents', 'arm64', artifact)
+
     def test_local_package_dynamic_escape_and_link_fail_closed(self):
         self.fixture()
         package = self.root / 'Packages/TractandaEmbeddings'
@@ -400,6 +469,48 @@ class ProducerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'corrupt object'):
                 P.mirrored_pins(self.root, contract)
 
+    def test_offline_mirror_map_covers_both_transitive_github_lock_spellings(self):
+        revision = 'a' * 40
+        location = 'https://github.com/apple/swift-system'
+        runtime = 'https://github.com/cubiculum-ai/vmlx-swift.git'
+        dependency = {'identity': 'swift-system', 'kind': 'remoteSourceControl',
+                      'state': {'revision': revision, 'version': '1.8.1'}}
+        runtime_pin = {'identity': 'vmlx-swift', 'kind': 'remoteSourceControl', 'location': runtime,
+                       'state': {'revision': revision, 'branch': 'shared'}}
+        system_mirror, runtime_mirror = self.root / 'swift-system.git', self.root / 'vmlx-swift.git'
+        for directory in (system_mirror, runtime_mirror):
+            directory.mkdir()
+        contract = self.put(self.root / 'mirrors.json', json.dumps({
+            'swift-system': str(system_mirror), 'vmlx-swift': str(runtime_mirror)}).encode())
+        for original in (location, location + '.git'):
+            with self.subTest(original=original):
+                raw = json.dumps({'pins': [{**dependency, 'location': original}, runtime_pin]}).encode()
+                lock = self.put(self.root / 'Package.resolved', raw)
+                with mock.patch.object(P.B, 'run', side_effect=lambda command: '' if 'fsck' in command else revision):
+                    config = P.mirrored_pins(self.root, contract)
+                lookup = {row['original']: row['mirror'] for row in config['object']}
+                rewritten = location if original.endswith('.git') else location + '.git'
+                self.assertEqual(lookup[original], system_mirror.as_uri())
+                self.assertEqual(lookup[rewritten], system_mirror.as_uri())
+                self.assertEqual(lookup[runtime], runtime_mirror.as_uri())
+                self.assertNotIn(runtime.removesuffix('.git'), lookup)
+                self.assertEqual(lock.read_bytes(), raw)
+
+    def test_offline_mirror_map_refuses_conflicting_alias_owners(self):
+        revision = 'a' * 40
+        location = 'https://github.com/example-org/example-repo'
+        common = {'kind': 'remoteSourceControl', 'state': {'revision': revision}}
+        pins = [{**common, 'identity': 'one', 'location': location},
+                {**common, 'identity': 'two', 'location': location + '.git'}]
+        self.put(self.root / 'Package.resolved', json.dumps({'pins': pins}).encode())
+        mirrors = {name: self.root / (name + '.git') for name in ('one', 'two')}
+        for directory in mirrors.values():
+            directory.mkdir()
+        contract = self.put(self.root / 'mirrors.json', json.dumps({name: str(path) for name, path in mirrors.items()}).encode())
+        with mock.patch.object(P.B, 'run', side_effect=lambda command: '' if 'fsck' in command else revision):
+            with self.assertRaisesRegex(ValueError, 'aliases refer to different'):
+                P.mirrored_pins(self.root, contract)
+
     def test_swift_reported_product_directory_is_confined_and_actual(self):
         (self.root / 'scratch').mkdir()
         reported = self.root / 'scratch/out/Products/Release-linux-x86_64'
@@ -476,7 +587,7 @@ class ProducerTests(unittest.TestCase):
         self.assertIs(components.call_args.kwargs['embedding_runner'], runner)
         web_rows = [{'path': 'bin/Tractanda_TractandaWeb.resources/fixture'}]
         with mock.patch.object(P.B.MAC, 'embedding_descriptor',
-                               side_effect=lambda host, model, runner=None: runner(str(host), '--describe')):
+                               side_effect=lambda host, model, runner=None, **kwargs: runner(str(host), '--describe')):
             with self.assertRaisesRegex(ValueError, 'controlled probe sentinel'):
                 P.B.full_components(payload, {}, web_rows, embedding_runner=runner)
         runner.assert_called_once_with(str(payload / 'bin/tractanda-embeddings'), '--describe')

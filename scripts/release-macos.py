@@ -200,8 +200,18 @@ def config(path):
         raise ValueError('Published releases require persistent Developer ID identities.')
     if not re.fullmatch(r'[A-Z0-9]{10}', value['developerTeamID']):
         raise ValueError('developerTeamID must identify the expected Apple Developer team.')
+    public_steps(value)
     storage.validate_settings(value)
     return value
+
+
+def public_steps(settings):
+    install = settings.get('installAfterPublication', True)
+    if type(install) is not bool:
+        raise ValueError('installAfterPublication must be a boolean.')
+    if install:
+        return list(PUBLIC_STEPS)
+    return [step for step in PUBLIC_STEPS if step not in ('install', 'health')]
 
 
 def validate_signing_environment(settings):
@@ -602,7 +612,7 @@ def prepare(settings, notes):
     state = {'version': version, 'commit': commit, 'tree': git('rev-parse', 'HEAD^{tree}'),
              'status': 'ready', 'createdAt': now(), 'steps': {}, 'directory': str(destination),
              'notes': notes, 'configuration': settings, 'delivery': delivery.public_fresh(),
-             'plannedSteps': list(PUBLIC_STEPS)}
+             'plannedSteps': public_steps(settings)}
     write(destination / 'state.json', state)
     write(current_path, state)
     return state
@@ -951,7 +961,7 @@ def revise(state, notes):
     state['previousCandidates'][-1]['deliveryEvidence'] = delivery.archive_for_revision(state)
     was_public = delivery.public(state)
     state.update(commit=commit, tree=git('rev-parse', 'HEAD^{tree}'), steps={}, status='ready',
-                 plannedSteps=list(PUBLIC_STEPS) if was_public else delivery.release_plan(RELEASE_STEPS),
+                 plannedSteps=public_steps(state['configuration']) if was_public else delivery.release_plan(RELEASE_STEPS),
                  notes=notes, delivery=delivery.public_fresh() if was_public else delivery.fresh())
     state.pop('error', None)
     state.pop('pauseReason', None)
@@ -1158,11 +1168,67 @@ class Pipeline:
         self.save()
         return True
 
-    def document_build_arguments(self):
-        # Separate paths keep the patched native runtime out of the embedding/root graphs.
-        base = (self.disposable or self.directory) / 'docling-build'
-        return [argument for name in ('scratch', 'cache', 'config', 'security')
-                for argument in ('--' + name, str(base / name))]
+    def helper_build_directory(self, role):
+        if role not in ('embeddings', 'documents'):
+            raise RuntimeError('Unknown optional runtime helper.')
+        pointer = self.directory / 'runtime-helper-paths.json'
+        paths = json.loads(pointer.read_text()) if pointer.exists() else {}
+        if role not in paths:
+            mode = self.environment.get('TRACTANDA_VMLX_SOURCE', 'local')
+            if mode == 'local':
+                spec = importlib.util.spec_from_file_location('release_vmlx_source', ROOT / 'scripts/vmlx-source.py')
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                base = module.scratch(module.shared_home())
+                selected = base / ('release-' + self.directory.name + '-' + role)
+            elif mode in ('public', 'upstream'):
+                selected = (self.disposable or self.directory) / ('runtime-' + role)
+            else:
+                raise RuntimeError('Choose local, public or upstream runtime source explicitly.')
+            paths[role] = str(selected)
+            write(pointer, paths)
+        return Path(paths[role])
+
+    def helper_build_result(self, role):
+        directory = self.helper_build_directory(role)
+        result = json.loads((directory / 'result.json').read_text())
+        artifact = Path(result['artifact']['path'])
+        stage = (directory / 'artifacts').resolve(strict=True)
+        runtime = directory / 'runtime-source.json'
+        if (result.get('status') != 'COMPILED_NOT_RUNTIME_ADMITTED_NOT_MODEL_QUALIFIED'
+                or result.get('component') != role or artifact != artifact.resolve(strict=True)
+                or not artifact.is_relative_to(stage)
+                or artifact.is_symlink() or sha(artifact) != result['artifact']['sha256']
+                or json.loads(runtime.read_text()) != result['runtimeSource']):
+            raise RuntimeError('Optional helper does not match its actual isolated compiler/source result.')
+        spec = importlib.util.spec_from_file_location('release_vmlx_source', ROOT / 'scripts/vmlx-source.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.validate_receipt(result['runtimeSource'])
+        if module.snapshot_files(directory / 'artifacts') != result['artifact']['files']:
+            raise RuntimeError('Optional helper resource closure changed after compilation.')
+        return result, runtime
+
+    def build_runtime_helper(self, role):
+        directory = self.helper_build_directory(role)
+        if not (directory / 'result.json').exists():
+            mode = self.environment.get('TRACTANDA_VMLX_SOURCE', 'local')
+            if mode not in ('local', 'public', 'upstream'):
+                raise RuntimeError('Choose local, public or upstream runtime source explicitly.')
+            args = [sys.executable, 'scripts/build-vmlx-helper.py', '--component', role,
+                    '--source', mode, '--work', str(directory)]
+            if mode == 'local':
+                spec = importlib.util.spec_from_file_location('release_vmlx_source', ROOT / 'scripts/vmlx-source.py')
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                args += ['--shared-root', str(module.shared_home())]
+            if directory.exists():
+                if (directory / 'resolved-build.json').exists():
+                    args.append('--reuse-resolved')
+                else:
+                    directory.rename(directory.with_name(directory.name + '.incomplete-' + str(time.time_ns())))
+            self.run_command('release-build-' + role, args)
+        return self.helper_build_result(role)
 
     def verify_document_model(self, directory, evidence):
         proof = json.loads(command([sys.executable, 'scripts/validate-docling-model.py', str(directory)],
@@ -1178,38 +1244,39 @@ class Pipeline:
                                         '--disable-automatic-resolution', *self.swift_scratch('swift-root')])
         # The provider is part of this source snapshot too. Reusing an installed
         # helper can silently pair an old runtime/model profile with new weights.
-        self.run_command('release-build', ['swift', 'build', '-c', 'release',
-            '--package-path', 'Packages/TractandaEmbeddings', '--disable-sandbox',
-            '--disable-automatic-resolution', *self.swift_scratch('swift-embeddings')])
-        products = command(['swift', 'build', '-c', 'release', '--show-bin-path',
-            '--package-path', 'Packages/TractandaEmbeddings', *self.swift_scratch('swift-embeddings')], cwd=self.source, env=self.environment)
-        self.run_command('release-build', ['sh', 'scripts/validate-granite-runtime.sh',
-            str(Path(products) / 'TractandaEmbeddingsHost'), self.settings['modelDirectory']])
+        embedding, _ = self.build_runtime_helper('embeddings')
+        smoke = ['sh', 'scripts/validate-granite-runtime.sh',
+                 embedding['artifact']['path'], self.settings['modelDirectory']]
+        if embedding['runtimeSource']['mode'] == 'local':
+            spec = importlib.util.spec_from_file_location('release_vmlx_source', ROOT / 'scripts/vmlx-source.py')
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            smoke = module.lock_command(smoke, module.shared_home())
+        self.run_command('release-build', smoke)
 
         self.verify_document_model(self.settings['documentModelDirectory'], 'document-model-input.json')
-        self.run_command('release-build', [sys.executable, 'scripts/build-docling-native.py',
-                         *self.document_build_arguments()])
+        document, _ = self.build_runtime_helper('documents')
+        write(self.directory / 'runtime-helper-builds.json', {
+            'embeddings': embedding, 'documents': document,
+            'qualification': 'Separate finite source admissions are required by packaging.'})
 
     def assemble(self):
         if self.bundle.exists():
             self.bundle.rename(self.bundle.with_name(self.bundle.name + '.incomplete-' + str(os.getpid())))
         products = command(['swift', 'build', '-c', 'release', '--show-bin-path', *self.swift_scratch('swift-root')], cwd=self.source,
                            env=self.environment)
-        embedding_products = command(['swift', 'build', '-c', 'release', '--show-bin-path',
-            '--package-path', 'Packages/TractandaEmbeddings', *self.swift_scratch('swift-embeddings')], cwd=self.source, env=self.environment)
-        document_products = command(['swift', 'build', '-c', 'release', '--show-bin-path',
-            '--package-path', 'Packages/TractandaDocuments',
-            *[argument for name in ('scratch', 'cache', 'config', 'security')
-              for argument in ('--' + name + '-path', str((self.disposable or self.directory) / 'docling-build' / name))]],
-            cwd=self.source, env=self.environment)
+        embedding, embedding_source = self.helper_build_result('embeddings')
+        document, document_source = self.helper_build_result('documents')
         s = self.settings
         output_bundle = self.disposable / self.bundle.name if self.disposable else self.bundle
         if output_bundle != self.bundle and output_bundle.exists():
             output_bundle.rename(output_bundle.with_name(output_bundle.name + '.incomplete-' + str(time.time_ns())))
         self.run_command('bundle', [sys.executable, 'scripts/package-macos.py', '--build-products', products,
             '--output', output_bundle, '--version', self.state['version'], '--sign-identity', s['applicationIdentity'],
-            '--embeddings-host', str(Path(embedding_products) / 'TractandaEmbeddingsHost'),
-            '--document-converter', str(Path(document_products) / 'tractanda-document-converter')])
+            '--embeddings-host', embedding['artifact']['path'],
+            '--embedding-runtime-source', str(embedding_source),
+            '--document-converter', document['artifact']['path'],
+            '--document-runtime-source', str(document_source)])
         if output_bundle != self.bundle:
             self.promote_bundle(output_bundle)
         bundle_manifest = json.loads((self.bundle / 'bundle-manifest.json').read_text(encoding='utf-8'))
@@ -1757,7 +1824,7 @@ class Pipeline:
         if git('rev-parse', 'HEAD', cwd=self.source) != self.state['commit'] or git('status', '--porcelain', cwd=self.source):
             raise RuntimeError('Public release source changed after sealing.')
         self.prepare_disposable()
-        self.state['plannedSteps'] = list(PUBLIC_STEPS)
+        self.state['plannedSteps'] = public_steps(self.settings)
         self.save()
         self.step('verify', lambda: self.run_command('verify', ['sh', 'scripts/test.sh']))
         self.step('release-build', self.build)
@@ -1779,11 +1846,12 @@ class Pipeline:
                 result = self.published_pages()
             self.state['steps']['pages'] = {'completedAt': now(), 'result': result}
             self.save()
-        self.step('install', self.install)
-        self.state['steps']['health'] = {'completedAt': now(), 'result': self.health()}
-        self.save()
+        if 'install' in self.state['plannedSteps']:
+            self.step('install', self.install)
+            self.state['steps']['health'] = {'completedAt': now(), 'result': self.health()}
+            self.save()
         self.step('cleanup', self.cleanup)
-        if set(self.state['steps']) != set(PUBLIC_STEPS):
+        if set(self.state['steps']) != set(self.state['plannedSteps']):
             raise RuntimeError('Public release stages differ from the declared publication-before-update plan.')
         self.state.update(status='complete')
         for key in ('activeStep', 'activeStepStartedAt', 'error'): self.state.pop(key, None)

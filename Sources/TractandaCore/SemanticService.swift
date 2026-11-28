@@ -122,6 +122,7 @@ private final class SemanticMailbox: @unchecked Sendable {
     private var batch: SemanticBatch?
     private var document: CompletedSemanticWork?
     private var query: CompletedSemanticWork?
+    private var queryJobID: String?
     private var cancelledJobID: String?
     func append(_ value: SemanticBatch) {
         lock.lock()
@@ -139,7 +140,7 @@ private final class SemanticMailbox: @unchecked Sendable {
         if value.queryID == nil {
             precondition(document == nil)
             document = value
-        } else {
+        } else if queryJobID == value.jobID {
             precondition(query == nil)
             query = value
         }
@@ -152,13 +153,26 @@ private final class SemanticMailbox: @unchecked Sendable {
         batch = nil
         return result
     }
-    func takeCompleted() -> [CompletedSemanticWork] {
+    func takeCompletedDocument() -> CompletedSemanticWork? {
         lock.lock()
         defer { lock.unlock() }
-        let result = [document, query].compactMap { $0 }
+        let result = document
         document = nil
-        query = nil
         return result
+    }
+    func takeCompletedQuery() -> CompletedSemanticWork? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let result = query else { return nil }
+        query = nil
+        queryJobID = nil
+        return result
+    }
+    func setQueryJob(_ jobID: String?) {
+        lock.lock()
+        queryJobID = jobID
+        query = nil
+        lock.unlock()
     }
     func cancelDocument(jobID: String?) {
         lock.lock()
@@ -270,14 +284,16 @@ final class SemanticService {
                 return
             }
             let profile = try SemanticSource.profileID(configuration)
-            guard documentWork == nil || storageProfile == profile else {
+            // Opening Vec1 retires unpublished generations left by an earlier executor.
+            // Drain any live capability on its original connection before opening again.
+            guard documentWork == nil || (storageProfile == profile && storageProblem == nil) else {
                 expireQueries()
                 return
             }
             try ensureStorage(configuration, profileID: profile)
             try reconcile(configuration, profileID: profile)
-            scheduleOneQuery(configuration, profileID: profile)
             expireQueries()
+            scheduleOneQuery(configuration, profileID: profile)
         } catch let error as TractandaError {
             storageProblem = error
             expireQueries()
@@ -634,62 +650,61 @@ final class SemanticService {
                 documentWork = work
             }
         }
-        for completed in mailbox.takeCompleted() {
-            if let queryID = completed.queryID {
-                guard queryJobs[queryID] == completed.jobID else { continue }
-                queryJobs.removeValue(forKey: queryID)
-                queryTasks.removeValue(forKey: queryID)
-                let consumedAt = queryLifetimeClock()
-                guard completed.epoch == epoch, var query = queries[queryID],
-                    let expiry = Self.completedQueryExpiry(
-                        pendingExpiry: query.expiresAt, consumedAt: consumedAt)
-                else { continue }
-                // Retention starts when this completion is consumed, not when
-                // the asynchronous provider returned. Never revive expired pending work.
-                query.expiresAt = expiry
-                queries[queryID] = query
-                if completed.failed {
-                    queryFailures.insert(queryID)
-                    continue
-                }
-                if let vector = completed.vector, let configuration,
-                    queries[queryID]?.profileID == (try SemanticSource.profileID(configuration))
-                {
-                    try SemanticVectorValidation.validate(vector, dimensions: configuration.dimensions)
-                    queryVectors[queryID] = vector
-                }
-                continue
+        // Each terminal result stays in its own slot until its consumer can run.
+        try drainCompletedQuery(configuration)
+        guard let completed = mailbox.takeCompletedDocument(),
+            let work = documentWork, work.jobID == completed.jobID
+        else { return }
+        documentWork = nil
+        defer { try? store.releaseIndexedCorpus(work.snapshot.corpus) }
+        var published = false
+        defer {
+            if !published { try? work.storage.discard(work.generation) }
+            try? work.storage.cleanup()
+        }
+        guard completed.epoch == epoch else { return }
+        guard !completed.failed, !work.failed,
+            completed.count == work.acceptedCount, completed.count > 0,
+            let configuration, try SemanticSource.profileID(configuration) == work.snapshot.profileID,
+            let current = try snapshot(
+                id: work.snapshot.itemID, configuration: configuration, profileID: work.snapshot.profileID)
+        else {
+            retryAfter[work.snapshot.itemID] = Date().addingTimeInterval(retryDelay)
+            if completed.failed && !work.failed {
+                providerRetryAfter = Date().addingTimeInterval(retryDelay)
             }
-            guard let work = documentWork, work.jobID == completed.jobID else { continue }
-            documentWork = nil
-            defer { try? store.releaseIndexedCorpus(work.snapshot.corpus) }
-            var published = false
-            defer {
-                if !published { try? work.storage.discard(work.generation) }
-                try? work.storage.cleanup()
-            }
-            guard completed.epoch == epoch else { continue }
-            guard !completed.failed, !work.failed,
-                completed.count == work.acceptedCount, completed.count > 0,
-                let configuration, try SemanticSource.profileID(configuration) == work.snapshot.profileID,
-                let current = try snapshot(
-                    id: work.snapshot.itemID, configuration: configuration, profileID: work.snapshot.profileID
-                )
-            else {
-                retryAfter[work.snapshot.itemID] = Date().addingTimeInterval(retryDelay)
-                if completed.failed && !work.failed {
-                    providerRetryAfter = Date().addingTimeInterval(retryDelay)
-                }
-                continue
-            }
-            defer { try? store.releaseIndexedCorpus(current.corpus) }
-            guard current.contentHash == work.snapshot.contentHash else { continue }
-            try store.revalidateIndexedCorpus(current.corpus)
-            try work.storage.publish(work.generation, count: completed.count)
-            published = true
-            providerRetryAfter = .distantPast
-            if current.revisionID != work.snapshot.revisionID { try work.storage.rebind(current) }
-            retryAfter.removeValue(forKey: current.itemID)
+            return
+        }
+        defer { try? store.releaseIndexedCorpus(current.corpus) }
+        guard current.contentHash == work.snapshot.contentHash else { return }
+        try store.revalidateIndexedCorpus(current.corpus)
+        try work.storage.publish(work.generation, count: completed.count)
+        published = true
+        providerRetryAfter = .distantPast
+        if current.revisionID != work.snapshot.revisionID { try work.storage.rebind(current) }
+        retryAfter.removeValue(forKey: current.itemID)
+    }
+
+    private func drainCompletedQuery(_ configuration: SemanticConfiguration?) throws {
+        guard let completed = mailbox.takeCompletedQuery(), let queryID = completed.queryID,
+            queryJobs[queryID] == completed.jobID
+        else { return }
+        queryJobs.removeValue(forKey: queryID)
+        queryTasks.removeValue(forKey: queryID)
+        let consumedAt = queryLifetimeClock()
+        guard completed.epoch == epoch, var query = queries[queryID],
+            let expiry = Self.completedQueryExpiry(pendingExpiry: query.expiresAt, consumedAt: consumedAt)
+        else { return }
+        // Retention starts when this completion is consumed. Never revive expired pending work.
+        query.expiresAt = expiry
+        queries[queryID] = query
+        if completed.failed {
+            queryFailures.insert(queryID)
+        } else if let vector = completed.vector, let configuration,
+            query.profileID == (try SemanticSource.profileID(configuration))
+        {
+            try SemanticVectorValidation.validate(vector, dimensions: configuration.dimensions)
+            queryVectors[queryID] = vector
         }
     }
 
@@ -828,6 +843,9 @@ final class SemanticService {
         return documentWork?.task
     }
     var hasPendingDocumentWork: Bool { documentWork != nil }
+    var workersForTesting: (document: Task<Void, Never>?, acceptedRecords: Int64, query: Task<Void, Never>?) {
+        (documentWork?.task, documentWork?.acceptedCount ?? 0, queryTasks.values.first)
+    }
     func resumeDocumentWork() {
         documentWorkSuspended = false
         reconciledStoreState = nil
@@ -844,6 +862,7 @@ final class SemanticService {
         else { return }
         let jobID = Identifier.make()
         queryJobs[query.queryID] = jobID
+        mailbox.setQueryJob(jobID)
         let currentEpoch = epoch
         let provider = embed
         let mailbox = mailbox
@@ -961,24 +980,22 @@ final class SemanticService {
         storageProfile = nil
         reconciledStoreState = nil
         try store.requireIndexFilesystemCapacity(additionalBytes: 131_072)
-        do {
-            storage = try SemanticVec1Storage(
+        func open() throws -> SemanticVec1Storage {
+            try SemanticVec1Storage(
                 path: semanticIndexURL.path, dimensions: configuration.dimensions, profileID: profileID,
                 writeBoundary: { [unowned store] batch in try store.semanticVectorWriteBoundary(batch) })
-            storageProfile = profileID
-            storageProblem = nil
-        } catch let error as TractandaError
-            where error.code == "resourceLimit" || error.code == "forbidden" || error.code == "notFound"
-        {
-            throw error
-        } catch {
-            try quarantineDerivedIndex()
-            storage = try SemanticVec1Storage(
-                path: semanticIndexURL.path, dimensions: configuration.dimensions, profileID: profileID,
-                writeBoundary: { [unowned store] batch in try store.semanticVectorWriteBoundary(batch) })
-            storageProfile = profileID
-            storageProblem = nil
         }
+        do {
+            storage = try open()
+        } catch let error as TractandaError
+            where error.code == "vectorIndexCorrupt" || error.code == "vectorIndexMismatch"
+        {
+            // Rebuild only after an opening check confirms damage or profile mismatch.
+            try quarantineDerivedIndex()
+            storage = try open()
+        }
+        storageProfile = profileID
+        storageProblem = nil
     }
 
     private var semanticIndexURL: URL {
@@ -1015,7 +1032,7 @@ final class SemanticService {
     private func invalidate() {
         documentWork?.task.cancel()
         mailbox.cancelDocument(jobID: documentWork?.jobID)
-        for task in queryTasks.values { task.cancel() }
+        cancelQueryWork()
         epoch += 1
         queries.removeAll()
         queryVectors.removeAll()
@@ -1027,11 +1044,18 @@ final class SemanticService {
 
     private func expireQueries() {
         let now = queryLifetimeClock()
-        for (queryID, task) in queryTasks where queries[queryID]?.expiresAt ?? .distantPast <= now {
-            task.cancel()
+        if queryTasks.keys.contains(where: { queries[$0]?.expiresAt ?? .distantPast <= now }) {
+            cancelQueryWork()
         }
         queries = queries.filter { $0.value.expiresAt > now }
         queryVectors = queryVectors.filter { queries[$0.key] != nil }
         queryFailures = queryFailures.filter { queries[$0] != nil }
+    }
+
+    private func cancelQueryWork() {
+        mailbox.setQueryJob(nil)
+        for task in queryTasks.values { task.cancel() }
+        queryTasks.removeAll()
+        queryJobs.removeAll()
     }
 }

@@ -7,6 +7,7 @@ the same native setup tool as install.sh. No second persistent payload tree exis
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import html
 import os
@@ -14,9 +15,26 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+
+
+FORMAT_SPEC = importlib.util.spec_from_file_location(
+    'tractanda_canonical_format_guard', Path(__file__).with_name('canonical-format-guard.py'))
+FORMAT = importlib.util.module_from_spec(FORMAT_SPEC)
+FORMAT_SPEC.loader.exec_module(FORMAT)
+
+
+def requires_doctags_hold(manifest):
+    formats = manifest.get('canonicalFormats') or {}
+    initial = FORMAT.initial_package_support(formats, manifest['version'])
+    unconditional = FORMAT.DOCTAGS in initial.get('writeCapabilities', [])
+    if manifest['version'] == FORMAT.FROZEN_DOCTAGS_RELEASE:
+        if not unconditional or FORMAT.DOCTAGS not in formats.get('capabilities', []):
+            raise ValueError('The frozen .22 package requires its full DocTags reader and writer.')
+    return unconditional
 
 
 def run(*args):
@@ -33,6 +51,12 @@ def stage_payload(bundle, payload, manifest):
         target.chmod(entry['mode'])
     shutil.copyfile(bundle / 'bundle-manifest.json', payload / 'bundle-manifest.json')
     (payload / 'bundle-manifest.json').chmod(0o644)
+    # Installer copies these modes into the live software tree. Its daemon must
+    # be able to traverse every directory even when the builder uses umask 077.
+    payload.chmod(0o755)
+    for directory, subdirs, _files in os.walk(payload):
+        for name in subdirs:
+            (Path(directory) / name).chmod(0o755)
     run(payload / 'bin/tractanda-setup', 'plan', '--bundle', payload)
     # All required signatures must live in the copied file data, not resource forks.
     binaries = [payload / 'bin' / name for name in
@@ -90,6 +114,12 @@ def remove_component_metadata(component, stage, payload, scripts):
     listing = subprocess.check_output(['/usr/bin/lsbom', str(expanded / 'Bom')], text=True)
     retained = [line for line in listing.splitlines()
                 if not any(part.startswith('._') for part in Path(line.split('\t', 1)[0]).parts)]
+    directories = {'.', *('./' + path.relative_to(payload).as_posix()
+                           for path in payload.rglob('*') if path.is_dir())}
+    modes = {fields[0]: int(fields[1], 8) for line in retained
+             if (fields := line.split('\t'))[0] in directories}
+    if modes != dict.fromkeys(directories, stat.S_IFDIR | 0o755):
+        raise ValueError('Package BOM software directories must be traversable by the service account.')
     bom_input = stage / 'file-list.txt'
     bom_input.write_text('\n'.join(retained) + '\n')
     run('/usr/bin/mkbom', '-i', bom_input, expanded / 'Bom')
@@ -219,6 +249,10 @@ def main():
         for name in ('preinstall', 'postinstall'):
             shutil.copy2(root / 'scripts/macos-package' / name, scripts / name)
             (scripts / name).chmod(0o755)
+        if requires_doctags_hold(manifest):
+            shutil.copy2(root / 'scripts/macos-package/coordinated-upgrade.sh', scripts / 'coordinated-upgrade.sh')
+            (scripts / 'coordinated-capability').write_text(FORMAT.DOCTAGS + '\n')
+            (scripts / 'manifest-sha256').write_text(digest + '\n')
         (scripts / 'release-path').write_text(release + '\n')
         shutil.copy2(root / 'scripts/macos-package/postinstall-sample', sample_scripts / 'postinstall')
         (sample_scripts / 'postinstall').chmod(0o755)

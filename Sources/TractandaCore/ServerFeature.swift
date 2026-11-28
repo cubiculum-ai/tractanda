@@ -22,6 +22,7 @@ public enum ServerFeature: String, Sendable {
     case documentJobs = "tractanda.document-jobs.v1"
     case attachmentDocumentContent = "tractanda.attachment-document-content.v2"
     case attachmentDocument = "tractanda.attachment-document.v1"
+    case documentCodeBlocks = "tractanda.document-doctags-code.v1"
     case resumableAttachmentTransfer = "tractanda.attachment-transfer.v2"
     case attachmentLifecycle = "tractanda.attachment-lifecycle.v1"
     case liveSeekCursor = "tractanda.live-seek-cursor.v1"

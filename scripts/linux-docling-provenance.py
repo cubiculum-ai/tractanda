@@ -23,6 +23,9 @@ SOURCE_ROOTS=(
     'Packages/TractandaDocuments/ThirdPartyNotices',
     'config/model-artifacts.json',
     'scripts/build-linux-ml-component.py',
+    'scripts/vmlx-source.py',
+    'scripts/build-vmlx-helper.py',
+    'scripts/snapshot-vmlx-source.py',
     'scripts/produce-linux-payload.py',
     'scripts/package-linux.py',
     'scripts/package-macos.py',
@@ -61,10 +64,16 @@ def normalize(relative,data):
     assert not re.search(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])',text_without_digest)
     return text.encode(),actual
 
-def normalized_rows(P,C,source,expected_templates):
-    for name in SOURCE_ROOTS:
+def selected_roots(runtime_source=None):
+    return tuple(name for name in SOURCE_ROOTS if runtime_source is None
+                 or name != 'Packages/TractandaDocuments/RuntimePatches')
+
+
+def normalized_rows(P,C,source,expected_templates,runtime_source=None):
+    roots=selected_roots(runtime_source)
+    for name in roots:
         p=source/name;assert p.exists() and not p.is_symlink(),name
-    rows=P.rows(source,roots=SOURCE_ROOTS,skip=P.SKIP);out=[];actual={};seen=set()
+    rows=P.rows(source,roots=roots,skip=P.SKIP);out=[];actual={};seen=set()
     for row in rows:
         name=row['path']
         if name in (CLIENT,CONVERTER):

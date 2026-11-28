@@ -132,6 +132,7 @@ public final class Vec1Index {
     public let dimensions: Int
     public let profileID: String
 
+    private static let formatVersion = "4"
     private var database: OpaquePointer?
     private let makeGenerationID: () throws -> String
     private let writeBoundary: (Vec1WriteBatch) throws -> Void
@@ -150,9 +151,13 @@ public final class Vec1Index {
 
         var opened: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-        guard sqlite3_open_v2(path, &opened, flags, nil) == SQLITE_OK, let opened else {
+        let openResult = sqlite3_open_v2(path, &opened, flags, nil)
+        guard openResult == SQLITE_OK, let opened else {
+            let failure = Self.sqliteError(
+                "vectorIndexOpen", result: openResult, database: opened,
+                detail: "Cannot open the semantic index.")
             if let opened { sqlite3_close_v2(opened) }
-            throw error("vectorIndexOpen", "Cannot open the semantic index.")
+            throw failure
         }
         database = opened
         self.dimensions = dimensions
@@ -160,55 +165,61 @@ public final class Vec1Index {
 
         do {
             var registrationError: UnsafeMutablePointer<CChar>?
-            guard tractanda_vec1_register(opened, &registrationError) == SQLITE_OK else {
+            let registrationResult = tractanda_vec1_register(opened, &registrationError)
+            guard registrationResult == SQLITE_OK else {
                 let detail = registrationError.map { String(cString: $0) } ?? "Vec1 registration failed."
                 sqlite3_free(registrationError)
-                throw error("vectorIndexUnsupported", detail)
+                throw Self.sqliteError(
+                    "vectorIndexUnsupported", result: registrationResult, database: opened, detail: detail)
             }
             try execute("PRAGMA foreign_keys = ON")
-            try execute(
-                "CREATE TABLE IF NOT EXISTS vector_index_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID"
-            )
-            try execute("CREATE VIRTUAL TABLE IF NOT EXISTS semantic_vectors USING vec1(vector)")
-            try execute(
-                "CREATE TABLE IF NOT EXISTS vector_ledger (generation_id TEXT NOT NULL, record_id TEXT NOT NULL, item_id TEXT NOT NULL, revision_id TEXT NOT NULL, content_hash TEXT NOT NULL, chunk_index INTEGER NOT NULL, unit_ordinal INTEGER NOT NULL, byte_start INTEGER NOT NULL, byte_end INTEGER NOT NULL, unit_byte_start INTEGER NOT NULL, unit_byte_end INTEGER NOT NULL, text TEXT NOT NULL, vector_rowid INTEGER NOT NULL UNIQUE, PRIMARY KEY(generation_id,record_id), UNIQUE(generation_id,chunk_index))"
-            )
-            try execute("CREATE INDEX IF NOT EXISTS vector_ledger_item ON vector_ledger(item_id)")
-            try execute(
-                "CREATE TABLE IF NOT EXISTS vector_generations (generation_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, revision_id TEXT NOT NULL, content_hash TEXT NOT NULL, record_count INTEGER NOT NULL, state TEXT NOT NULL, homogeneous INTEGER NOT NULL, encoded_bytes INTEGER NOT NULL)"
-            )
-            try execute(
-                "CREATE INDEX IF NOT EXISTS vector_generation_state ON vector_generations(state,generation_id)"
-            )
-            try execute(
-                "CREATE TABLE IF NOT EXISTS vector_heads (item_id TEXT PRIMARY KEY, generation_id TEXT NOT NULL UNIQUE, revision_override TEXT, hash_override TEXT)"
-            )
-            try execute(
-                "CREATE INDEX IF NOT EXISTS vector_ledger_gc ON vector_ledger(generation_id,chunk_index,vector_rowid)"
-            )
-            try execute(
-                "CREATE TABLE IF NOT EXISTS vector_gc_candidate (generation_id TEXT PRIMARY KEY) WITHOUT ROWID"
-            )
-            try execute(
-                "CREATE TABLE IF NOT EXISTS vector_gc_cursor (singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation_id TEXT NOT NULL)"
-            )
-            try execute("INSERT OR IGNORE INTO vector_gc_cursor VALUES (1,'')")
-            // Every retirement transition records a candidate; opening never scans active rows to backfill.
-            try execute(
-                "CREATE TRIGGER IF NOT EXISTS vector_head_deleted AFTER DELETE ON vector_heads BEGIN INSERT OR IGNORE INTO vector_gc_candidate VALUES (OLD.generation_id); END"
-            )
-            try execute(
-                "CREATE TRIGGER IF NOT EXISTS vector_head_replaced AFTER UPDATE OF generation_id ON vector_heads WHEN OLD.generation_id!=NEW.generation_id BEGIN INSERT OR IGNORE INTO vector_gc_candidate VALUES (OLD.generation_id); END"
-            )
-            try execute(
-                "CREATE TRIGGER IF NOT EXISTS vector_work_retired AFTER UPDATE OF state ON vector_generations WHEN NEW.state IN ('discarded','disposed') BEGIN INSERT OR IGNORE INTO vector_gc_candidate VALUES (NEW.generation_id); END"
-            )
+            // Bootstrap durable tables and bind the profile in one transaction.
+            try transaction {
+                try execute(
+                    "CREATE TABLE IF NOT EXISTS vector_index_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID"
+                )
+                let initialize = try metadataNeedsInitialization()
+                try execute("CREATE VIRTUAL TABLE IF NOT EXISTS semantic_vectors USING vec1(vector)")
+                try execute(
+                    "CREATE TABLE IF NOT EXISTS vector_ledger (generation_id TEXT NOT NULL, record_id TEXT NOT NULL, item_id TEXT NOT NULL, revision_id TEXT NOT NULL, content_hash TEXT NOT NULL, chunk_index INTEGER NOT NULL, unit_ordinal INTEGER NOT NULL, byte_start INTEGER NOT NULL, byte_end INTEGER NOT NULL, unit_byte_start INTEGER NOT NULL, unit_byte_end INTEGER NOT NULL, text TEXT NOT NULL, vector_rowid INTEGER NOT NULL UNIQUE, PRIMARY KEY(generation_id,record_id), UNIQUE(generation_id,chunk_index))"
+                )
+                try execute("CREATE INDEX IF NOT EXISTS vector_ledger_item ON vector_ledger(item_id)")
+                try execute(
+                    "CREATE TABLE IF NOT EXISTS vector_generations (generation_id TEXT PRIMARY KEY, item_id TEXT NOT NULL, revision_id TEXT NOT NULL, content_hash TEXT NOT NULL, record_count INTEGER NOT NULL, state TEXT NOT NULL, homogeneous INTEGER NOT NULL, encoded_bytes INTEGER NOT NULL)"
+                )
+                try execute(
+                    "CREATE INDEX IF NOT EXISTS vector_generation_state ON vector_generations(state,generation_id)"
+                )
+                try execute(
+                    "CREATE TABLE IF NOT EXISTS vector_heads (item_id TEXT PRIMARY KEY, generation_id TEXT NOT NULL UNIQUE, revision_override TEXT, hash_override TEXT)"
+                )
+                try execute(
+                    "CREATE INDEX IF NOT EXISTS vector_ledger_gc ON vector_ledger(generation_id,chunk_index,vector_rowid)"
+                )
+                try execute(
+                    "CREATE TABLE IF NOT EXISTS vector_gc_candidate (generation_id TEXT PRIMARY KEY) WITHOUT ROWID"
+                )
+                try execute(
+                    "CREATE TABLE IF NOT EXISTS vector_gc_cursor (singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation_id TEXT NOT NULL)"
+                )
+                try execute("INSERT OR IGNORE INTO vector_gc_cursor VALUES (1,'')")
+                // Every retirement transition records a candidate; opening never scans active rows to backfill.
+                try execute(
+                    "CREATE TRIGGER IF NOT EXISTS vector_head_deleted AFTER DELETE ON vector_heads BEGIN INSERT OR IGNORE INTO vector_gc_candidate VALUES (OLD.generation_id); END"
+                )
+                try execute(
+                    "CREATE TRIGGER IF NOT EXISTS vector_head_replaced AFTER UPDATE OF generation_id ON vector_heads WHEN OLD.generation_id!=NEW.generation_id BEGIN INSERT OR IGNORE INTO vector_gc_candidate VALUES (OLD.generation_id); END"
+                )
+                try execute(
+                    "CREATE TRIGGER IF NOT EXISTS vector_work_retired AFTER UPDATE OF state ON vector_generations WHEN NEW.state IN ('discarded','disposed') BEGIN INSERT OR IGNORE INTO vector_gc_candidate VALUES (NEW.generation_id); END"
+                )
+                if initialize { try initializeMetadata() }
+            }
             try execute(
                 "CREATE TEMP TABLE IF NOT EXISTS vec1_allowed_items (item_id TEXT PRIMARY KEY) WITHOUT ROWID")
             try execute(
                 "CREATE TEMP TABLE IF NOT EXISTS vec1_allowed_records (item_id TEXT PRIMARY KEY, revision_id TEXT NOT NULL, content_hash TEXT NOT NULL) WITHOUT ROWID"
             )
-            try configureOrVerifyMetadata()
         } catch {
             sqlite3_close_v2(opened)
             database = nil
@@ -250,8 +261,9 @@ public final class Vec1Index {
                 let pending = try withStatement(
                     "SELECT count(*) FROM (SELECT 1 FROM vector_generations WHERE state='staging' LIMIT 64)"
                 ) { statement in
-                    guard sqlite3_step(statement) == SQLITE_ROW else {
-                        throw databaseError("vectorIndexRead")
+                    let result = sqlite3_step(statement)
+                    guard result == SQLITE_ROW else {
+                        throw databaseError("vectorIndexRead", result: result)
                     }
                     return sqlite3_column_int(statement, 0)
                 }
@@ -266,9 +278,7 @@ public final class Vec1Index {
                     try bind(itemID, to: statement, index: 2)
                     try bind(revisionID, to: statement, index: 3)
                     try bind(contentHash, to: statement, index: 4)
-                    guard sqlite3_bind_int64(statement, 5, charge) == SQLITE_OK else {
-                        throw databaseError("vectorIndexWrite")
-                    }
+                    try checkSQLiteOK(sqlite3_bind_int64(statement, 5, charge), "vectorIndexWrite")
                     try stepDone(statement)
                 }
                 try writeBoundary(
@@ -354,19 +364,15 @@ public final class Vec1Index {
                     "UPDATE vector_generations SET record_count=?1,homogeneous=MIN(homogeneous,?3),encoded_bytes=?4 WHERE generation_id=?2"
                 ) {
                     statement in
-                    guard sqlite3_bind_int64(statement, 1, count + Int64(records.count)) == SQLITE_OK else {
-                        throw databaseError("vectorIndexWrite")
-                    }
+                    try checkSQLiteOK(
+                        sqlite3_bind_int64(statement, 1, count + Int64(records.count)), "vectorIndexWrite")
                     try bind(generation.generationID, to: statement, index: 2)
                     let homogeneous = records.allSatisfy {
                         $0.revisionID == generation.revisionID && $0.contentHash == generation.contentHash
                     }
-                    guard sqlite3_bind_int(statement, 3, homogeneous ? 1 : 0) == SQLITE_OK else {
-                        throw databaseError("vectorIndexWrite")
-                    }
-                    guard sqlite3_bind_int64(statement, 4, nextCharge.partialValue) == SQLITE_OK else {
-                        throw databaseError("vectorIndexWrite")
-                    }
+                    try checkSQLiteOK(sqlite3_bind_int(statement, 3, homogeneous ? 1 : 0), "vectorIndexWrite")
+                    try checkSQLiteOK(
+                        sqlite3_bind_int64(statement, 4, nextCharge.partialValue), "vectorIndexWrite")
                     try stepDone(statement)
                 }
                 // A failed post-write observation rolls this batch back; already staged work stays hidden.
@@ -459,8 +465,8 @@ public final class Vec1Index {
         try transaction {
             var cursor = try withStatement("SELECT generation_id FROM vector_gc_cursor WHERE singleton=1") {
                 statement in
-                guard sqlite3_step(statement) == SQLITE_ROW, let value = columnText(statement, 0) else {
-                    throw databaseError("vectorIndexRead")
+                guard try nextRow(statement, "vectorIndexRead"), let value = columnText(statement, 0) else {
+                    throw invalidRow("The retirement cursor is missing or malformed.")
                 }
                 return value
             }
@@ -471,14 +477,16 @@ public final class Vec1Index {
                     var status = sqlite3_step(statement)
                     while status == SQLITE_ROW {
                         guard let id = columnText(statement, 0) else {
-                            throw databaseError("vectorIndexRead")
+                            throw invalidRow("A retirement candidate ID is missing.")
                         }
                         ids.append(id)
                         status = sqlite3_step(statement)
                     }
+                    guard status == SQLITE_DONE else {
+                        throw databaseError("vectorIndexRead", result: status)
+                    }
                     cleanupStatsForTesting.candidateVMSteps += Int(
                         sqlite3_stmt_status(statement, SQLITE_STMTSTATUS_VM_STEP, 0))
-                    guard status == SQLITE_DONE else { throw databaseError("vectorIndexRead") }
                     return ids
                 }
             }
@@ -494,11 +502,10 @@ public final class Vec1Index {
                     "SELECT g.state,g.encoded_bytes,EXISTS(SELECT 1 FROM vector_heads h WHERE h.generation_id=g.generation_id) FROM vector_generations g WHERE g.generation_id=?1"
                 ) { statement in
                     try bind(id, to: statement, index: 1)
-                    let status = sqlite3_step(statement)
-                    if status == SQLITE_DONE { return nil }
-                    guard status == SQLITE_ROW, let state = columnText(statement, 0),
+                    guard try nextRow(statement, "vectorIndexRead") else { return nil }
+                    guard let state = columnText(statement, 0),
                         sqlite3_column_int64(statement, 1) >= 0
-                    else { throw databaseError("vectorIndexRead") }
+                    else { throw invalidRow("A retirement header is malformed.") }
                     if state == "staging" || sqlite3_column_int(statement, 2) != 0 { return ("protected", 0) }
                     return (state, sqlite3_column_int64(statement, 1))
                 }
@@ -515,35 +522,31 @@ public final class Vec1Index {
                 if state != "disposed", remaining > 0 {
                     rows = try withStatement(Self.cleanupRowSQL) { statement in
                         try bind(id, to: statement, index: 1)
-                        guard sqlite3_bind_int(statement, 2, Int32(remaining)) == SQLITE_OK else {
-                            throw databaseError("vectorIndexRead")
-                        }
+                        try checkSQLiteOK(sqlite3_bind_int(statement, 2, Int32(remaining)), "vectorIndexRead")
                         var rows: [Int64] = []
                         var status = sqlite3_step(statement)
                         while status == SQLITE_ROW {
                             rows.append(sqlite3_column_int64(statement, 0))
                             status = sqlite3_step(statement)
                         }
+                        guard status == SQLITE_DONE else {
+                            throw databaseError("vectorIndexRead", result: status)
+                        }
                         cleanupStatsForTesting.rowVMSteps += Int(
                             sqlite3_stmt_status(statement, SQLITE_STMTSTATUS_VM_STEP, 0))
-                        guard status == SQLITE_DONE else { throw databaseError("vectorIndexRead") }
                         return rows
                     }
                 }
                 cleanupStatsForTesting.rowsExamined += rows.count
                 for row in rows {
                     try withStatement("DELETE FROM semantic_vectors WHERE rowid=?1") { statement in
-                        guard sqlite3_bind_int64(statement, 1, row) == SQLITE_OK else {
-                            throw databaseError("vectorIndexWrite")
-                        }
+                        try checkSQLiteOK(sqlite3_bind_int64(statement, 1, row), "vectorIndexWrite")
                         try stepDone(statement)
                     }
                     try withStatement("DELETE FROM vector_ledger WHERE generation_id=?1 AND vector_rowid=?2")
                     { statement in
                         try bind(id, to: statement, index: 1)
-                        guard sqlite3_bind_int64(statement, 2, row) == SQLITE_OK else {
-                            throw databaseError("vectorIndexWrite")
-                        }
+                        try checkSQLiteOK(sqlite3_bind_int64(statement, 2, row), "vectorIndexWrite")
                         try stepDone(statement)
                     }
                     removed += 1
@@ -553,7 +556,7 @@ public final class Vec1Index {
                     try bind(id, to: statement, index: 1)
                     let status = sqlite3_step(statement)
                     guard status == SQLITE_ROW || status == SQLITE_DONE else {
-                        throw databaseError("vectorIndexRead")
+                        throw databaseError("vectorIndexRead", result: status)
                     }
                     return status == SQLITE_ROW
                 }
@@ -631,7 +634,7 @@ public final class Vec1Index {
                     if let text = columnText(statement, 3) { details.append(text) }
                     status = sqlite3_step(statement)
                 }
-                guard status == SQLITE_DONE else { throw databaseError("vectorIndexRead") }
+                guard status == SQLITE_DONE else { throw databaseError("vectorIndexRead", result: status) }
                 return details.joined(separator: " | ")
             }
         }
@@ -704,14 +707,17 @@ public final class Vec1Index {
             "SELECT item_id,revision_id,content_hash,record_count,state FROM vector_generations WHERE generation_id=?1"
         ) { statement in
             try bind(generation.generationID, to: statement, index: 1)
-            guard sqlite3_step(statement) == SQLITE_ROW, columnText(statement, 0) == generation.itemID,
-                columnText(statement, 1) == generation.revisionID,
-                columnText(statement, 2) == generation.contentHash,
-                columnText(statement, 4) == state
-            else { throw error("invalidVectorRecord", "Generation capability is unavailable or changed.") }
+            let changed = error("invalidVectorRecord", "Generation capability is unavailable or changed.")
+            guard try nextRow(statement, "vectorIndexRead") else { throw changed }
+            guard let itemID = columnText(statement, 0), let revisionID = columnText(statement, 1),
+                let contentHash = columnText(statement, 2), let storedState = columnText(statement, 4)
+            else { throw invalidRow("A generation capability is malformed.") }
+            guard itemID == generation.itemID, revisionID == generation.revisionID,
+                contentHash == generation.contentHash, storedState == state
+            else { throw changed }
             let count = sqlite3_column_int64(statement, 3)
-            guard count >= 0, sqlite3_step(statement) == SQLITE_DONE else {
-                throw error("vectorIndexCorrupt", "Generation count is invalid.")
+            guard count >= 0, try !nextRow(statement, "vectorIndexRead") else {
+                throw invalidRow("Generation count is invalid.")
             }
             return count
         }
@@ -728,7 +734,7 @@ public final class Vec1Index {
                     let revisionID = columnText(statement, 2), let contentHash = columnText(statement, 3),
                     let text = columnText(statement, 5), let vector = columnVector(statement, 6)
                 else {
-                    throw error("vectorIndexCorrupt", "A stored vector record is malformed.")
+                    throw invalidRow("A stored vector record is malformed.")
                 }
                 result.append(
                     VectorRecord(
@@ -741,7 +747,7 @@ public final class Vec1Index {
                         unitByteEnd: sqlite3_column_int64(statement, 11)))
                 status = sqlite3_step(statement)
             }
-            guard status == SQLITE_DONE else { throw databaseError("vectorIndexRead") }
+            guard status == SQLITE_DONE else { throw databaseError("vectorIndexRead", result: status) }
             return result
         }
     }
@@ -753,17 +759,17 @@ public final class Vec1Index {
             "SELECT h.item_id,COALESCE(h.revision_override,g.revision_id),COALESCE(h.hash_override,g.content_hash),g.record_count,g.state,g.homogeneous FROM vector_heads h JOIN vector_generations g ON g.generation_id=h.generation_id WHERE h.item_id=?1"
         ) { statement in
             try bind(itemID, to: statement, index: 1)
-            let status = sqlite3_step(statement)
-            if status == SQLITE_DONE { return nil }
-            guard status == SQLITE_ROW, let id = columnText(statement, 0),
+            guard try nextRow(statement, "vectorIndexMetadata") else { return nil }
+            guard let id = columnText(statement, 0),
                 let revision = columnText(statement, 1), let hash = columnText(statement, 2),
                 columnText(statement, 4) == "complete", sqlite3_column_int(statement, 5) == 1,
                 let count = Int(exactly: sqlite3_column_int64(statement, 3)), count > 0
             else {
-                throw error(
-                    "vectorIndexCorrupt", "An active generation has invalid or conflicting identities.")
+                throw invalidRow("An active generation has invalid or conflicting identities.")
             }
-            guard sqlite3_step(statement) == SQLITE_DONE else { throw databaseError("vectorIndexMetadata") }
+            guard try !nextRow(statement, "vectorIndexMetadata") else {
+                throw invalidRow("A vector head has conflicting identities.")
+            }
             return Vec1ItemMetadata(itemID: id, revisionID: revision, contentHash: hash, recordCount: count)
         }
     }
@@ -792,22 +798,20 @@ public final class Vec1Index {
             "SELECT generation_id,item_id,revision_id,content_hash FROM vector_generations WHERE state='staging' AND generation_id>?1 ORDER BY generation_id LIMIT ?2"
         ) { statement in
             try bind(generationID ?? "", to: statement, index: 1)
-            guard sqlite3_bind_int(statement, 2, Int32(limit)) == SQLITE_OK else {
-                throw databaseError("vectorIndexRead")
-            }
+            try checkSQLiteOK(sqlite3_bind_int(statement, 2, Int32(limit)), "vectorIndexRead")
             var result: [Vec1Generation] = []
             var status = sqlite3_step(statement)
             while status == SQLITE_ROW {
                 guard let id = columnText(statement, 0), let item = columnText(statement, 1),
                     let revision = columnText(statement, 2), let hash = columnText(statement, 3)
-                else { throw error("vectorIndexCorrupt", "A staging generation is malformed.") }
+                else { throw invalidRow("A staging generation is malformed.") }
                 result.append(
                     Vec1Generation(
                         generationID: id, itemID: item, revisionID: revision, contentHash: hash,
                         profileID: profileID))
                 status = sqlite3_step(statement)
             }
-            guard status == SQLITE_DONE else { throw databaseError("vectorIndexRead") }
+            guard status == SQLITE_DONE else { throw databaseError("vectorIndexRead", result: status) }
             return result
         }
     }
@@ -838,9 +842,7 @@ public final class Vec1Index {
             "SELECT l.record_id, l.item_id, COALESCE(h.revision_override,l.revision_id), COALESCE(h.hash_override,l.content_hash), l.chunk_index, l.text, vec1_cos_distance(?1, v.vector) AS distance,l.unit_ordinal,l.byte_start,l.byte_end,l.unit_byte_start,l.unit_byte_end FROM vec1_allowed_items a JOIN vector_heads h ON h.item_id=a.item_id JOIN vector_ledger l ON l.generation_id=h.generation_id JOIN semantic_vectors v ON v.rowid = l.vector_rowid ORDER BY distance ASC, l.record_id ASC LIMIT ?2"
         ) { statement in
             try bind(vector: query, to: statement, index: 1)
-            guard sqlite3_bind_int(statement, 2, Int32(limit)) == SQLITE_OK else {
-                throw databaseError("vectorIndexQuery")
-            }
+            try checkSQLiteOK(sqlite3_bind_int(statement, 2, Int32(limit)), "vectorIndexQuery")
             var result: [Vec1SearchHit] = []
             var status = sqlite3_step(statement)
             while status == SQLITE_ROW {
@@ -848,7 +850,7 @@ public final class Vec1Index {
                     let revisionID = columnText(statement, 2), let contentHash = columnText(statement, 3),
                     let text = columnText(statement, 5)
                 else {
-                    throw error("vectorIndexCorrupt", "A stored vector record is malformed.")
+                    throw invalidRow("A stored vector record is malformed.")
                 }
                 result.append(
                     Vec1SearchHit(
@@ -862,7 +864,7 @@ public final class Vec1Index {
                         unitByteEnd: sqlite3_column_int64(statement, 11)))
                 status = sqlite3_step(statement)
             }
-            guard status == SQLITE_DONE else { throw databaseError("vectorIndexQuery") }
+            guard status == SQLITE_DONE else { throw databaseError("vectorIndexQuery", result: status) }
             return result
         }
     }
@@ -900,9 +902,11 @@ public final class Vec1Index {
                 try bind(filter.itemID, to: statement, index: 1)
                 try bind(filter.revisionID, to: statement, index: 2)
                 try bind(filter.contentHash, to: statement, index: 3)
-                guard sqlite3_step(statement) == SQLITE_DONE else {
+                let result = sqlite3_step(statement)
+                if result & 0xFF == SQLITE_CONSTRAINT {
                     throw error("invalidVectorRecord", "Candidate item identities must be unique and valid.")
                 }
+                guard result == SQLITE_DONE else { throw databaseError("vectorIndexQuery", result: result) }
                 sqlite3_reset(statement)
                 sqlite3_clear_bindings(statement)
             }
@@ -911,9 +915,7 @@ public final class Vec1Index {
             "WITH scored AS (SELECT l.record_id, l.item_id, COALESCE(h.revision_override,l.revision_id) AS revision_id, COALESCE(h.hash_override,l.content_hash) AS content_hash, l.chunk_index, l.text,l.unit_ordinal,l.byte_start,l.byte_end,l.unit_byte_start,l.unit_byte_end, vec1_cos_distance(?1, v.vector) AS distance, ROW_NUMBER() OVER (PARTITION BY l.item_id ORDER BY vec1_cos_distance(?1, v.vector) ASC, l.record_id ASC) AS item_rank FROM vec1_allowed_records a JOIN vector_heads h ON h.item_id=a.item_id JOIN vector_ledger l ON l.generation_id=h.generation_id AND COALESCE(h.revision_override,l.revision_id) = a.revision_id AND COALESCE(h.hash_override,l.content_hash) = a.content_hash JOIN semantic_vectors v ON v.rowid = l.vector_rowid) SELECT record_id, item_id, revision_id, content_hash, chunk_index, text, distance,unit_ordinal,byte_start,byte_end,unit_byte_start,unit_byte_end FROM scored WHERE item_rank = 1 ORDER BY distance ASC, record_id ASC LIMIT ?2"
         ) { statement in
             try bind(vector: query, to: statement, index: 1)
-            guard sqlite3_bind_int(statement, 2, Int32(limit)) == SQLITE_OK else {
-                throw databaseError("vectorIndexQuery")
-            }
+            try checkSQLiteOK(sqlite3_bind_int(statement, 2, Int32(limit)), "vectorIndexQuery")
             return try readHits(statement)
         }
     }
@@ -928,19 +930,17 @@ public final class Vec1Index {
             "SELECT h.item_id FROM vector_heads h WHERE h.item_id>?1 ORDER BY h.item_id LIMIT ?2"
         ) { statement in
             try bind(itemID ?? "", to: statement, index: 1)
-            guard sqlite3_bind_int(statement, 2, Int32(limit)) == SQLITE_OK else {
-                throw databaseError("vectorIndexMetadata")
-            }
+            try checkSQLiteOK(sqlite3_bind_int(statement, 2, Int32(limit)), "vectorIndexMetadata")
             var result: [Vec1ItemMetadata] = []
             var status = sqlite3_step(statement)
             while status == SQLITE_ROW {
                 guard let id = columnText(statement, 0), let metadata = try itemMetadata(itemID: id) else {
-                    throw error("vectorIndexCorrupt", "A vector head has no complete records.")
+                    throw invalidRow("A vector head has no complete records.")
                 }
                 result.append(metadata)
                 status = sqlite3_step(statement)
             }
-            guard status == SQLITE_DONE else { throw databaseError("vectorIndexMetadata") }
+            guard status == SQLITE_DONE else { throw databaseError("vectorIndexMetadata", result: status) }
             return result
         }
     }
@@ -955,20 +955,18 @@ public final class Vec1Index {
             "SELECT generation_id,encoded_bytes,state FROM vector_generations WHERE state IN ('staging','discarded','disposed') AND generation_id>?1 ORDER BY generation_id LIMIT ?2"
         ) { statement in
             try bind(generationID ?? "", to: statement, index: 1)
-            guard sqlite3_bind_int(statement, 2, Int32(limit)) == SQLITE_OK else {
-                throw databaseError("vectorIndexRead")
-            }
+            try checkSQLiteOK(sqlite3_bind_int(statement, 2, Int32(limit)), "vectorIndexRead")
             var result: [Vec1RetainedWork] = []
             var status = sqlite3_step(statement)
             while status == SQLITE_ROW {
                 guard let id = columnText(statement, 0), let state = columnText(statement, 2),
                     sqlite3_column_int64(statement, 1) >= 0
-                else { throw databaseError("vectorIndexRead") }
+                else { throw invalidRow("A retained generation is malformed.") }
                 result.append(
                     .init(generationID: id, encodedBytes: sqlite3_column_int64(statement, 1), state: state))
                 status = sqlite3_step(statement)
             }
-            guard status == SQLITE_DONE else { throw databaseError("vectorIndexRead") }
+            guard status == SQLITE_DONE else { throw databaseError("vectorIndexRead", result: status) }
             return result
         }
     }
@@ -986,12 +984,10 @@ public final class Vec1Index {
         try withStatement("SELECT encoded_bytes FROM vector_generations WHERE generation_id=?1") {
             statement in
             try bind(generationID, to: statement, index: 1)
-            let status = sqlite3_step(statement)
-            if status == SQLITE_DONE { return nil }
-            guard status == SQLITE_ROW else { throw databaseError("vectorIndexRead") }
+            guard try nextRow(statement, "vectorIndexRead") else { return nil }
             let value = sqlite3_column_int64(statement, 0)
-            guard value >= 0, sqlite3_step(statement) == SQLITE_DONE else {
-                throw error("vectorIndexCorrupt", "Invalid generation charge.")
+            guard value >= 0, try !nextRow(statement, "vectorIndexRead") else {
+                throw invalidRow("Invalid generation charge.")
             }
             return value
         }
@@ -1016,44 +1012,63 @@ public final class Vec1Index {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func configureOrVerifyMetadata() throws {
-        let storedDimensions = try metadataValue("dimensions")
-        let storedFormat = try metadataValue("formatVersion")
-        guard storedDimensions == nil || storedFormat == "4" else {
-            throw error("vectorIndexMismatch", "Semantic index source layout requires rebuilding.")
+    private func metadataNeedsInitialization() throws -> Bool {
+        let metadata = try withStatement(
+            "SELECT key,value FROM vector_index_metadata WHERE key IN ('formatVersion','dimensions','profileID')"
+        ) { statement in
+            var values: [String: String] = [:]
+            while try nextRow(statement, "vectorIndexMetadata") {
+                guard let key = columnText(statement, 0), let value = columnText(statement, 1) else {
+                    throw invalidRow("A required metadata value is malformed.")
+                }
+                guard values.updateValue(value, forKey: key) == nil else {
+                    throw error("vectorIndexCorrupt", "A required metadata key is duplicated.")
+                }
+            }
+            return values
         }
-        let storedProfile = try metadataValue("profileID")
-        if let storedDimensions, storedDimensions != String(dimensions) {
-            throw error("vectorIndexMismatch", "Semantic index dimensions do not match this profile.")
+        if metadata.isEmpty {
+            // An empty metadata table is fresh only before any owned persistent layout exists.
+            let alreadyInitialized = try withStatement(
+                """
+                SELECT EXISTS(SELECT 1 FROM vector_index_metadata) OR EXISTS(
+                    SELECT 1 FROM main.sqlite_schema WHERE name IN (
+                        'semantic_vectors','vector_ledger','vector_generations','vector_heads',
+                        'vector_gc_candidate','vector_gc_cursor'))
+                """
+            ) { statement in
+                guard try nextRow(statement, "vectorIndexMetadata") else {
+                    throw error("vectorIndexMetadata", "Semantic schema inspection returned no result.")
+                }
+                return sqlite3_column_int(statement, 0) != 0
+            }
+            guard !alreadyInitialized else {
+                throw error("vectorIndexCorrupt", "Semantic index metadata is missing.")
+            }
+            return true
         }
-        if let storedProfile, storedProfile != profileID {
-            throw error("vectorIndexMismatch", "Semantic index profile does not match this profile.")
-        }
-        guard (storedDimensions == nil) == (storedProfile == nil) else {
+        guard let storedDimensions = metadata["dimensions"], let storedProfile = metadata["profileID"] else {
             throw error("vectorIndexCorrupt", "Semantic index metadata is incomplete.")
         }
-        if storedDimensions == nil {
-            try transaction {
-                try setMetadata("formatVersion", value: "4")
-                try setMetadata("dimensions", value: String(dimensions))
-                try setMetadata("profileID", value: profileID)
-                try execute(
-                    #"INSERT INTO semantic_vectors(cmd, arg) VALUES ('rebuild', '{"index":"flat","distance":"cos"}')"#
-                )
-            }
+        guard metadata["formatVersion"] == Self.formatVersion else {
+            throw error("vectorIndexMismatch", "Semantic index source layout requires rebuilding.")
         }
+        if storedDimensions != String(dimensions) {
+            throw error("vectorIndexMismatch", "Semantic index dimensions do not match this profile.")
+        }
+        if storedProfile != profileID {
+            throw error("vectorIndexMismatch", "Semantic index profile does not match this profile.")
+        }
+        return false
     }
 
-    private func metadataValue(_ key: String) throws -> String? {
-        try withStatement("SELECT value FROM vector_index_metadata WHERE key = ?1") { statement in
-            try bind(key, to: statement, index: 1)
-            let status = sqlite3_step(statement)
-            if status == SQLITE_DONE { return nil }
-            guard status == SQLITE_ROW, let value = columnText(statement, 0) else {
-                throw databaseError("vectorIndexMetadata")
-            }
-            return value
-        }
+    private func initializeMetadata() throws {
+        try setMetadata("formatVersion", value: Self.formatVersion)
+        try setMetadata("dimensions", value: String(dimensions))
+        try setMetadata("profileID", value: profileID)
+        try execute(
+            #"INSERT INTO semantic_vectors(cmd, arg) VALUES ('rebuild', '{"index":"flat","distance":"cos"}')"#
+        )
     }
 
     private func readHits(_ statement: OpaquePointer) throws -> [Vec1SearchHit] {
@@ -1064,7 +1079,7 @@ public final class Vec1Index {
                 let revisionID = columnText(statement, 2), let contentHash = columnText(statement, 3),
                 let text = columnText(statement, 5)
             else {
-                throw error("vectorIndexCorrupt", "A stored vector record is malformed.")
+                throw invalidRow("A stored vector record is malformed.")
             }
             result.append(
                 Vec1SearchHit(
@@ -1078,7 +1093,7 @@ public final class Vec1Index {
                     unitByteEnd: sqlite3_column_int64(statement, 11)))
             status = sqlite3_step(statement)
         }
-        guard status == SQLITE_DONE else { throw databaseError("vectorIndexQuery") }
+        guard status == SQLITE_DONE else { throw databaseError("vectorIndexQuery", result: status) }
         return result
     }
 
@@ -1100,23 +1115,18 @@ public final class Vec1Index {
             "INSERT INTO vector_ledger(record_id, item_id, revision_id, content_hash, chunk_index, text, vector_rowid,generation_id,unit_ordinal,byte_start,byte_end,unit_byte_start,unit_byte_end) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,?8,?9,?10,?11,?12,?13)"
         ) { statement in
             try bind(generationID, to: statement, index: 8)
-            guard sqlite3_bind_int64(statement, 9, record.unitOrdinal) == SQLITE_OK,
-                sqlite3_bind_int64(statement, 10, record.byteStart) == SQLITE_OK,
-                sqlite3_bind_int64(statement, 11, record.byteEnd) == SQLITE_OK,
-                sqlite3_bind_int64(statement, 12, record.unitByteStart) == SQLITE_OK,
-                sqlite3_bind_int64(statement, 13, record.unitByteEnd) == SQLITE_OK
-            else { throw databaseError("vectorIndexWrite") }
+            try checkSQLiteOK(sqlite3_bind_int64(statement, 9, record.unitOrdinal), "vectorIndexWrite")
+            try checkSQLiteOK(sqlite3_bind_int64(statement, 10, record.byteStart), "vectorIndexWrite")
+            try checkSQLiteOK(sqlite3_bind_int64(statement, 11, record.byteEnd), "vectorIndexWrite")
+            try checkSQLiteOK(sqlite3_bind_int64(statement, 12, record.unitByteStart), "vectorIndexWrite")
+            try checkSQLiteOK(sqlite3_bind_int64(statement, 13, record.unitByteEnd), "vectorIndexWrite")
             try bind(record.id, to: statement, index: 1)
             try bind(record.itemID, to: statement, index: 2)
             try bind(record.revisionID, to: statement, index: 3)
             try bind(record.contentHash, to: statement, index: 4)
-            guard sqlite3_bind_int64(statement, 5, Int64(record.chunkIndex)) == SQLITE_OK else {
-                throw databaseError("vectorIndexWrite")
-            }
+            try checkSQLiteOK(sqlite3_bind_int64(statement, 5, Int64(record.chunkIndex)), "vectorIndexWrite")
             try bind(record.text, to: statement, index: 6)
-            guard sqlite3_bind_int64(statement, 7, rowID) == SQLITE_OK else {
-                throw databaseError("vectorIndexWrite")
-            }
+            try checkSQLiteOK(sqlite3_bind_int64(statement, 7, rowID), "vectorIndexWrite")
             try stepDone(statement)
         }
     }
@@ -1173,38 +1183,52 @@ public final class Vec1Index {
 
     private func execute(_ sql: String) throws {
         var message: UnsafeMutablePointer<CChar>?
-        guard sqlite3_exec(requireDatabase(), sql, nil, nil, &message) == SQLITE_OK else {
-            let detail = message.map { String(cString: $0) } ?? "SQLite operation failed."
-            sqlite3_free(message)
-            throw error("vectorIndexDatabase", detail)
+        let result = sqlite3_exec(requireDatabase(), sql, nil, nil, &message)
+        guard result == SQLITE_OK else {
+            defer { sqlite3_free(message) }
+            throw databaseError(
+                "vectorIndexDatabase", result: result, detail: message.map { String(cString: $0) })
         }
     }
 
     private func withStatement<T>(_ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(requireDatabase(), sql, -1, &statement, nil) == SQLITE_OK, let statement
-        else {
-            throw databaseError("vectorIndexPrepare")
+        let result = sqlite3_prepare_v2(requireDatabase(), sql, -1, &statement, nil)
+        guard result == SQLITE_OK, let statement else {
+            throw databaseError("vectorIndexPrepare", result: result)
         }
         defer { sqlite3_finalize(statement) }
         return try body(statement)
     }
 
     private func bind(_ value: String, to statement: OpaquePointer, index: Int32) throws {
-        guard sqlite3_bind_text(statement, index, value, -1, transientDestructor) == SQLITE_OK else {
-            throw databaseError("vectorIndexBind")
-        }
+        try checkSQLiteOK(
+            sqlite3_bind_text(statement, index, value, -1, transientDestructor), "vectorIndexBind")
     }
 
     private func bind(vector: [Float], to statement: OpaquePointer, index: Int32) throws {
         let status = vector.withUnsafeBytes { bytes in
             sqlite3_bind_blob(statement, index, bytes.baseAddress, Int32(bytes.count), transientDestructor)
         }
-        guard status == SQLITE_OK else { throw databaseError("vectorIndexBind") }
+        try checkSQLiteOK(status, "vectorIndexBind")
+    }
+
+    private func checkSQLiteOK(_ result: Int32, _ code: String) throws {
+        guard result == SQLITE_OK else { throw databaseError(code, result: result) }
     }
 
     private func stepDone(_ statement: OpaquePointer) throws {
-        guard sqlite3_step(statement) == SQLITE_DONE else { throw databaseError("vectorIndexWrite") }
+        let result = sqlite3_step(statement)
+        guard result == SQLITE_DONE else { throw databaseError("vectorIndexWrite", result: result) }
+    }
+
+    private func nextRow(_ statement: OpaquePointer, _ code: String) throws -> Bool {
+        let result = sqlite3_step(statement)
+        switch result {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw databaseError(code, result: result)
+        }
     }
 
     private func requireDatabase() -> OpaquePointer {
@@ -1212,9 +1236,30 @@ public final class Vec1Index {
         return database
     }
 
-    private func databaseError(_ code: String) -> TractandaError {
-        let database = requireDatabase()
-        return error(code, String(cString: sqlite3_errmsg(database)))
+    private func databaseError(_ code: String, result: Int32, detail: String? = nil) -> TractandaError {
+        Self.sqliteError(code, result: result, database: requireDatabase(), detail: detail)
+    }
+
+    private static func sqliteError(
+        _ code: String, result: Int32, database: OpaquePointer?, detail: String?
+    ) -> TractandaError {
+        let primary = result & 0xFF
+        let reported = database.map { sqlite3_extended_errcode($0) } ?? result
+        // Some errors, such as SQLITE_MISUSE, may leave the connection's last error unchanged.
+        let matches = reported & 0xFF == primary
+        let extended = matches ? reported : result
+        let message = matches ? database.flatMap { sqlite3_errmsg($0) } : nil
+        let sqliteMessage: UnsafePointer<CChar>? = message ?? sqlite3_errstr(result)
+        let detail = detail ?? sqliteMessage.map { String(cString: $0) } ?? "SQLite operation failed."
+        let code = primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB ? "vectorIndexCorrupt" : code
+        return error(code, "\(detail) (SQLite result \(primary)/\(extended)).")
+    }
+
+    private func invalidRow(_ detail: String) -> TractandaError {
+        // SQLite column conversion may report allocation failure as a null value.
+        let result = sqlite3_errcode(requireDatabase())
+        if result == SQLITE_NOMEM { return databaseError("vectorIndexRead", result: result) }
+        return error("vectorIndexCorrupt", detail)
     }
 
     private func columnText(_ statement: OpaquePointer, _ index: Int32) -> String? {

@@ -188,6 +188,15 @@ extension SetupEngine {
         _ incoming: SetupPackageCompatibility,
         from original: SetupPackageCompatibility, bundle: URL? = nil
     ) throws {
+        if incoming.version == SetupDocTagsPackageTransition.target {
+            if incoming == original, incoming.upgrade == .coordinatedMaintenance {
+                return
+            }
+            if original.version != incoming.version {
+                try requireDocTagsCohortRelease(incoming, original: original)
+                return
+            }
+        }
         if let policy = SetupLayout17Release.upgrade(for: incoming.version),
             incoming.version == original.version
         {

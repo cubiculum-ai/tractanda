@@ -27,6 +27,16 @@ case "${1-}" in
   lifecycle=abort-upgrade ;;
  *) echo "tractanda preinst: unsupported dpkg action" >&2; exit 2 ;;
 esac
+if [ "$lifecycle" = upgrade ] && [ "$2" = '0.1.0~poc.20-1' ]; then
+ case "$3" in
+  '0.1.0~poc.21-1'|'0.1.0~poc.21-2') legacy_stop_only=yes; legacy_source_version=$2 ;;
+ esac
+fi
+if [ "$lifecycle" = upgrade ] && [ "$2" = '0.1.0~poc.21-2' ]; then
+ case "$3" in
+  '0.1.0~poc.22-'*) doctags_predecessor=$2 ;;
+ esac
+fi
 if [ "$lifecycle" != abort-upgrade ]; then
  /usr/bin/python3 -I - '@TRACTANDA_DEBIAN_ARCH@' <<'TRACTANDA_RUNTIME_CPU_CHECK_EOF'
 @TRACTANDA_RUNTIME_CPU_CHECK_PY@
@@ -40,6 +50,8 @@ fi
 if [ -x "$helper" ]; then
  if [ "$lifecycle" = abort-upgrade ]; then
   set -- verify-helper "$helper"
+ elif [ -n "${doctags_predecessor-}" ]; then
+  set -- doctags-preinst "$helper" "$descriptor" "$doctags_predecessor"
  elif [ "${legacy_stop_only-no}" = yes ]; then
   if [ "$legacy_source_version" = '0.1.0~poc.16.2-1' ]; then
    set -- legacy-preinst-helper "$helper" "$descriptor" "$legacy_source_version" \
@@ -61,7 +73,7 @@ if [ -x "$helper" ]; then
  if [ "$lifecycle" = abort-upgrade ]; then
   "$helper" --package-lifecycle abort-upgrade
  else
-  if [ "${legacy_stop_only-no}" = yes ]; then
+  if [ -n "${doctags_predecessor-}" ] || [ "${legacy_stop_only-no}" = yes ]; then
    # The bounded fallback already verified/stopped the old helper before binding
    # the genuine expected descriptor; the old SDK must not decode that new state.
    :

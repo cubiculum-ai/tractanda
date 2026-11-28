@@ -27,7 +27,8 @@ final class DocumentPackagingTests: XCTestCase {
                 pinned.modelManifestSHA256
             ),
         ] {
-            records.append(.init(path: path, sha256: hash, size: 100, mode: 0o644))
+            records.append(
+                .init(path: try XCTUnwrap(path), sha256: try XCTUnwrap(hash), size: 100, mode: 0o644))
         }
         for name in DocumentExtractionPayload.assetNames {
             records.append(
@@ -105,22 +106,71 @@ final class DocumentPackagingTests: XCTestCase {
         XCTAssertThrowsError(try unknown.validate(files: inventory()))
     }
 
+    private func publishedIdentity(converter: String) -> [String: String] {
+        [
+            "converter": converter,
+            "model": "ibm-granite/granite-docling-258M-mlx",
+            "modelRevision": "a8b999991fe8c521a0cec749973414eaaf823731",
+            "runtimeRevision": "61a4b20d4ad01b10466e8fc94c50402a9f994430",
+            "preprocessing": "opaque-rgb-content-crop-hf4561-pillow123-grid-v2",
+            "parser": "doctags-strict-v1",
+        ]
+    }
+
+    func testPublishedMacDocumentProfileRequiresItsExactIdentity() throws {
+        let identity = publishedIdentity(converter: "tractanda.docling-native.v2-idefics3-gelu-f32")
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: JSONEncoder().encode(DocumentExtractionPayload.pinned)) as? [String: Any])
+        object["identity"] = identity
+        let payload = try JSONDecoder().decode(
+            DocumentExtractionPayload.self,
+            from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertNoThrow(try payload.validatePlatform(platform: "macos", arch: "arm64"))
+        XCTAssertNoThrow(try payload.validate(files: inventory(payload)))
+        XCTAssertThrowsError(try payload.validatePlatform(platform: "macos", arch: "x86_64"))
+        XCTAssertThrowsError(try payload.validatePlatform(platform: "linux", arch: "arm64"))
+        for (field, replacement) in [
+            ("converter", "alternate-converter"), ("model", "other/model"),
+            ("modelRevision", String(repeating: "a", count: 40)),
+            ("runtimeRevision", DocumentConverterIdentity.currentRuntimeCodeSHA256),
+            ("preprocessing", "opaque-rgb2048-17tiles-v1"), ("parser", "unknown-parser"),
+        ] {
+            var changed = identity
+            changed[field] = replacement
+            object["identity"] = changed
+            let mutated = try JSONDecoder().decode(
+                DocumentExtractionPayload.self,
+                from: JSONSerialization.data(withJSONObject: object))
+            XCTAssertThrowsError(try mutated.validatePlatform(platform: "macos", arch: "arm64"), field)
+        }
+    }
+
     func testFiniteLinuxDocumentPlatformAndResources() throws {
-        for arch in ["x86_64", "arm64"] {
-            let converter = try XCTUnwrap(
-                DocumentConverterIdentity.approvedLinuxConverter(architecture: arch))
+        let published: [(String, LinuxBuildBaseline, String)] = [
+            ("x86_64", .debian13, "4d5b73350265f8c8d00fd14c84bb52865a218113ecf4407d500c021e55cc5f44"),
+            ("arm64", .debian13, "fc12ebc137327bb8a9cecabde2a8334cbadc8ab132f2af59eaad53e73a6ed814"),
+            ("x86_64", .kaliRolling, "40a8cdf0183c964537ab76eeaecdc859c7f05803671adf7d81257b559f338a31"),
+            ("arm64", .kaliRolling, "f192ea147689436fa83fbdf51f48b132c60a38b41c699e8ca5ef9fe2b92bfca2"),
+        ]
+        let prefix = "tractanda.docling-native.v2-idefics3-gelu-f32+linux-raster."
+        for (arch, baseline, digest) in published {
             var object = try XCTUnwrap(
                 JSONSerialization.jsonObject(
                     with: JSONEncoder().encode(DocumentExtractionPayload.pinned)) as? [String: Any])
-            var identity = try XCTUnwrap(object["identity"] as? [String: String])
-            identity["converter"] = converter
+            var identity = publishedIdentity(converter: prefix + digest)
             object["identity"] = identity
             let payload = try JSONDecoder().decode(
                 DocumentExtractionPayload.self,
                 from: JSONSerialization.data(withJSONObject: object))
-            XCTAssertNoThrow(try payload.validatePlatform(platform: "linux", arch: arch))
+            XCTAssertNoThrow(
+                try payload.validatePlatform(platform: "linux", arch: arch, linuxBuildOS: baseline))
+            if baseline == .debian13 {
+                XCTAssertNoThrow(try payload.validatePlatform(platform: "linux", arch: arch))
+            }
+            let wrongBaseline: LinuxBuildBaseline = baseline == .debian13 ? .kaliRolling : .debian13
             XCTAssertThrowsError(
-                try payload.validatePlatform(platform: "linux", arch: arch, linuxBuildOS: .kaliRolling))
+                try payload.validatePlatform(platform: "linux", arch: arch, linuxBuildOS: wrongBaseline))
             // Well-formed stored provenance cannot select a different active runtime.
             var otherIdentity = identity
             otherIdentity["runtimeRevision"] = String(repeating: "a", count: 40)
@@ -130,11 +180,13 @@ final class DocumentPackagingTests: XCTestCase {
                 DocumentExtractionPayload.self,
                 from: JSONSerialization.data(withJSONObject: otherObject))
             XCTAssertNoThrow(try otherRuntime.identity.validate())
-            XCTAssertThrowsError(try otherRuntime.validatePlatform(platform: "linux", arch: arch))
+            XCTAssertThrowsError(
+                try otherRuntime.validatePlatform(platform: "linux", arch: arch, linuxBuildOS: baseline))
             XCTAssertThrowsError(try payload.validatePlatform(platform: "macos", arch: "arm64"))
             XCTAssertThrowsError(try payload.validatePlatform(platform: "linux", arch: "riscv64"))
             let wrongArch = arch == "arm64" ? "x86_64" : "arm64"
-            XCTAssertThrowsError(try payload.validatePlatform(platform: "linux", arch: wrongArch))
+            XCTAssertThrowsError(
+                try payload.validatePlatform(platform: "linux", arch: wrongArch, linuxBuildOS: baseline))
             let resources = try inventory(payload).map { row in
                 BundleManifest.File(
                     path: row.path.replacingOccurrences(
@@ -160,16 +212,57 @@ final class DocumentPackagingTests: XCTestCase {
                     size: row.size, mode: row.mode)
             }
             XCTAssertThrowsError(try payload.validate(files: wrongClosure))
-            identity["converter"] =
-                "tractanda.docling-native.v2-idefics3-gelu-f32+linux-raster."
-                + String(repeating: "0", count: 64)
+            identity["converter"] = prefix + String(repeating: "0", count: 64)
             object["identity"] = identity
             let unknown = try JSONDecoder().decode(
                 DocumentExtractionPayload.self,
                 from: JSONSerialization.data(withJSONObject: object))
-            XCTAssertThrowsError(try unknown.validatePlatform(platform: "linux", arch: arch))
+            XCTAssertThrowsError(
+                try unknown.validatePlatform(platform: "linux", arch: arch, linuxBuildOS: baseline))
             XCTAssertThrowsError(try unknown.validate(files: resources))
         }
+    }
+
+    func testCurrentDocumentProfileStillRequiresExactSourceAdmission() throws {
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: JSONEncoder().encode(DocumentExtractionPayload.pinned)) as? [String: Any])
+        let current = DocumentConverterIdentity()
+        object["identity"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(current))
+        object["runtimeRepository"] = "local-shared"
+        for field in [
+            "runtimePatchManifestPath", "runtimePatchManifestSHA256", "runtimePatchIdentifier",
+            "runtimePatchPath", "runtimePatchSHA256",
+        ] { object.removeValue(forKey: field) }
+        let qualification = "c47b3af786477862c44fe39aa761e7fe9dd0c7295cb66cb62ece72ce4e71aa4b"
+        func source(qualification: String) -> RuntimeSourcePayload {
+            RuntimeSourcePayload(
+                schema: "tractanda.runtime-source-payload.v1",
+                vmlxRevision: "698e6ce2511d227eae9a53b7ed6a032fbf1e65b2",
+                mlxRevision: "6b113d2fc115fabb3ea033191c79398b934395c2",
+                runtimeCodeSHA256: current.runtimeRevision,
+                executionSHA256: "fdf7855b2feb424ef4ebafe9ff298fd680af936bdb0d90a92d9ffd5a50154ee2",
+                sourceReceiptSHA256: String(repeating: "1", count: 64),
+                sourceManifestPath: "licenses/RuntimeSources/documents.json",
+                sourceManifestSHA256: String(repeating: "2", count: 64),
+                qualificationSHA256: qualification)
+        }
+        var payload = try JSONDecoder().decode(
+            DocumentExtractionPayload.self,
+            from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertThrowsError(try payload.validatePlatform(platform: "macos", arch: "arm64"))
+        payload.runtimeSource = source(qualification: qualification)
+        XCTAssertNoThrow(try payload.validatePlatform(platform: "macos", arch: "arm64"))
+        XCTAssertThrowsError(try payload.validatePlatform(platform: "linux", arch: "arm64"))
+        XCTAssertThrowsError(try payload.validatePlatform(platform: "macos", arch: "x86_64"))
+        payload.runtimeSource = source(qualification: String(repeating: "a", count: 64))
+        XCTAssertThrowsError(try payload.validatePlatform(platform: "macos", arch: "arm64"))
+        object["identity"] = publishedIdentity(converter: "tractanda.docling-native.v2-idefics3-gelu-f32")
+        var hybrid = try JSONDecoder().decode(
+            DocumentExtractionPayload.self,
+            from: JSONSerialization.data(withJSONObject: object))
+        hybrid.runtimeSource = source(qualification: qualification)
+        XCTAssertThrowsError(try hybrid.validatePlatform(platform: "macos", arch: "arm64"))
     }
 
     private func fixture(_ body: (SetupEngine, InstallationReceipt, URL) throws -> Void) throws {
@@ -252,7 +345,7 @@ final class DocumentPackagingTests: XCTestCase {
     func testConfiguredReadinessUsesOnlyActualDaemonFields() throws {
         try fixture { engine, receipt, converter in
             let identity = try JSONSerialization.jsonObject(
-                with: JSONEncoder().encode(DocumentConverterIdentity()))
+                with: JSONEncoder().encode(try XCTUnwrap(receipt.documentExtraction).identity))
             let hash = SHA256.hash(data: try Data(contentsOf: converter)).map { String(format: "%02x", $0) }
                 .joined()
             let extraction: [String: Any] = [

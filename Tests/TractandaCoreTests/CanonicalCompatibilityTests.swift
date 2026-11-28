@@ -37,6 +37,29 @@ final class CanonicalCompatibilityTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: path.path)
         return (path, bytes)
     }
+    func testItemPublicationRetainsInterleavedDocumentReaderFence() throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let uid = tractanda_uid()
+        try CanonicalReaderRequirement.withWriterLock(root: root, ownerUID: uid) {
+            let prior = try XCTUnwrap(CanonicalReaderRequirement.load(root: root, ownerUID: uid))
+            XCTAssertFalse(prior.recordFormats.contains(2))
+            var advanced = false
+            // Exercise the window after the item writer reads the old fence, before it publishes.
+            try CanonicalReaderRequirement.beforePublication(
+                root: root, ownerUID: uid, format: 2,
+                beforePersist: {
+                    try CanonicalReaderRequirement.beforeDocumentPlacementPublication(
+                        root: root, ownerUID: uid, requiresExtendedDocTags: true)
+                    advanced = true
+                })
+            let saved = try XCTUnwrap(CanonicalReaderRequirement.load(root: root, ownerUID: uid))
+            XCTAssertTrue(advanced)
+            XCTAssertTrue(saved.capabilities.contains(CanonicalFormatSupport.extendedDocTags))
+            XCTAssertTrue(saved.recordFormats.contains(2))
+        }
+    }
+
     func testPhysicalFloorIsRetainedAndPublicationExtendsRecordFormatsMonotonically() throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }

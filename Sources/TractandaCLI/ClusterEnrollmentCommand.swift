@@ -17,7 +17,7 @@ func clusterEnrollmentCommand(
         "Use cluster invite [--hostname DNS] [--fallback-host DNS] [--out PRIVATE_FILE] [--resume] [--json], cluster join --hostname DNS [--prepare-new NAME | --replace-expired] [--code-file PRIVATE_FILE] [--no-wait] [--json], or cluster join-status|resume [--operation-id UUID] [--json]. --prepare-new explicitly prepares an empty outbound-only target through standard Setup."
     guard arguments.first == "cluster" else { return false }
     guard arguments.count >= 2 else { throw TractandaError("usage", help) }
-    if arguments[1] == "status" { return false }
+    if ["status", "features", "enable-feature"].contains(arguments[1]) { return false }
     let action = arguments[1]
     guard ["invite", "join", "join-status", "resume"].contains(action) else {
         throw TractandaError("usage", help)

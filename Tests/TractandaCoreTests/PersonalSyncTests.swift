@@ -155,6 +155,153 @@ final class PersonalSyncTests: XCTestCase {
         }
         XCTAssertLessThan(bytes, UInt64(128 * 1024 * 1024))
     }
+    func testCanonicalFeatureWaitsForAllVotesAndRecoversExactDecision() throws {
+        try fixture { pair, accounts in
+            let feature = CanonicalFormatSupport.extendedDocTags
+            let initial = try pair.a.personalFeatureStatus()
+            XCTAssertEqual(initial.installed, [feature])
+            XCTAssertEqual(initial.enabled, [])
+            assertCode("canonicalFeatureConflict") {
+                _ = try pair.a.proposalForPersonalFeature("../unknown-feature")
+            }
+            assertCode("canonicalFeatureConflict") {
+                _ = try pair.a.personalFeatureDecision("../unknown-feature")
+            }
+            XCTAssertEqual(try pair.a.personalFeatureStatus(), initial)
+            let proposal = try pair.a.proposalForPersonalFeature(feature)
+            XCTAssertEqual(proposal, try pair.b.proposalForPersonalFeature(feature))
+            // Restart between writing the proposal and fencing the reader.
+            try PersonalFeatureState.persist(
+                .init(
+                    proposal: proposal, replicaID: initial.replicaID, legacyWrites: false,
+                    decision: nil),
+                root: pair.first.root)
+            pair.first.store = nil
+            pair.first.store = try ItemStore.openPersonalWorkgroup(root: pair.first.root, accounts: accounts)
+            XCTAssertEqual(try pair.a.personalFeatureStatus().pending, proposal)
+            XCTAssertEqual(try pair.a.personalFeatureStatus().enabled, [])
+            let voteA = try pair.a.preparePersonalFeature(proposal)
+            XCTAssertEqual(try pair.a.personalFeatureStatus().pending, proposal)
+            XCTAssertEqual(try pair.a.personalFeatureStatus().enabled, [])
+            XCTAssertEqual(try pair.b.personalFeatureStatus().pending, nil)
+            assertCode("canonicalFeatureConflict") {
+                _ = try PersonalFeatureDecision(proposal: proposal, votes: [voteA])
+            }
+            assertCode("canonicalFeatureConflict") {
+                _ = try PersonalFeatureDecision(proposal: proposal, votes: [voteA, voteA])
+            }
+
+            // The peer must be locally prepared. A full set assembled here in the fixture
+            // represents the authenticated cohort decision that the transport would relay.
+            let expectedB = PersonalFeatureVote(proposal: proposal, replicaID: pair.bindingB.localReplicaID)
+            let decision = try PersonalFeatureDecision(proposal: proposal, votes: [voteA, expectedB])
+            assertCode("canonicalFeatureConflict") { _ = try pair.b.commitPersonalFeature(decision) }
+            XCTAssertEqual(try pair.b.preparePersonalFeature(proposal), expectedB)
+            XCTAssertEqual(try pair.a.commitPersonalFeature(decision).enabled, [feature])
+
+            let marker = try XCTUnwrap(CanonicalReaderRequirement.load(root: pair.a.root, ownerUID: getuid()))
+            let bridgeFence = PersonalFeatureState.extendedDocTags.readerFence
+            XCTAssertTrue(marker.capabilities.contains(bridgeFence))
+            let installed = pair.a.canonicalFormats
+            let poc22Reader = CanonicalFormatSupport(
+                readerLevel: installed.readerLevel, writerLevel: installed.writerLevel,
+                read: installed.read, write: installed.write,
+                capabilities: installed.capabilities.filter { $0 != bridgeFence },
+                writeCapabilities: installed.writeCapabilities)
+            assertCode("incompatibleCanonicalReader") { try poc22Reader.require(marker) }
+            pair.first.store = nil
+            pair.second.store = nil
+            pair.first.store = try ItemStore.openPersonalWorkgroup(root: pair.first.root, accounts: accounts)
+            pair.second.store = try ItemStore.openPersonalWorkgroup(
+                root: pair.second.root, accounts: accounts)
+            XCTAssertEqual(try pair.b.personalFeatureStatus().pending, proposal)
+            XCTAssertEqual(try pair.b.personalFeatureStatus().enabled, [])
+            let recovered = try XCTUnwrap(pair.a.personalFeatureDecision(feature))
+            XCTAssertEqual(recovered, decision)
+            XCTAssertEqual(try pair.b.commitPersonalFeature(recovered).enabled, [feature])
+            XCTAssertEqual(try pair.b.commitPersonalFeature(recovered).enabled, [feature])
+
+            let extra = try PersonalMember(replicaID: id(), hostname: "new.fixture")
+            let proposedJoin = try PersonalMembershipConfiguration(
+                storeID: proposal.storeID, configurationID: id(),
+                members: pair.configuration.members + [extra])
+            assertCode("canonicalFeatureAdmissionRequired") {
+                _ = try pair.a.preparePersonalMembershipChange(
+                    configuration: proposedJoin, expectedDigest: proposal.configurationDigest)
+            }
+            let proposedRemoval = try PersonalMembershipConfiguration(
+                storeID: proposal.storeID, configurationID: id(),
+                members: pair.configuration.members.filter { $0.replicaID == voteA.replicaID })
+            let removal = try pair.a.preparePersonalMembershipChange(
+                configuration: proposedRemoval, expectedDigest: proposal.configurationDigest)
+            XCTAssertEqual(
+                try pair.a.commitPersonalMembershipChange(preparation: removal, acknowledgements: []),
+                proposedRemoval)
+            XCTAssertEqual(try pair.a.personalFeatureDecision(feature), decision)
+            XCTAssertEqual(try pair.a.personalFeatureStatus().enabled, [feature])
+        }
+    }
+
+    func testCanonicalFeatureGuardsExactDocumentBytesButLegacyRemainsWritable() throws {
+        try fixture { pair, _ in
+            let feature = CanonicalFormatSupport.extendedDocTags
+            let sourceID = try id()
+            let source = try AttachmentDocumentSource(
+                itemID: sourceID, revisionID: sourceID, attachmentID: sourceID,
+                sha256: String(repeating: "a", count: 64), byteCount: 10, mediaType: "application/pdf")
+            let geometry = try DocumentPageGeometry(
+                sourceWidth: 512, sourceHeight: 256, sourceUnit: "pdfPoint",
+                displayWidth: 512, displayHeight: 256, canvasWidth: 2048, canvasHeight: 1024,
+                contentLeft: 0, contentTop: 0, contentWidth: 2048, contentHeight: 1024)
+            let docs = DocumentContentStore(
+                root: pair.a.root, ownerUID: getuid(),
+                minimumFreeBytes: AttachmentFixtureCapacity.reserveBytes,
+                canonicalFormatSupport: pair.a.canonicalFormats, personalFeatureGuard: true)
+            func prepare(_ markup: String) throws -> (PreparedDocumentContent, DocumentStoredPage) {
+                let page = try AttachmentDocumentPage(
+                    pageNumber: 1, geometry: geometry, rasterSHA256: String(repeating: "b", count: 64),
+                    parsed: DoclingDocTagsParser.parse(markup, profile: .codeBlocks),
+                    generatedTokens: 24, stopReason: "stop")
+                let stored = try DocumentStoredPage(pageNumber: 1, sourceSHA256: source.sha256, page: page)
+                let writer = try docs.begin(source: source, identity: .init())
+                try writer.append(stored)
+                return (try writer.preparePublication(), stored)
+            }
+            let (extended, page) = try prepare("<doctag><code>let x = 1</code></doctag>")
+            assertCode("canonicalFeatureInactive") { _ = try docs.publishPrepared(extended) }
+            let files = DocumentContentFiles(root: pair.a.root, ownerUID: getuid(), minimumFreeBytes: 0)
+            let manifestBytes = try files.read(
+                path: extended.stage + ["manifest.json"], maximumBytes: DocumentContentStore.maximumNodeBytes)
+            let manifest = try JSON.decode(DocumentManifest.self, manifestBytes)
+            let content = try DocumentContentReference(
+                contentID: manifest.contentID, manifestSHA256: PersonalSyncValidation.digest(manifestBytes),
+                rootSHA256: manifest.rootSHA256, pageCount: manifest.pageCount,
+                totalEncodedBytes: manifest.totalEncodedBytes, coverage: manifest.coverage)
+            let representation = try AttachmentDocumentRepresentation(
+                representationID: id(), attachmentID: source.attachmentID, source: source,
+                extractedAt: manifest.extractedAt, identity: manifest.identity, content: content)
+            assertCode("canonicalFeatureInactive") {
+                try docs.validatePersonalIncomingStage(extended.stage, representation: representation)
+            }
+            let before = try XCTUnwrap(CanonicalReaderRequirement.load(root: pair.a.root, ownerUID: getuid()))
+            XCTAssertFalse(before.capabilities.contains(feature))
+            let proposal = try pair.a.proposalForPersonalFeature(feature)
+            let voteA = try pair.a.preparePersonalFeature(proposal)
+            assertCode("canonicalFeatureInactive") { _ = try docs.publishPrepared(extended) }
+            let (legacy, legacyPage) = try prepare("<doctag><text>runnable</text></doctag>")
+            let legacyReference = try docs.publishPrepared(legacy)
+            XCTAssertEqual(try docs.readPage(legacyReference, pageNumber: 1), legacyPage)
+            let voteB = try pair.b.preparePersonalFeature(proposal)
+            _ = try pair.a.commitPersonalFeature(
+                PersonalFeatureDecision(proposal: proposal, votes: [voteA, voteB]))
+            try docs.validatePersonalIncomingStage(extended.stage, representation: representation)
+            let reference = try docs.publishPrepared(extended)
+            XCTAssertEqual(try docs.readPage(reference, pageNumber: 1), page)
+            try docs.rebuildPlacement()
+            XCTAssertEqual(try docs.readPage(reference, pageNumber: 1), page)
+        }
+    }
+
     private func physicalFixturePath(_ path: String) throws -> String {
         guard let resolved = path.withCString({ realpath($0, nil) }) else {
             throw TractandaError("layout17FixturePath", "Cannot resolve fixture path: \(path)")

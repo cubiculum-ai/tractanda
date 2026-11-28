@@ -116,6 +116,34 @@ final class NativePeerEnrollmentTests: XCTestCase {
         return try XCTUnwrap(calls.first?[1] as? [String: Any])
     }
 
+    func testFeatureEnableReportsPreflightRefusalAndPreservesUncertainWriteOutcome() async throws {
+        let fixture = try PersonalEnrollmentFixture(test: name)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        fixture.releaseWriter()
+        let accounts = fixture.accounts
+        let coordinator = try await ServiceCoordinator(
+            opening: fixture.sourceRoot, embeddingProviderForTesting: nil,
+            requireInitializedStore: true, makeAccountDirectory: { accounts })
+        defer { await coordinator.close() }
+        let app = DaemonApplication(
+            coordinator: coordinator, sessions: SessionAuthority(coordinator: coordinator),
+            page: Data(), manual: Data(), nonce: "feature-errors")
+        defer { await app.close() }
+        let request = try personalAdminRequest(
+            .init("features.enable", ["feature": .text(CanonicalFormatSupport.extendedDocTags)]),
+            accountID: fixture.configuration.storeID)
+        for started in [false, true] {
+            await app.setPersonalPeerAdminProvider { _, _, budget in
+                if started { budget?.markDomainOperationBegan() }
+                throw TractandaError("membersOffline", "A member is offline.")
+            }
+            let result = try methodResult(
+                await app.native(request, forUID: accounts.base.human), method: "error")
+            XCTAssertEqual(result["type"] as? String, started ? "serverPartialFail" : "membersOffline")
+            if !started { XCTAssertEqual(result["description"] as? String, "A member is offline.") }
+        }
+    }
+
     func testCurrentPersonalNativeCredentialEnrollmentAndGenericRoutesDeny() async throws {
         let f = try PersonalEnrollmentFixture(test: name)
         defer { try? FileManager.default.removeItem(at: f.root) }
@@ -129,7 +157,7 @@ final class NativePeerEnrollmentTests: XCTestCase {
         let app = DaemonApplication(
             coordinator: coordinator, sessions: sessions, page: Data(), manual: Data(), nonce: "enrollment")
         defer { await app.close() }
-        await app.setPersonalPeerAdminProvider { request, uid in
+        await app.setPersonalPeerAdminProvider { request, uid, _ in
             try await coordinator.personalPeerLocalRequest(request, forUID: uid)
         }
 

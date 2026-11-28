@@ -10,7 +10,8 @@ package enum PersonalEnrollmentTransportPurpose: String, Sendable {
 /// Domain packets remain structured JSON; only the 32-byte continuation key is base64.
 package enum PersonalEnrollmentJMAP {
     package static let capability = "https://tractanda.ai/ns/private-peer-enrollment/1"
-    package static let helloCapability = "tractanda.personal-enrollment.v1"
+    // Enrollment may transfer canonical data, so it shares the stored-format gate.
+    package static let helloCapability = "tractanda.personal-enrollment.v2"
     package static let maximumBodyBytes = 512 * 1024
     package static let maximumClaimBytes = 12 * 1024
     package static let maximumPrivateCredentialsBytes = 128 * 1024
@@ -208,6 +209,7 @@ package enum PersonalEnrollmentJMAP {
         purpose: PersonalEnrollmentTransportPurpose, maximumBodyBytes: Int = maximumBodyBytes,
         validate:
             @escaping @Sendable (PeerExchangeBinding, PersonalEnrollmentTransportPurpose) async throws -> Void,
+        validateProtocol: @escaping @Sendable () async throws -> Void = {},
         perform: (
             @Sendable (PeerExchangeBinding, PersonalEnrollmentTransportPurpose, PeerExchangeRequest)
                 async throws -> Data
@@ -283,7 +285,11 @@ package enum PersonalEnrollmentJMAP {
                             let bytes = try await perform(binding, purpose, request)
                             // Claim consumes its invitation. The committed reply belongs to that
                             // accepted operation; every later request freshly validates the key.
-                            if !mutates { try await validate(binding, purpose) }
+                            if mutates {
+                                try await validateProtocol()
+                            } else {
+                                try await validate(binding, purpose)
+                            }
                             let result = try object(bytes)
                             guard
                                 try JMAPInvocation(name: name, arguments: result, callID: context.callID)
@@ -320,6 +326,7 @@ package enum PersonalEnrollmentJMAP {
             "enrollmentCapacityUnsupported", "enrollmentTopologyUnsupported", "configurationDrift",
             "baselineNotReady", "invitationExpired", "membersOffline", "membershipConflict", "resourceLimit",
             "enrollmentPersistenceUncertain", "principalMappingChanged", "invalidEnrollmentTarget",
+            "incompatiblePeer",
         ]
         return JMAPMethodError(allowed.contains(code) ? code : "serverFail")
     }

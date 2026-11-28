@@ -9,10 +9,13 @@ public struct PersonalClusterCanonicalStatus: Codable, Sendable {
     public let pendingMembershipDigest: String?
     public let requiredOnlineReplicaIDs: [String]
     public let baselineSourceReplicaID: String?
+    public let installedFeatures: [String]?
+    public let enabledFeatures: [String]?
     public init(
         storeID: String, currentMembership: PersonalMembershipConfiguration?,
         pendingMembership: PersonalMembershipConfiguration?, requiredOnlineReplicaIDs: [String] = [],
-        baselineSourceReplicaID: String? = nil
+        baselineSourceReplicaID: String? = nil, installedFeatures: [String]? = nil,
+        enabledFeatures: [String]? = nil
     ) throws {
         for membership in [currentMembership, pendingMembership].compactMap({ $0 }) {
             try membership.validate()
@@ -29,6 +32,8 @@ public struct PersonalClusterCanonicalStatus: Codable, Sendable {
         self.pendingMembershipDigest = try pendingMembership?.digest
         self.requiredOnlineReplicaIDs = requiredOnlineReplicaIDs.sorted()
         self.baselineSourceReplicaID = baselineSourceReplicaID
+        self.installedFeatures = installedFeatures
+        self.enabledFeatures = enabledFeatures
     }
 }
 

@@ -98,6 +98,9 @@ enum NativeDocumentWorker {
                 }
                 if inspect { inspectOutput = URL(fileURLWithPath: args[4]) }
                 let binding = try NativeWorkerProtocol.binding(try boundedBinding(bindingPath))
+                guard binding.identity == selectedDocumentIdentity() else {
+                    throw NativeWorkerProtocol.invalid()
+                }
                 let mediaType = binding.source.mediaType
                 guard pooled || mediaType == args[inspect ? 2 : 3] else {
                     throw NativeWorkerProtocol.invalid()

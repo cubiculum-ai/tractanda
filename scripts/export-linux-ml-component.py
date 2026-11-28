@@ -36,7 +36,7 @@ def projection(P, value, source, role, arch, expected):
     if declared != sorted(declared, key=lambda row: row['path']) or len({r['path'] for r in declared}) != len(declared):
         raise ValueError('Supplier inventory must be sorted and unique.')
     actual = P.rows(source, maximum=8 * 1024**3)
-    outer = OUTER_DOCLING if role == 'documents' else {}
+    outer = OUTER_DOCLING if role == 'documents' and 'runtimeSource' not in value else {}
     names = {row['path']: row for row in declared}
     if not set(outer) <= names.keys():
         raise ValueError('Supplier wrapper omits an outer Docling notice/model/patch commitment.')

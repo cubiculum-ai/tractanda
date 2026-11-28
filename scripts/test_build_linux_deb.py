@@ -22,6 +22,7 @@ def module(name, file):
 
 D = module('linux_deb_tested', 'build-linux-deb.py')
 F = module('linux_bundle_fixtures', 'test_package_linux.py')
+MAC_PACKAGE = module('macos_pkg_tested', 'build-macos-pkg.py')
 
 
 class LinuxDebTests(unittest.TestCase):
@@ -63,6 +64,57 @@ class LinuxDebTests(unittest.TestCase):
         manifest['canonicalFormats']['writerLevel'] = 20
         manifest['canonicalFormats']['writeCapabilities'].remove('tractanda.message-items.v1')
         with self.assertRaises(ValueError): D.package_descriptor(manifest, 'a' * 64, 'coordinated-maintenance')
+
+    def test_doctags_upgrade_requires_coordinated_reader_and_writer_declaration(self):
+        capability = 'tractanda.document-doctags-code.v1'
+        manifest = {'version': '0.1.0-poc.22', 'arch': 'x86_64', 'embedding': None, 'documentExtraction': None,
+                    'canonicalFormats': {'capabilities': [capability], 'writeCapabilities': [capability]}}
+        descriptor = json.loads(D.package_descriptor(manifest, 'a' * 64, 'coordinated-maintenance'))
+        self.assertEqual(descriptor['upgrade'], 'coordinated-maintenance')
+        with self.assertRaises(ValueError):
+            D.package_descriptor(manifest, 'a' * 64, 'compatible')
+        self.assertTrue(MAC_PACKAGE.requires_doctags_hold(manifest))
+        manifest['canonicalFormats']['writeCapabilities'] = []
+        with self.assertRaises(ValueError):
+            D.package_descriptor(manifest, 'a' * 64, 'coordinated-maintenance')
+        with self.assertRaises(ValueError):
+            MAC_PACKAGE.requires_doctags_hold(manifest)
+
+    def test_reader_first_package_projects_only_known_gated_writes(self):
+        doc, fence = D.FORMAT.DOCTAGS, D.FORMAT.FEATURE_FENCE
+        ordinary, unrelated = 'tractanda.ordinary.v1', 'tractanda.unrelated.v1'
+        readers = sorted([doc, fence, ordinary, unrelated])
+        writers = sorted([doc, ordinary, unrelated])
+        full = dict(profile=D.FORMAT.PROFILE, readerLevel=20, writerLevel=20, read=[1, 2], write=[2],
+                    capabilities=readers, writeCapabilities=writers)
+        manifest = dict(version='0.1.0-poc.23-test', arch='x86_64', embedding=None,
+                        documentExtraction=None, canonicalFormats=full)
+        descriptor = json.loads(D.package_descriptor(manifest, 'a' * 64, 'compatible'))
+        support = descriptor['canonicalFormats']
+        self.assertEqual(support['capabilities'], readers)
+        self.assertEqual(support['writeCapabilities'], [ordinary, unrelated])
+        self.assertEqual(manifest['canonicalFormats']['writeCapabilities'], writers)
+        self.assertFalse(MAC_PACKAGE.requires_doctags_hold(manifest))
+
+        # Additive reader support never excuses unrelated new writes.
+        old = dict(full, capabilities=[ordinary], writeCapabilities=[ordinary])
+        before = dict(profile=D.FORMAT.MARKER_PROFILE, storeID='00000000-0000-1000-8000-000000000001',
+                      minimumReaderLevel=20, recordFormats=[2], capabilities=[ordinary])
+        self.assertRaises(RuntimeError, D.FORMAT.require_reader, old, before, writer=support)
+        manifest['canonicalFormats'] = dict(full, capabilities=sorted([doc, fence, ordinary]),
+                                           writeCapabilities=sorted([doc, ordinary]))
+        initial = json.loads(D.package_descriptor(manifest, 'a' * 64, 'compatible'))['canonicalFormats']
+        self.assertIsNone(D.FORMAT.require_reader(old, before, writer=initial))
+        self.assertRaises(RuntimeError, D.FORMAT.require_reader, old, before, writer=manifest['canonicalFormats'])
+        after = dict(before, capabilities=sorted([doc, fence, ordinary]))
+        self.assertRaises(RuntimeError, D.FORMAT.require_reader, old, after)
+        self.assertIsNone(D.FORMAT.require_reader(initial, after))
+
+        manifest['version'] = '0.1.0-poc.22'
+        with self.assertRaises(ValueError):
+            D.package_descriptor(manifest, 'a' * 64, 'coordinated-maintenance')
+        with self.assertRaises(ValueError):
+            MAC_PACKAGE.requires_doctags_hold(manifest)
 
     def test_layout171_compatible_only_with_same_layout_and_message_floor(self):
         manifest = {'version': '0.1.0-poc.17.1', 'arch': 'x86_64', 'embedding': None, 'documentExtraction': None,
@@ -314,11 +366,13 @@ class LinuxDebTests(unittest.TestCase):
                 def poll(self):return 0
             with patch.object(D.B,'verify_bundle',return_value=manifest), \
                  patch.object(D.B,'public_assets'), \
-                 patch.object(D.B,'full_components',return_value=(manifest['embedding'],manifest['documentExtraction'])), \
+                 patch.object(D.B,'full_components',
+                              return_value=(manifest['embedding'],manifest['documentExtraction'])) as components, \
                  patch.object(D.B,'runtime_closure',return_value=closure),patch.object(D.subprocess,'Popen',Process), \
                  patch.object(D,'verify_archive') as verify:
                 result=D.build(bundle,output,'amd64','Fixture <test@example.invalid>',copyright,'1','compatible',
                                1_700_000_000,128*1024**2)
+            self.assertEqual(components.call_args.kwargs, {'arch': 'amd64'})
             self.assertEqual(verify.call_count,2)
             self.assertIn('--root-owner-group',calls[0][0]);self.assertIn('--threads-max=1',calls[0][0])
             self.assertEqual(calls[0][1]['env']['SOURCE_DATE_EPOCH'],'1700000000')

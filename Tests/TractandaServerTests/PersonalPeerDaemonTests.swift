@@ -448,8 +448,43 @@ final class PersonalPeerDaemonTests: XCTestCase, @unchecked Sendable {
     func testHotEnrollmentBridgePreservesCurrentDataButNotRevokedPeersAndReportsRealCuts() async throws {
         try await daemonPairFixture(revisionCount: 8, hotEnrollment: true)
     }
+    func testFirstPullAfterRestartRecoversDurableFeatureDecisionAndCopiesExtendedPage() async throws {
+        try await daemonPairFixture(revisionCount: 1, recoverFeatureDecision: true)
+    }
+
+    private func saveExtendedPage(_ store: ItemStore, base: Revision) throws -> AttachmentDocumentReadResult {
+        let payload = Data([137, 80, 78, 71, 13, 10, 26, 10])
+        let upload = try store.beginAttachment(
+            .init(
+                itemID: base.itemID, expectedRevisionID: base.revisionID,
+                operationID: "feature-recovery-original", filename: "fixture.png", mediaType: "image/png",
+                byteCount: Int64(payload.count), sha256: AuthorityRecordCodec.sha256(payload)))
+        let uploadID = try XCTUnwrap(upload.uploadID)
+        _ = try store.appendAttachment(uploadID: uploadID, offset: 0, data: payload)
+        let attached = try store.finishAttachment(uploadID: uploadID).revision
+        let attachmentID = upload.attachment.attachmentID
+        guard
+            case .prepared(let snapshot) = try store.prepareAttachmentDocument(
+                itemID: base.itemID, expectedRevisionID: attached.revisionID, attachmentID: attachmentID,
+                operationID: "feature-recovery-document", identity: .init())
+        else { throw TractandaError("fixture", "Expected a fresh document preparation.") }
+        let geometry = try DocumentPageGeometry(
+            sourceWidth: 512, sourceHeight: 256, sourceUnit: "pixel", displayWidth: 512, displayHeight: 256,
+            canvasWidth: 2048, canvasHeight: 1024, contentLeft: 0, contentTop: 0,
+            contentWidth: 2048, contentHeight: 1024)
+        let page = try AttachmentDocumentPage(
+            pageNumber: 1, geometry: geometry, rasterSHA256: String(repeating: "b", count: 64),
+            parsed: DoclingDocTagsParser.parse(
+                "<doctag><code>let ready = true</code></doctag>", profile: .codeBlocks),
+            generatedTokens: 16, stopReason: "stop")
+        let receipt = try store.finishAttachmentDocument(snapshot, pages: [page])
+        return try store.readAttachmentDocument(
+            itemID: base.itemID, revisionID: receipt.revisionID, attachmentID: attachmentID, pageNumber: 1)
+    }
+
     private func daemonPairFixture(
-        revisionCount: Int, observeProgress: Bool = false, hotEnrollment: Bool = false
+        revisionCount: Int, observeProgress: Bool = false, hotEnrollment: Bool = false,
+        recoverFeatureDecision: Bool = false
     ) async throws {
         // A 2,209-revision chain, two indexes, disk DFS frames and one600KiB owned
         // payload are conservatively estimated below96MiB. Never enlarge the cap or consume the genuine10GiB reserve.
@@ -486,6 +521,19 @@ final class PersonalPeerDaemonTests: XCTestCase, @unchecked Sendable {
         let baseline: String
         let leftPlan: PersonalMembershipPreparation
         let rightPlan: PersonalMembershipPreparation
+        func runtime(remote: String, port: Int, remotePort: Int, synchronizes: Bool = true) throws -> Data {
+            try PersonalPeerRuntimeConfiguration(
+                settings: PeerRuntimeConfiguration(
+                    listen: .init(host: "127.0.0.1", port: port),
+                    peers: [
+                        .init(
+                            alias: remote + "-dial", host: "roaming.unreachable.invalid",
+                            port: remotePort,
+                            fallbackEndpoints: [.init(host: "localhost", port: remotePort)])
+                    ],
+                    synchronization: .init(enabled: synchronizes, intervalSeconds: 15))
+            ).encoded()
+        }
         do {
             let left = try ItemStore.initializePersonalWorkgroup(
                 root: leftRoot, accounts: accounts, accessConfiguration: access)
@@ -571,24 +619,11 @@ final class PersonalPeerDaemonTests: XCTestCase, @unchecked Sendable {
             try files.replacePersonalSyncMetadata(
                 JSON.encode(["keep": true]), path: [".personal-sync", "work", "keep.json"])
             baseline = try right.startPersonalBaseline(sourceReplicaID: leftID)
-            func runtime(local: String, remote: String, port: Int, remotePort: Int) throws -> Data {
-                try PersonalPeerRuntimeConfiguration(
-                    settings: PeerRuntimeConfiguration(
-                        listen: .init(host: "127.0.0.1", port: port),
-                        peers: [
-                            .init(
-                                alias: remote + "-dial", host: "roaming.unreachable.invalid",
-                                port: remotePort,
-                                fallbackEndpoints: [.init(host: "localhost", port: remotePort)])
-                        ],
-                        synchronization: .init(enabled: true, intervalSeconds: 15))
-                ).encoded()
-            }
             try PrivateConfiguration.write(
-                runtime(local: leftID, remote: rightID, port: leftPort, remotePort: rightPort),
+                runtime(remote: rightID, port: leftPort, remotePort: rightPort),
                 to: leftRuntime)
             try PrivateConfiguration.write(
-                runtime(local: rightID, remote: leftID, port: rightPort, remotePort: leftPort),
+                runtime(remote: leftID, port: rightPort, remotePort: leftPort),
                 to: rightRuntime)
         }
         let leftConfig = DaemonConfiguration(
@@ -692,6 +727,84 @@ final class PersonalPeerDaemonTests: XCTestCase, @unchecked Sendable {
             _ = try await admin(rightSocket, "baseline.finish", ["selectionID": .text(baseline)])
             let copiedSeed = try await item(rightSocket, seed.itemID)
             XCTAssertEqual(copiedSeed.fields["subject"], .text("seed"))
+            if recoverFeatureDecision {
+                let uid = tractanda_uid()
+                let feature = CanonicalFormatSupport.extendedDocTags
+                let sourceCoordinator = await left!.coordinatorForTesting()
+                let targetCoordinator = await right!.coordinatorForTesting()
+                let proposal = try await sourceCoordinator.personalFeatureProposal(feature, forUID: uid)
+                let voteA = try await sourceCoordinator.personalFeatureVote(proposal, forUID: uid)
+                let voteB = try await targetCoordinator.personalFeatureVote(proposal, forUID: uid)
+                await right!.close()
+                right = nil
+                let decision = try PersonalFeatureDecision(proposal: proposal, votes: [voteA, voteB])
+                _ = try await sourceCoordinator.personalFeatureCommit(decision, forUID: uid)
+                await left!.close()
+                left = nil
+
+                let descriptor = PersonalFeatureState.extendedDocTags
+                let pending = try PersonalFeatureState.load(
+                    descriptor, root: rightRoot, ownerUID: uid, storeID: proposal.storeID, replicaID: rightID)
+                XCTAssertEqual(pending.record?.proposal, proposal)
+                XCTAssertNil(pending.record?.decision)
+                XCTAssertFalse(pending.enabled)
+                let expected: AttachmentDocumentReadResult
+                do {
+                    let store = try ItemStore.openInitialized(root: leftRoot, accounts: accounts)
+                    XCTAssertEqual(try store.personalFeatureDecision(feature), decision)
+                    expected = try saveExtendedPage(store, base: seed)
+                }
+                // A serves authenticated state and inventory but will not initiate a pull.
+                // B must recover the decision during its own first pull after restart.
+                try PrivateConfiguration.write(
+                    runtime(remote: rightID, port: leftPort, remotePort: rightPort, synchronizes: false),
+                    to: leftRuntime)
+                let checkedFirstDependency = Mutex(false)
+                left = try await SharedDaemon.startForTesting(
+                    configuration: leftConfig, makeAccountDirectory: { accounts })
+                right = try await SharedDaemon.startForTesting(
+                    configuration: rightConfig, makeAccountDirectory: { accounts },
+                    personalChunkObserverForTesting: { _, _ in
+                        let first = checkedFirstDependency.withLock { checked in
+                            guard !checked else { return false }
+                            checked = true
+                            return true
+                        }
+                        guard first else { return }
+                        let retained = try PersonalFeatureState.load(
+                            descriptor, root: rightRoot, ownerUID: uid, storeID: proposal.storeID,
+                            replicaID: rightID)
+                        XCTAssertTrue(retained.enabled)
+                        XCTAssertEqual(retained.record?.decision, decision)
+                    })
+                let restartedTargetRuntime = await right!.personalPeerRuntimeForTesting()
+                let restartedTarget = try XCTUnwrap(restartedTargetRuntime)
+                try await eventually("First pull must activate and copy the exact extended document") {
+                    let completed = await restartedTarget.completedCutsForTesting(remoteReplicaID: leftID)
+                    let copied = try? await self.item(rightSocket, seed.itemID)
+                    guard completed >= 1, copied?.revisionID == expected.revisionID else { return false }
+                    XCTAssertEqual(completed, 1)
+                    return true
+                }
+                XCTAssertTrue(checkedFirstDependency.withLock { $0 })
+                let restartedSourceRuntime = await left!.personalPeerRuntimeForTesting()
+                let restartedSource = try XCTUnwrap(restartedSourceRuntime)
+                let sourceCuts = await restartedSource.completedCutsForTesting(remoteReplicaID: rightID)
+                XCTAssertEqual(sourceCuts, 0)
+                await right!.close()
+                right = nil
+                do {
+                    let store = try ItemStore.openInitialized(root: rightRoot, accounts: accounts)
+                    XCTAssertEqual(try store.personalFeatureDecision(feature), decision)
+                    let actual = try store.readAttachmentDocument(
+                        itemID: seed.itemID, revisionID: expected.revisionID,
+                        attachmentID: expected.attachmentID, pageNumber: 1)
+                    XCTAssertEqual(actual, expected)
+                }
+                await left!.close()
+                left = nil
+                return
+            }
             let reverse = try await Task.detached {
                 try ItemClient(socketPath: rightSocket).commitFixture(
                     .init(

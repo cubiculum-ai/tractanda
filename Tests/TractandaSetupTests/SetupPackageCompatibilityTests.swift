@@ -7,18 +7,25 @@ import XCTest
 final class SetupPackageCompatibilityTests: XCTestCase {
     private let semanticProfile = "tractanda.peer-exchange.v2"
     private let storeID = "00000000-0000-1000-8000-000000000001"
+    private static let installed = CanonicalFormatSupport.current
+    private static let initial = CanonicalFormatSupport(
+        readerLevel: installed.readerLevel, writerLevel: installed.writerLevel,
+        read: installed.read, write: installed.write, capabilities: installed.capabilities,
+        writeCapabilities: installed.writeCapabilities.filter { $0 != CanonicalFormatSupport.extendedDocTags }
+    )
 
     private func declaration(
-        support: CanonicalFormatSupport = .current,
+        support: CanonicalFormatSupport = SetupPackageCompatibilityTests.initial,
         semanticProfile: String = "tractanda.peer-exchange.v2",
         upgrade: SetupPackageCompatibility.Upgrade = .compatible,
         embedding: EmbeddingPayload? = .granite,
         document: DocumentExtractionPayload? = .pinned,
-        version: String = "0.1.0-poc.16",
-        arch: String = "x86_64"
+        version: String = "0.1.0-poc.23-test",
+        arch: String = "x86_64",
+        digest: String = String(repeating: "a", count: 64)
     ) -> SetupPackageCompatibility {
         SetupPackageCompatibility(
-            manifestSHA256: String(repeating: "a", count: 64), version: version, arch: arch,
+            manifestSHA256: digest, version: version, arch: arch,
             canonicalFormats: support, semanticProfile: semanticProfile, upgrade: upgrade,
             embedding: embedding, documentExtraction: document)
     }
@@ -39,7 +46,7 @@ final class SetupPackageCompatibilityTests: XCTestCase {
         XCTAssertEqual(decoded, value)
         XCTAssertEqual(decoded.profile, SetupPackageCompatibility.profileName)
         XCTAssertEqual(decoded.semanticProfile, semanticProfile)
-        XCTAssertEqual(decoded.canonicalFormats, .current)
+        XCTAssertEqual(decoded.canonicalFormats, Self.initial)
         XCTAssertEqual(decoded.embedding, .granite)
         XCTAssertEqual(decoded.documentExtraction, .legacyPinned)
         let document = try XCTUnwrap(try jsonObject(encoded)["documentExtraction"] as? [String: Any])
@@ -95,7 +102,7 @@ final class SetupPackageCompatibilityTests: XCTestCase {
 
     func testCompatiblePackagesNeedMutualReaderWriterAndMatchingFeatureRecipes() throws {
         let old = declaration()
-        let incoming = declaration(version: "0.1.0-poc.17")
+        let incoming = declaration(version: "0.1.0-poc.23-test.1")
         XCTAssertEqual(old.semanticProfile, incoming.semanticProfile)
         XCTAssertEqual(old.embedding, .granite)
         XCTAssertEqual(old.documentExtraction, .legacyPinned)
@@ -173,7 +180,7 @@ final class SetupPackageCompatibilityTests: XCTestCase {
         let mismatched = BundleManifest(
             version: incoming.version, platform: "linux", arch: incoming.arch,
             files: [], embedding: incoming.embedding, documentExtraction: old,
-            canonicalFormats: incoming.canonicalFormats)
+            canonicalFormats: Self.installed)
         XCTAssertThrowsError(try incoming.requirePayload(mismatched, digest: incoming.manifestSHA256))
     }
 
@@ -182,25 +189,25 @@ final class SetupPackageCompatibilityTests: XCTestCase {
         let manifest = BundleManifest(
             version: value.version, platform: "linux", arch: value.arch, files: [],
             embedding: value.embedding, documentExtraction: value.documentExtraction,
-            canonicalFormats: value.canonicalFormats)
+            canonicalFormats: Self.installed)
         XCTAssertNoThrow(try value.requirePayload(manifest, digest: value.manifestSHA256))
         XCTAssertThrowsError(try value.requirePayload(manifest, digest: String(repeating: "b", count: 64)))
 
         let wrongVersion = BundleManifest(
             version: "0.1.0-poc.15", platform: "linux", arch: value.arch, files: [],
             embedding: value.embedding, documentExtraction: value.documentExtraction,
-            canonicalFormats: value.canonicalFormats)
+            canonicalFormats: Self.installed)
         XCTAssertThrowsError(try value.requirePayload(wrongVersion, digest: value.manifestSHA256))
 
         let wrongArch = BundleManifest(
             version: value.version, platform: "linux", arch: "arm64", files: [],
             embedding: value.embedding, documentExtraction: value.documentExtraction,
-            canonicalFormats: value.canonicalFormats)
+            canonicalFormats: Self.installed)
         XCTAssertThrowsError(try value.requirePayload(wrongArch, digest: value.manifestSHA256))
 
         let wrongFeatures = BundleManifest(
             version: value.version, platform: "linux", arch: value.arch, files: [],
-            embedding: nil, documentExtraction: nil, canonicalFormats: value.canonicalFormats)
+            embedding: nil, documentExtraction: nil, canonicalFormats: Self.installed)
         XCTAssertThrowsError(try value.requirePayload(wrongFeatures, digest: value.manifestSHA256))
 
         let wrongSupport = BundleManifest(
@@ -215,7 +222,7 @@ final class SetupPackageCompatibilityTests: XCTestCase {
         let current = BundleManifest(
             version: declaration.version, platform: "linux", arch: declaration.arch, files: [],
             embedding: declaration.embedding, documentExtraction: .pinned,
-            canonicalFormats: declaration.canonicalFormats)
+            canonicalFormats: Self.installed)
         XCTAssertNoThrow(try declaration.requirePayload(current, digest: declaration.manifestSHA256))
         XCTAssertThrowsError(
             try declaration.requirePayload(current, digest: String(repeating: "b", count: 64)))
@@ -225,7 +232,7 @@ final class SetupPackageCompatibilityTests: XCTestCase {
         let tampered = BundleManifest(
             version: declaration.version, platform: "linux", arch: declaration.arch, files: [],
             embedding: declaration.embedding, documentExtraction: invalid,
-            canonicalFormats: declaration.canonicalFormats)
+            canonicalFormats: Self.installed)
         XCTAssertThrowsError(try declaration.requirePayload(tampered, digest: declaration.manifestSHA256))
         payload["workerPoolProtocol"] = "tractanda.native-document-pool.v1"
         payload["workerProtocol"] = "unsupported"
@@ -234,7 +241,7 @@ final class SetupPackageCompatibilityTests: XCTestCase {
         let mismatch = BundleManifest(
             version: declaration.version, platform: "linux", arch: declaration.arch, files: [],
             embedding: declaration.embedding, documentExtraction: wrongWorker,
-            canonicalFormats: declaration.canonicalFormats)
+            canonicalFormats: Self.installed)
         XCTAssertThrowsError(try declaration.requirePayload(mismatch, digest: declaration.manifestSHA256))
     }
 
@@ -248,5 +255,48 @@ final class SetupPackageCompatibilityTests: XCTestCase {
         let olderPackage = declaration(support: .legacy, version: "0.1.0-poc.14")
         XCTAssertThrowsError(try olderPackage.canonicalFormats.require(requirement))
         XCTAssertThrowsError(try olderPackage.requireRollingUpgrade(from: declaration()))
+    }
+
+    func testReaderFirstPackageRollsBeforeActivationWithoutRelaxingRetainedReaderFence() throws {
+        let full = Self.installed
+        let initial = Self.initial
+        let feature = CanonicalFormatSupport.extendedDocTags
+        let fence = SetupCanonicalPublishing.readerFence
+        let predecessor = CanonicalFormatSupport(
+            readerLevel: full.readerLevel, writerLevel: full.writerLevel, read: full.read, write: full.write,
+            capabilities: full.capabilities.filter { $0 != feature && $0 != fence },
+            writeCapabilities: initial.writeCapabilities)
+        let old = declaration(support: predecessor, version: SetupDocTagsPackageTransition.source)
+        let development = declaration()
+        XCTAssertFalse(initial.writeCapabilities.contains(feature))
+        XCTAssertTrue(initial.capabilities.contains(feature))
+        XCTAssertTrue(full.writeCapabilities.contains(feature))
+        XCTAssertNoThrow(try development.requireRollingUpgrade(from: old))
+        XCTAssertNoThrow(try old.requireRollingUpgrade(from: development))
+        XCTAssertThrowsError(try predecessor.requireWriter(full))
+
+        let before = CanonicalReaderRequirement(
+            storeID: storeID, minimumReaderLevel: full.readerLevel,
+            recordFormats: full.write, capabilities: predecessor.capabilities)
+        let after = CanonicalReaderRequirement(
+            storeID: storeID, minimumReaderLevel: full.readerLevel,
+            recordFormats: full.write, capabilities: full.capabilities)
+        XCTAssertNoThrow(try old.canonicalFormats.require(before))
+        XCTAssertThrowsError(try old.canonicalFormats.require(after))
+        XCTAssertNoThrow(try development.canonicalFormats.require(after))
+
+        let frozen = CanonicalFormatSupport(
+            readerLevel: full.readerLevel, writerLevel: full.writerLevel, read: full.read, write: full.write,
+            capabilities: full.capabilities.filter { $0 != fence }, writeCapabilities: full.writeCapabilities)
+        let coordinated = declaration(
+            support: frozen, upgrade: .coordinatedMaintenance, version: SetupDocTagsPackageTransition.target,
+            digest: String(repeating: "b", count: 64))
+        XCTAssertEqual(
+            try SetupCanonicalPublishing.initialPackageSupport(frozen, version: coordinated.version), frozen)
+        XCTAssertThrowsError(try coordinated.requireRollingUpgrade(from: old))
+        XCTAssertNoThrow(try SetupDocTagsPackageTransition.requireTransition(coordinated, original: old))
+        XCTAssertThrowsError(try coordinated.canonicalFormats.require(after))
+        XCTAssertThrowsError(
+            try SetupCanonicalPublishing.initialPackageSupport(full, version: coordinated.version))
     }
 }

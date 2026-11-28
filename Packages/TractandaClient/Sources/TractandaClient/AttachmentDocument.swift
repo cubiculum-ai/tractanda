@@ -9,20 +9,30 @@ public struct DocumentConverterIdentity: Codable, Equatable, Sendable {
     public let preprocessing: String
     public let parser: String
 
+    /// Finite reviewed source identity; changing shared source never broadens current execution.
+    public static let currentRuntimeCodeSHA256 =
+        "41b8b2b299d50909928dea01a7b6c1b06dde4f5131334fd7d1929c2e4ca5e136"
+
     public init() {
-        #if os(Linux)
-            converter = LinuxDocumentConverterProfiles.currentConverter
-        #else
-            converter = "tractanda.docling-native.v2-idefics3-gelu-f32"
-        #endif
+        converter = "tractanda.docling-native.v3-shared-source"
         model = "ibm-granite/granite-docling-258M-mlx"
         modelRevision = "a8b999991fe8c521a0cec749973414eaaf823731"
-        runtimeRevision = "61a4b20d4ad01b10466e8fc94c50402a9f994430"
+        runtimeRevision = Self.currentRuntimeCodeSHA256
         preprocessing = "opaque-rgb-content-crop-hf4561-pillow123-grid-v2"
         parser = "doctags-strict-v1"
     }
 
-    /// Finite current artifact profile for package metadata; never selects a historical runtime.
+    /// Actual selected helper source. This does not admit a runtime for installation.
+    public init(runtimeRevision: String, converter: String) {
+        self.converter = converter
+        model = "ibm-granite/granite-docling-258M-mlx"
+        modelRevision = "a8b999991fe8c521a0cec749973414eaaf823731"
+        self.runtimeRevision = runtimeRevision
+        preprocessing = "opaque-rgb-content-crop-hf4561-pillow123-grid-v2"
+        parser = "doctags-strict-v1"
+    }
+
+    /// Finite registered native artifact profile; current source selection is separate.
     public static func approvedLinuxConverter(architecture: String) -> String? {
         approvedLinuxConverter(architecture: architecture, baseline: .debian13)
     }
@@ -33,6 +43,13 @@ public struct DocumentConverterIdentity: Codable, Equatable, Sendable {
     ) -> String? {
         LinuxDocumentConverterProfiles.converterName(
             digest: LinuxDocumentConverterProfiles.digest(architecture: architecture, baseline: baseline))
+    }
+
+    /// Exact finite native descriptor commitment, independent of semantic converter labels.
+    public static func approvedLinuxDescriptorSHA256(
+        architecture: String, baseline: LinuxBuildBaseline
+    ) -> String? {
+        LinuxDocumentConverterProfiles.digest(architecture: architecture, baseline: baseline)
     }
 
     /// Supported saved-page meaning, derived from existing wire fields. This is
@@ -288,6 +305,7 @@ public struct AttachmentDocumentRepresentation: Codable, Equatable, Sendable {
         } else {
             guard schema == Self.schemaName, state == "complete", (1...2).contains(pages.count),
                 pages.map(\.pageNumber) == Array(1...pages.count),
+                !pages.contains(where: { $0.parsed.requiresExtendedDocTags }),
                 source.mediaType == "application/pdf" || pages.count == 1
             else {
                 throw TractandaError("invalidDocumentOutput", "Invalid historical document representation.")

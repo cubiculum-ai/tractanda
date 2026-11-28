@@ -88,6 +88,57 @@ final class AttachmentDocumentIntegrationTests: XCTestCase {
         return (text, segments)
     }
 
+    func testRetainedLinuxCodeOutputsSurviveCanonicalSaveReadAndSearch() throws {
+        // Exact rawDocTags transcribed from the retained ARM64 and AMD64 conversion-result JSONs
+        // in work/index-recovery-linux-20261118. These are model outputs, not ground truth OCR.
+        let captures: [(raw: String, text: String, needle: String)] = [
+            (
+                "<doctag><code><loc_0><loc_0><loc_500><loc_500><_SQL_>SYNTHETIC ALPHA PAGE\n\nANCHOR LEFT 17\n\nPARAGRAPH SCALE CHECK\n\nANCHORRIGHT 29\n</code>\n</doctag>",
+                "SYNTHETIC ALPHA PAGE\n\nANCHOR LEFT 17\n\nPARAGRAPH SCALE CHECK\n\nANCHORRIGHT 29\n",
+                "ANCHORRIGHT 29"
+            ),
+            (
+                "<doctag><code><loc_0><loc_0><loc_500><loc_500><_SQL_>\n\nSYNTHETIC ALPHA PAGE\n\nANCHOR LEFT 17\n\nPARAGRAPH SCALE CHECK\n\nANCHOR RIGHT 29\n</code>\n</doctag>",
+                "\n\nSYNTHETIC ALPHA PAGE\n\nANCHOR LEFT 17\n\nPARAGRAPH SCALE CHECK\n\nANCHOR RIGHT 29\n",
+                "ANCHOR RIGHT 29"
+            ),
+        ]
+        for capture in captures {
+            let root = temporaryRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let store = try AttachmentFixtureCapacity.makeStore(root: root)
+            let (attached, original, _) = try fixture(store)
+            let prepared = try snapshot(store, attached, original.attachmentID)
+            let receipt = try store.finishAttachmentDocument(prepared, pages: [page(raw: capture.raw)])
+            let saved = try store.get(receipt.itemID)
+            let read = try store.readAttachmentDocument(
+                itemID: saved.itemID, attachmentID: original.attachmentID, pageNumber: 1)
+            let output = try XCTUnwrap(read.pages.first)
+            XCTAssertEqual(Data(output.parsed.rawDocTags.utf8), Data(capture.raw.utf8))
+            XCTAssertEqual(Data(output.parsed.text.utf8), Data(capture.text.utf8))
+            XCTAssertEqual(try store.candidates(text: capture.needle).map(\.itemID), [saved.itemID])
+            XCTAssertEqual(try store.candidates(text: "PARAGRAPH SCALE CHECK").map(\.itemID), [saved.itemID])
+            XCTAssertEqual(
+                try store.candidates(text: "RIGHT").map(\.itemID),
+                capture.text.contains("ANCHOR RIGHT") ? [saved.itemID] : [])
+            XCTAssertTrue(try store.candidates(text: "SQL").isEmpty)
+            let corpus = try authenticatedCorpus(store, revision: saved)
+            XCTAssertTrue(corpus.sourceText.contains(capture.text))
+            XCTAssertFalse(corpus.sourceText.contains("_SQL_"))
+            let locator = try XCTUnwrap(corpus.sourceSegments.first)
+            let bytes = Array(corpus.sourceText.utf8)
+            XCTAssertEqual(
+                Data(bytes[locator.corpusByteStart..<locator.corpusByteEnd]), Data(capture.text.utf8))
+            XCTAssertNil(locator.sourceByteStart)
+            guard case .document(let number, let block, _, _, let box) = locator.location else {
+                return XCTFail("Expected a document citation")
+            }
+            XCTAssertEqual(number, 1)
+            XCTAssertEqual(block, 0)
+            XCTAssertNotNil(box)
+        }
+    }
+
     func testSavedCorpusCitationsReplayCopyDetachAndRebuild() throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

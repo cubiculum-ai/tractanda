@@ -174,6 +174,8 @@ extension SetupEngine {
                 }
             }
         }
+        try manifest.embedding?.runtimeSource?.verifyManifest(at: bundle)
+        try manifest.documentExtraction?.runtimeSource?.verifyManifest(at: bundle)
         if let document = manifest.documentExtraction {
             struct Assets: Decodable {
                 struct Asset: Decodable {

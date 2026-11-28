@@ -11,6 +11,39 @@ python3 -B scripts/produce-linux-payload.py plan --arch amd64 --build-os debian1
 
 The registry is packaging input provenance, separate from the finite runtime identity table and actual Setup admission. A reviewed component's stable normalized manifest SHA-256 may later replace its null entry through a source change. A diagnostic receipt containing timestamps, PIDs and temporary paths is not that manifest. Rebuilding identical approved artifacts does not require pinning a new diagnostic run receipt.
 
+## Selected shared runtime
+
+The optional helpers use the [runtime source selector](runtime-sources.md).
+Local Linux compilation receives a recursive source snapshot captured under the
+shared tree's lock:
+
+```sh
+python3 scripts/snapshot-vmlx-source.py
+# Transfer the reported snapshot alongside the normal compiler inputs.
+# Add to the existing build-linux-ml-component.py invocation:
+# --runtime-source local --runtime-snapshot /inputs/runtime-snapshot
+```
+
+`--runtime-source public` and `--runtime-source upstream` are explicit URL
+alternatives. Normal SwiftPM locks capture exact public commits. Captured source
+receipts bind recursive content; a local capture is not a separately maintained
+fork. Private runtime patches are not applied on this path.
+
+Source-based components use `tractanda.linux-component-artifacts.v3`, with a
+`runtimeSource` record and `tractanda.linux-helper-execution-source.v2` execution
+binding. `runtimeRevision` is the actual selected vmlx commit. Stable runtime code
+identity excludes repository-routing metadata, so a public publication wrapper
+with identical recursive compiler content can share behavior qualification while
+retaining its distinct commit provenance. Exact compiler flags, host inputs,
+model assets and qualification remain independently bound.
+
+The v2/61a4 contract below describes historical component inputs. Its fixed
+revision and patch requirements must not be applied to a new source-based
+component or used to relabel an old helper. Candidates may be compiled and
+qualified privately, but package assembly rejects them until their actual stable
+input identity and qualification have been explicitly admitted. This is separate
+from the current installed runtime and does not trigger an upgrade.
+
 ## Component supply contract
 
 Supply one real artifact directory and a separate JSON manifest for each of the fixed roles `embeddings` and `documents`. The directory contains **only** that manifest's entire final-payload-relative file inventory, including the helper, full private Swift/MLX/runtime closure, resources and notices. Model roots are optional for the standard slim package and required together with `--include-model-weights` for a full offline package; they remain separate read-only inputs. A component cannot replace core executables, models or public documentation. Shared final paths are allowed only with identical bytes, sizes and modes.

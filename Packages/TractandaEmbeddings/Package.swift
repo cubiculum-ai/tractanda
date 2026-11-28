@@ -1,14 +1,36 @@
 // swift-tools-version: 6.4
 import PackageDescription
 
+// Source policy is shared by both optional helpers. Local builds are run by
+// scripts/build-vmlx-helper.py, which holds the shared lock for the whole build.
+let runtimeDependency: Package.Dependency = {
+    switch Context.environment["TRACTANDA_VMLX_SOURCE"] ?? "local" {
+    case "local":
+        guard
+            Context.environment["TRACTANDA_VMLX_LOCK_HELD"] == "1"
+                || Context.environment["TRACTANDA_VMLX_SNAPSHOT"] == "1"
+        else {
+            fatalError("Local vmlx requires scripts/build-vmlx-helper.py under the shared lock")
+        }
+        guard let path = Context.environment["TRACTANDA_VMLX_PATH"], path.hasPrefix("/") else {
+            fatalError("Local vmlx requires an injected absolute TRACTANDA_VMLX_PATH")
+        }
+        return .package(path: path)
+    case "public":
+        return .package(url: "https://github.com/cubiculum-ai/vmlx-swift.git", branch: "shared")
+    case "upstream":
+        return .package(url: "https://github.com/osaurus-ai/vmlx-swift.git", branch: "main")
+    default:
+        fatalError("Unknown TRACTANDA_VMLX_SOURCE; choose local, public or upstream explicitly")
+    }
+}()
+
 let package = Package(
     name: "TractandaEmbeddings",
     platforms: [.macOS(.v14)],
     dependencies: [
         .package(path: "ListenerRuntime"),
-        .package(
-            url: "https://github.com/osaurus-ai/vmlx-swift.git",
-            revision: "61a4b20d4ad01b10466e8fc94c50402a9f994430"),
+        runtimeDependency,
         .package(url: "https://github.com/apple/swift-nio.git", exact: "2.101.3"),
         .package(url: "https://github.com/apple/swift-crypto.git", exact: "4.5.2"),
     ],

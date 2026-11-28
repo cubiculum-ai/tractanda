@@ -73,6 +73,7 @@ class ModelArtifactPackagingTests(unittest.TestCase):
             'modelManifestPath': 'licenses/Docling/ModelAssets.json',
             'runtimePatchManifestPath': 'licenses/Docling/runtime-patches.json',
             'runtimePatchPath': 'licenses/Docling/runtime.patch',
+            'workerPoolProtocol': 'tractanda.native-document-pool.v1',
             'runtimePatchSHA256': 'c' * 64,
             'noticePaths': [],
         }
@@ -109,7 +110,7 @@ class ModelArtifactPackagingTests(unittest.TestCase):
             payload = base / 'payload'; payload.mkdir()
             spec = base / 'spec.json'; spec.write_text('{}')
             common = (payload, spec, base / 'bundle', 'amd64', 1024**2)
-            with patch.object(L, 'native_baseline', return_value={}), patch.object(L, 'validate_spec', return_value={}):
+            with patch.object(L, 'native_baseline', return_value={}), patch.object(L, 'validate_spec', return_value={'buildOS': L.PRIMARY_BUILD_OS}):
                 with self.assertRaisesRegex(ValueError, '--include-model-weights'):
                     L.assemble(*common, include_model_weights=True)
                 for identifier in ('granite-embedding-311m-multilingual-r2', 'granite-docling-258m-mlx'):

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-poc.24 — rolling cluster features and search recovery
+
+- Peers can install new readers while continuing to write the existing format. Enabling a cluster feature requires support from every current member. Its minimum reader requirement survives a restart or index rebuild.
+- Document extraction preserves code blocks and their recognized whitespace. Search and replication use the saved page. Independent OCR runs can still differ: one Linux arm64 fixture reads `ANCHORRIGHT 29` where the original says `ANCHOR RIGHT 29`.
+- Semantic-index recovery distinguishes temporary SQLite contention from confirmed corruption. Embedding and document workers record their runtime provenance and can be built from pinned public vMLX sources.
+- The install guide starts with a standalone sample store on Apple Silicon macOS or Kali Rolling. Existing users can inspect cluster features before enabling a newer write format.
+
 ## 0.1.0-poc.18 — collection edits and startup recovery
 
 - Add TRAC-131 guarded list append and map-key edits, plus bounded list-tail reads, to the native API, Swift client and MCP. Preserve strict revision guards, ordinary complete revisions, permissions and original-intent retries; update the served references and shared agent skill.

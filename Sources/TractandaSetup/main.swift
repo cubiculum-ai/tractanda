@@ -112,6 +112,17 @@ func parse() throws -> (String, SetupOptions, URL?, URL?) {
     )
 }
 
+func installStartupCancellationHandlers() throws {
+    guard tractanda_start_signals() == 0 else {
+        throw SetupError("Cannot install startup cancellation handlers.")
+    }
+    var unblocked = sigset_t()
+    sigemptyset(&unblocked)
+    sigaddset(&unblocked, SIGINT)
+    sigaddset(&unblocked, SIGTERM)
+    pthread_sigmask(SIG_UNBLOCK, &unblocked, nil)
+}
+
 do {
     // Root-owned directory modes are explicit; private files are separately created 0600.
     // In particular the fd-anchored runtime root must be born 0755 without a path chmod.
@@ -145,7 +156,16 @@ do {
         exit(0)
     }
     if let package = try SetupPackageArguments.parse(internalArguments) {
-        print(try SetupEngine().packageLifecycle(package))
+        #if os(Linux)
+            let configuresServices = package.action == .configure
+            if configuresServices { try installStartupCancellationHandlers() }
+            do {
+                defer { if configuresServices { tractanda_restore_signals() } }
+                print(try SetupEngine().packageLifecycle(package))
+            }
+        #else
+            print(try SetupEngine().packageLifecycle(package))
+        #endif
         exit(0)
     }
     if internalArguments.first == "--verify-prepared-target" {
@@ -178,6 +198,23 @@ do {
     #if os(Linux)
         if internalArguments == ["--linux-build-os"] {
             print(LinuxBuildBaseline.compiled.rawValue)
+            exit(0)
+        }
+        if internalArguments.first == "--configure-stopped-bundled-embedding" {
+            let uid = getuid()
+            guard internalArguments.count == 4, uid != 0, uid == tractanda_uid(),
+                uid == (try SystemAccountDirectory().user(named: SetupPlatform.host.serviceUser)).uid,
+                internalArguments[1].hasPrefix("/"), internalArguments[2].utf8.count <= 88_000,
+                internalArguments[3].utf8.count <= 88_000,
+                let previous = Data(base64Encoded: internalArguments[2]),
+                let candidate = Data(base64Encoded: internalArguments[3])
+            else {
+                throw SetupError("Stopped bundled runtime configuration requires existing service custody.")
+            }
+            try StoppedBundledEmbeddingUpgrade.apply(
+                root: URL(fileURLWithPath: internalArguments[1]).resolvingSymlinksInPath(), ownerUID: uid,
+                expected: previous, candidate: candidate)
+            print("Stopped bundled runtime configuration verified.")
             exit(0)
         }
     #endif
@@ -236,16 +273,7 @@ do {
     let base = SetupRoots()
     let roots = SetupRoots(platform: base.platform, data: dataRoot, indexes: indexRoot)
     let waitsForStartup = ["install", "upgrade", "start", "restart"].contains(command)
-    if waitsForStartup {
-        guard tractanda_start_signals() == 0 else {
-            throw SetupError("Cannot install startup cancellation handlers.")
-        }
-        var unblocked = sigset_t()
-        sigemptyset(&unblocked)
-        sigaddset(&unblocked, SIGINT)
-        sigaddset(&unblocked, SIGTERM)
-        pthread_sigmask(SIG_UNBLOCK, &unblocked, nil)
-    }
+    if waitsForStartup { try installStartupCancellationHandlers() }
     defer { if waitsForStartup { tractanda_restore_signals() } }
     let engine = SetupEngine(roots: roots)
     switch command {

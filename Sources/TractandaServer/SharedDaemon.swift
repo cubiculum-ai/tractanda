@@ -176,14 +176,19 @@ public actor SharedDaemon {
             let statusPersonal = personalPeerRuntime
             let statusRuntime = peerRuntime
             let statusSynchronization = synchronization
-            await application.setPersonalPeerAdminProvider { request, uid in
-                if ["membership.commit", "sync.status"].contains(request.operation) {
+            await application.setPersonalPeerAdminProvider { request, uid, budget in
+                if request.operation == "features.status", statusPersonal == nil {
+                    return try await coordinator.personalPeerLocalRequest(request, forUID: uid)
+                }
+                if ["membership.commit", "sync.status", "features.status", "features.enable"].contains(
+                    request.operation)
+                {
                     guard let statusPersonal else {
                         throw TractandaError(
                             "peerRuntimeUnavailable",
                             "Personal membership commit requires its configured runtime.")
                     }
-                    return try await statusPersonal.admin(request, forUID: uid)
+                    return try await statusPersonal.admin(request, forUID: uid, budget: budget)
                 }
                 return try await coordinator.personalPeerLocalRequest(request, forUID: uid)
             }

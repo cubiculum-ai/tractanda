@@ -1160,11 +1160,15 @@ final class SetupTests: XCTestCase {
             })
         XCTAssertThrowsError(try candidate.install(f.options, upgrade: true)) {
             XCTAssertTrue($0.localizedDescription.contains("canonical compatibility blocks rollback"))
+            XCTAssertTrue(
+                $0.localizedDescription.contains("candidate health failed after actual requirement advance"))
+            XCTAssertTrue($0.localizedDescription.contains("Rollback verification failure:"))
         }
         XCTAssertTrue(runner.jobs.isEmpty)
         let stopped = try XCTUnwrap(candidate.readReceipt("preview"))
         XCTAssertEqual(stopped.state, .preparing)
-        XCTAssertNotNil(stopped.recoveryReason)
+        let recoveryReason = try XCTUnwrap(stopped.recoveryReason)
+        XCTAssertTrue(recoveryReason.contains("candidate health failed after actual requirement advance"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: candidate.definitionURL("preview").path))
         XCTAssertEqual(try Data(contentsOf: canonical.0), canonical.1)
         let persisted = try XCTUnwrap(CanonicalReaderRequirement.load(root: root, ownerUID: tractanda_uid()))

@@ -5,7 +5,8 @@ import TractandaClient
 /// in the existing single-owner gateway; no OS-user registry or remote push intake is exposed.
 package enum PersonalPeerJMAP {
     package static let capability = "https://tractanda.ai/ns/private-peer/1"
-    package static let helloCapability = "tractanda.personal-sync.v3"
+    // v4 requires the extended stored DocTags interpretation on both peers.
+    package static let helloCapability = "tractanda.personal-sync.v4"
     package static let wireVersion = 4
     package static let maximumChunkBytes = 256 * 1024
     package static let maximumCalls = 16
@@ -13,6 +14,14 @@ package enum PersonalPeerJMAP {
         "personal.inventory", "personal.inventory.close", "personal.dependencies", "personal.read",
         "personal.membership.ready", "personal.sync.ready",
     ]
+    private static let featureOperations: Set<String> = [
+        "personal.features.state", "personal.features.prepare", "personal.features.commit",
+        "personal.features.decision",
+    ]
+    private static let featureMutations: Set<String> = [
+        "personal.features.prepare", "personal.features.commit",
+    ]
+    private static let maximumFeatureObjectBytes = 32 * 1024
     private static let snapshots: Set<String> = ["personal.inventory", "personal.inventory.close"]
     private static let callID = "peer"
     package enum Reply: Sendable {
@@ -27,6 +36,20 @@ package enum PersonalPeerJMAP {
     }
     private static func decode<T: Decodable>(_ type: T.Type, _ object: JMAPValue) throws -> T {
         try JSON.decode(type, object.encoded())
+    }
+    private static func featureObject<T: Decodable>(_ type: T.Type, _ object: JMAPValue) throws -> T {
+        let bytes = try object.encoded()
+        guard object.members != nil, bytes.count <= maximumFeatureObjectBytes else {
+            throw JMAPMethodError("invalidArguments")
+        }
+        return try JSON.decode(type, bytes)
+    }
+    private static func featureValue<T: Encodable>(_ item: T) throws -> JMAPValue {
+        let bytes = try JSON.encode(item)
+        guard bytes.count <= maximumFeatureObjectBytes else {
+            throw JMAPMethodError("responseTooLarge")
+        }
+        return try .decode(bytes)
     }
     private static func decimal(_ string: String) throws -> Int64 {
         guard let number = Int64(string), number >= 0, String(number) == string else {
@@ -161,6 +184,10 @@ package enum PersonalPeerJMAP {
             }
             return integer
         }
+        func bytes(_ key: String) throws -> Data {
+            guard case .bytes(let data)? = fields[key] else { throw JMAPMethodError("invalidArguments") }
+            return data
+        }
         switch request.operation {
         case "personal.inventory", "personal.dependencies", "personal.read":
             result += [
@@ -190,7 +217,19 @@ package enum PersonalPeerJMAP {
             }
             result.append(
                 .init("preparation", try value(JSON.decode(PersonalMembershipPreparation.self, data))))
-        case "personal.sync.ready": break
+        case "personal.sync.ready", "personal.features.state": break
+        case "personal.features.prepare":
+            result.append(
+                .init(
+                    "proposal", try featureValue(JSON.decode(PersonalFeatureProposal.self, bytes("proposal")))
+                ))
+        case "personal.features.commit":
+            result.append(
+                .init(
+                    "decision", try featureValue(JSON.decode(PersonalFeatureDecision.self, bytes("decision")))
+                ))
+        case "personal.features.decision":
+            result.append(.init("feature", .string(try text("feature"))))
         default: throw JMAPMethodError("unknownMethod")
         }
         guard Set(result.map(\.name)).subtracting(["accountId"]) == Set(fields.keys) else {
@@ -247,7 +286,24 @@ package enum PersonalPeerJMAP {
             }
             fields["preparation"] = .bytes(
                 try JSON.encode(decode(PersonalMembershipPreparation.self, preparation)))
-        case "personal.sync.ready": break
+        case "personal.sync.ready", "personal.features.state": break
+        case "personal.features.prepare":
+            allowed.insert("proposal")
+            guard let proposal = arguments["proposal"] else { throw JMAPMethodError("invalidArguments") }
+            fields["proposal"] = .bytes(
+                try JSON.encode(featureObject(PersonalFeatureProposal.self, proposal)))
+        case "personal.features.commit":
+            allowed.insert("decision")
+            guard let decision = arguments["decision"] else { throw JMAPMethodError("invalidArguments") }
+            fields["decision"] = .bytes(
+                try JSON.encode(featureObject(PersonalFeatureDecision.self, decision)))
+        case "personal.features.decision":
+            allowed.insert("feature")
+            let feature = try text("feature")
+            guard !feature.isEmpty, feature.utf8.count <= 128 else {
+                throw JMAPMethodError("invalidArguments")
+            }
+            fields["feature"] = .text(feature)
         default: throw JMAPMethodError("unknownMethod")
         }
         guard let members = arguments.members, Set(members.map(\.name)).isSubset(of: allowed) else {
@@ -265,6 +321,12 @@ package enum PersonalPeerJMAP {
         case "personal.dependencies":
             return try value(Dependencies(JSON.decode(PersonalDependencyPage.self, bytes)))
         case "personal.membership.ready": return try value(JSON.decode(PersonalMembershipReady.self, bytes))
+        case "personal.features.state", "personal.features.commit":
+            return try featureValue(JSON.decode(PersonalFeatureStatus.self, bytes))
+        case "personal.features.prepare":
+            return try featureValue(JSON.decode(PersonalFeatureVote.self, bytes))
+        case "personal.features.decision":
+            return try featureValue(JSON.decode(PersonalFeatureDecision.self, bytes))
         case "personal.inventory.close", "personal.sync.ready":
             let field = operation == "personal.sync.ready" ? "ready" : "closed"
             let object = try JSON.decode([String: Bool].self, bytes)
@@ -284,6 +346,12 @@ package enum PersonalPeerJMAP {
         case "personal.inventory": return try JSON.encode(decode(Inventory.self, result).domain())
         case "personal.dependencies": return try JSON.encode(decode(Dependencies.self, result).domain())
         case "personal.membership.ready": return try JSON.encode(decode(PersonalMembershipReady.self, result))
+        case "personal.features.state", "personal.features.commit":
+            return try JSON.encode(featureObject(PersonalFeatureStatus.self, result))
+        case "personal.features.prepare":
+            return try JSON.encode(featureObject(PersonalFeatureVote.self, result))
+        case "personal.features.decision":
+            return try JSON.encode(featureObject(PersonalFeatureDecision.self, result))
         case "personal.inventory.close", "personal.sync.ready":
             let field = operation == "personal.sync.ready" ? "ready" : "closed"
             guard case .bool(let flag)? = result[field], result.members?.count == 1 else {
@@ -318,11 +386,17 @@ package enum PersonalPeerJMAP {
             * 1024 + Int(count) * 7
     }
     package static func request(
-        _ request: PeerExchangeRequest, binding: PeerExchangeBinding, maximumBodyBytes: Int
+        _ request: PeerExchangeRequest, binding: PeerExchangeBinding, maximumBodyBytes: Int,
+        featureControl: Bool = false, membershipControl: Bool = true
     ) throws -> Data {
-        guard operations.contains(request.operation) else {
+        guard
+            operations.contains(request.operation)
+                || (featureControl && featureOperations.contains(request.operation)),
+            membershipControl || request.operation != "personal.membership.ready"
+        else {
             throw TractandaError(
-                "unsupportedPeerOperation", "Only peer export and readiness methods are available.")
+                "unsupportedPeerOperation",
+                "This personal peer protocol does not support the requested method.")
         }
         let bytes = try JMAPValue.object([
             .init("using", .array([.string(capability)])),
@@ -339,7 +413,8 @@ package enum PersonalPeerJMAP {
         return bytes
     }
     package static func execute(
-        _ data: Data, binding: PeerExchangeBinding, maximumBodyBytes: Int,
+        _ data: Data, binding: PeerExchangeBinding, maximumBodyBytes: Int, featureControl: Bool = false,
+        membershipControl: Bool = true,
         validate: @escaping @Sendable (PeerExchangeBinding) async throws -> Void,
         perform: @escaping @Sendable (PeerExchangeBinding, PeerExchangeRequest) async throws -> Data
     ) async throws -> Reply {
@@ -349,20 +424,22 @@ package enum PersonalPeerJMAP {
             maximumResponseBytes: maximumBodyBytes)
         do {
             let request = try JMAPRequest.decode(data, limits: limits)
+            var stateFields = [
+                "capability": capability, "storeID": binding.storeID, "pairingID": binding.pairingID,
+                "membership": binding.configurationDigest, "maxCallsInRequest": String(maximumCalls),
+                "maxSizeRequest": String(maximumBodyBytes), "maxSizeResponse": String(maximumBodyBytes),
+                "maxChunkBytes": String(maximumChunkBytes), "maxJSONDepth": "64",
+            ]
+            if featureControl { stateFields["features"] = "1" }
+            if !membershipControl { stateFields["membershipControl"] = "0" }
             let state = try JMAPSessionState(
-                PersonalSyncValidation.digest(
-                    JSON.encode([
-                        "capability": capability, "storeID": binding.storeID, "pairingID": binding.pairingID,
-                        "membership": binding.configurationDigest,
-                        "maxCallsInRequest": String(maximumCalls),
-                        "maxSizeRequest": String(maximumBodyBytes),
-                        "maxSizeResponse": String(maximumBodyBytes),
-                        "maxChunkBytes": String(maximumChunkBytes), "maxJSONDepth": "64",
-                    ])))
+                PersonalSyncValidation.digest(JSON.encode(stateFields)))
             var definitions: [String: JMAPMethodDefinition] = [:]
-            for operation in operations {
+            var permitted = featureControl ? operations.union(featureOperations) : operations
+            if !membershipControl { permitted.remove("personal.membership.ready") }
+            for operation in permitted {
                 let name = method(operation)
-                let mutates = snapshots.contains(operation)
+                let mutates = snapshots.contains(operation) || featureMutations.contains(operation)
                 definitions[name] = .init(
                     capability: capability, effect: mutates ? .mayMutate : .readOnly,
                     maximumResponseBytes: maximumBodyBytes, requiresMutationAdmission: mutates
@@ -377,9 +454,17 @@ package enum PersonalPeerJMAP {
                         }
                         try await validate(binding)
                         if mutates {
+                            let maximumResponse: Int
+                            if featureMutations.contains(operation) {
+                                let tuple = JMAPInvocation(
+                                    name: name, arguments: .object([]), callID: context.callID)
+                                maximumResponse = try tuple.value.encoded().count + maximumFeatureObjectBytes
+                            } else {
+                                maximumResponse = try snapshotBound(
+                                    internalCall, name: name, callID: context.callID)
+                            }
                             try context.replyBudget.reserveMutationResponse(
-                                maximumResponseBytes: snapshotBound(
-                                    internalCall, name: name, callID: context.callID))
+                                maximumResponseBytes: maximumResponse)
                             context.replyBudget.markDomainOperationBegan()
                         }
                         let bytes = try await perform(binding, internalCall)

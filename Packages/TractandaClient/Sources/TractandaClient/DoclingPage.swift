@@ -18,14 +18,14 @@ public struct DoclingBoundingBox: Codable, Equatable, Sendable {
     }
 
     public func validate() throws {
-        guard [left, top, right, bottom].allSatisfy({ (0..<Self.denominator).contains($0) }),
+        guard [left, top, right, bottom].allSatisfy({ (0...Self.denominator).contains($0) }),
             left <= right, top <= bottom
         else { throw TractandaError("invalidDocumentOutput", "Invalid DocTags location box.") }
     }
 }
 
 public enum DoclingBlockKind: String, Codable, Sendable {
-    case title, text, caption, footnote
+    case title, text, caption, footnote, code
     case listItem = "list_item"
     case pageHeader = "page_header"
     case pageFooter = "page_footer"
@@ -99,7 +99,7 @@ public struct DoclingBlock: Codable, Equatable, Sendable {
             else { throw TractandaError("unsupportedDocumentOutput", "Unsupported document table grid.") }
             for row in table { for cell in row { try cell.validate() } }
             let rendered = table.map { $0.map(\.text).joined(separator: "\t") }.joined(separator: "\n")
-            guard text == rendered else {
+            guard text.utf8.elementsEqual(rendered.utf8) else {
                 throw TractandaError("invalidDocumentOutput", "Document table text does not match cells.")
             }
         } else if kind == .table {
@@ -138,7 +138,9 @@ public struct DoclingParsedPage: Codable, Equatable, Sendable {
             }
             expectedOffset = block.textByteEnd
         }
-        guard text == blocks.map(\.text).joined(separator: "\n"), text.utf8.count == expectedOffset else {
+        guard text.utf8.elementsEqual(blocks.map(\.text).joined(separator: "\n").utf8),
+            text.utf8.count == expectedOffset
+        else {
             throw TractandaError("invalidDocumentOutput", "Document text does not match blocks.")
         }
     }

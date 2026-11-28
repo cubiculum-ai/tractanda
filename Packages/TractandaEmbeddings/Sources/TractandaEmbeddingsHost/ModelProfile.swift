@@ -4,9 +4,9 @@ import Foundation
 enum ModelProfile {
     static let alias = "tractanda-granite-embedding-311m-multilingual-r2-vmlx-fp32-44399559"
     static let modelRevision = "44399559930365213510b1ee2eb15ded83374f0e"
-    static let vmlxRevision = "61a4b20d4ad01b10466e8fc94c50402a9f994430"
+    static let vmlxRevision = RuntimeBuildIdentity.vmlxRevision
     static let revision =
-        "\(modelRevision):weights-bf16:compute-f32:dcb6431bfa6e817fe100a2b0521360cec3383963b03fa966b685de18ca310d31:vmlx-\(vmlxRevision)"
+        "\(modelRevision):weights-bf16:compute-f32:dcb6431bfa6e817fe100a2b0521360cec3383963b03fa966b685de18ca310d31:runtime-code-\(RuntimeBuildIdentity.runtimeCodeSHA256)"
     static let dimensions = 768
     static let pooling = "cls"
     static let normalization = "l2"
@@ -45,6 +45,14 @@ enum ModelProfile {
         maximumInputTokens: maximumInputTokens, maximumBatchTokens: maximumBatchTokens, assets: assets)
 
     static func validate(directory: URL) throws {
+        guard RuntimeBuildIdentity.vmlxRevision.count == 40,
+            RuntimeBuildIdentity.mlxRevision.count == 40,
+            RuntimeBuildIdentity.receiptSHA256.count == 64,
+            RuntimeBuildIdentity.runtimeCodeSHA256.count == 64
+        else {
+            throw EmbeddingFailure(
+                status: 500, message: "Runtime source was not captured by the build driver.")
+        }
         let manager = FileManager.default
         guard
             let enumerator = manager.enumerator(

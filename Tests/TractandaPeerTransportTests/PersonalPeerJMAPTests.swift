@@ -127,6 +127,82 @@ final class PersonalPeerJMAPTests: XCTestCase {
         XCTAssertEqual(called.withLock { $0 }, 0)
     }
 
+    func testFeatureControlRequiresTheNegotiatedSurfaceAndCorrectStore() async throws {
+        let bound = try binding()
+        let maximum = try PeerExchangeCodec.maximumPersonalBodyBytes()
+        let called = Mutex(0)
+        for (enabled, account, expected) in [
+            (false, bound.storeID, "unknownMethod"),
+            (true, "foreign", "accountNotFound"),
+        ] {
+            let result = try await PersonalPeerJMAP.execute(
+                wire("TractandaPeer/features.state", account: account), binding: bound,
+                maximumBodyBytes: maximum, featureControl: enabled, validate: { _ in },
+                perform: { _, _ in
+                    called.withLock { $0 += 1 }
+                    return Data()
+                })
+            XCTAssertEqual(errorType(try response(result)), expected)
+        }
+        XCTAssertEqual(called.withLock { $0 }, 0)
+    }
+
+    func testFeatureMutationsUseStructuredPayloadsAndReserveTheirReplies() async throws {
+        let bound = try binding()
+        let membership = try PersonalMembershipConfiguration(
+            storeID: bound.storeID, configurationID: UUID.makeVersion1().uuidString.lowercased(),
+            members: [
+                .init(replicaID: bound.localReplicaID, hostname: "local.example"),
+                .init(replicaID: bound.remoteReplicaID, hostname: "remote.example"),
+            ])
+        let proposal = try PersonalFeatureProposal(
+            membership: membership, feature: CanonicalFormatSupport.extendedDocTags)
+        let vote = PersonalFeatureVote(proposal: proposal, replicaID: bound.localReplicaID)
+        let decision = try PersonalFeatureDecision(
+            proposal: proposal, votes: [vote, .init(proposal: proposal, replicaID: bound.remoteReplicaID)])
+        let status = PersonalFeatureStatus(
+            storeID: bound.storeID, replicaID: bound.localReplicaID, membershipDigest: try membership.digest,
+            installed: [proposal.feature], enabled: [proposal.feature], pending: nil)
+        let maximum = try PeerExchangeCodec.maximumPersonalBodyBytes()
+        for (request, field, expected) in [
+            (
+                PeerExchangeRequest(
+                    "personal.features.prepare", ["proposal": .bytes(try JSON.encode(proposal))]),
+                "proposal", try JSON.encode(vote)
+            ),
+            (
+                PeerExchangeRequest(
+                    "personal.features.commit", ["decision": .bytes(try JSON.encode(decision))]),
+                "decision", try JSON.encode(status)
+            ),
+        ] {
+            let calls = Mutex(0)
+            let bytes = try PersonalPeerJMAP.request(
+                request, binding: bound, maximumBodyBytes: maximum, featureControl: true)
+            let decoded = try JMAPRequest.decode(bytes)
+            XCTAssertNotNil(decoded.methodCalls.first?.arguments[field]?.members)
+            let perform: @Sendable (PeerExchangeBinding, PeerExchangeRequest) async throws -> Data = {
+                _, received in
+                calls.withLock { $0 += 1 }
+                XCTAssertEqual(received.operation, request.operation)
+                XCTAssertEqual(received.fields, request.fields)
+                return expected
+            }
+            _ = try await PersonalPeerJMAP.execute(
+                bytes, binding: bound, maximumBodyBytes: 4096, featureControl: true, validate: { _ in },
+                perform: perform)
+            XCTAssertEqual(calls.withLock { $0 }, 0)
+            let reply = try await PersonalPeerJMAP.execute(
+                bytes, binding: bound, maximumBodyBytes: maximum, featureControl: true, validate: { _ in },
+                perform: perform)
+            guard case .response(let payload) = reply else {
+                return XCTFail("Expected feature mutation reply.")
+            }
+            XCTAssertEqual(try PersonalPeerJMAP.response(payload, request: request), expected)
+            XCTAssertEqual(calls.withLock { $0 }, 1)
+        }
+    }
+
     func testBoundedByteReplyAndCapturedNodeMetadataRoundTrip() async throws {
         let bound = try binding()
         let descriptor = try PersonalObjectDescriptor(

@@ -109,4 +109,15 @@ final class ClusterStatusTests: XCTestCase {
             try clusterStatusCommand(arguments: ["cluster", "status", "--bad"], options: .init()))
         XCTAssertFalse(try clusterStatusCommand(arguments: ["other"], options: .init()))
     }
+
+    func testFeatureCommandsPassThroughEnrollmentDispatch() throws {
+        for arguments in [
+            ["cluster", "features"], ["cluster", "features", "--json"],
+            ["cluster", "enable-feature", CanonicalFormatSupport.extendedDocTags],
+        ] {
+            XCTAssertFalse(try clusterEnrollmentCommand(arguments: arguments, options: .init()))
+        }
+        XCTAssertThrowsError(
+            try clusterStatusCommand(arguments: ["cluster", "enable-feature"], options: .init()))
+    }
 }

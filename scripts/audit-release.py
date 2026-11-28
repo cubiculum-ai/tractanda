@@ -20,7 +20,10 @@ PRIVATE_DIRS = {'work', 'outputs', 'output', 'references', 'tmp', 'data', 'domai
                 '.build', '.swiftpm', '.agents', '.codex', '__pycache__', 'node_modules'}
 SECRET = re.compile(r'-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|github_pat_[A-Za-z0-9_]{30,}|gh[pousr]_[A-Za-z0-9]{30,}|\bAKIA[A-Z0-9]{16}\b|\bsk-[A-Za-z0-9_-]{32,}')
 PERSONAL = re.compile(r'/Users/(?!Shared(?:/|\b)|USER(?:/|\b)|example(?:/|\b)|<)[A-Za-z0-9_.-]+/|iCloud~com~apple')
-PUBLIC_BINARY_FIXTURES = {
+REVIEWED_PUBLIC_BINARIES = {
+    # Public detached archive signature verified during the poc.20 metadata refresh.
+    'docs/apt/refresh/v0.1.0-poc.20/Release.gpg':
+        (147, '9d6b35e8ce82993bd44affa3411ff435dc06d451b943777c6230cb49fe29695a'),
     'Packages/TractandaDocuments/Tests/DoclingRasterTests/Fixtures/alpha.png':
         (70, 'd10d4abf1f61af5b3a38a484f0696b5d1145975230d1b400336cc76d737d7aec'),
     'Packages/TractandaDocuments/Tests/DoclingRasterTests/Fixtures/animated.png':
@@ -40,8 +43,8 @@ PUBLIC_BINARY_FIXTURES = {
 }
 
 
-def approved_binary_fixture(name, data):
-    expected = PUBLIC_BINARY_FIXTURES.get(name)
+def reviewed_binary(name, data):
+    expected = REVIEWED_PUBLIC_BINARIES.get(name)
     return expected is not None and len(data) == expected[0] and hashlib.sha256(data).hexdigest() == expected[1]
 
 
@@ -86,11 +89,11 @@ def main():
         data = (subprocess.run(['git', 'cat-file', 'blob', staged[name][1]], cwd=ROOT,
                                check=True, capture_output=True).stdout
                 if args.staged else path.read_bytes())
-        binary_fixture = approved_binary_fixture(name, data)
+        binary_approved = reviewed_binary(name, data)
         if (any('lotus' in part.lower() for part in parts)
                 or (path.suffix.lower() in {'.pdf', '.epub', '.emlx', '.tractanda', '.sqlite', '.sqlite3',
                                             '.pem', '.key', '.p12', '.pfx', '.safetensors', '.gguf'}
-                    and not binary_fixture)):
+                    and not binary_approved)):
             findings.append({'path': name, 'rule': 'excluded reference/runtime/secret format'})
         manifest.append({'path': name, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
         if len(data) > 2_000_000:
@@ -98,7 +101,7 @@ def main():
         try:
             text = data.decode('utf-8')
         except UnicodeDecodeError:
-            if not binary_fixture:
+            if not binary_approved:
                 findings.append({'path': name, 'rule': 'binary file requires explicit review'})
             continue
         for line, content in enumerate(text.splitlines(), 1):

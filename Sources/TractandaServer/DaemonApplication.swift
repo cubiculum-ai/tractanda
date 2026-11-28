@@ -21,7 +21,8 @@ public actor DaemonApplication {
     }
     private var peerStatusProvider: (@Sendable () async throws -> PeerOperatorRuntimeStatus)?
 
-    private var personalPeerAdminProvider: (@Sendable (PeerExchangeRequest, UInt32) async throws -> Data)?
+    private var personalPeerAdminProvider:
+        (@Sendable (PeerExchangeRequest, UInt32, JMAPReplyBudget?) async throws -> Data)?
     private var personalEnrollmentProvider:
         (@Sendable (Data, UInt32, NativePrincipalPin) async throws -> Data)?
     func setPersonalEnrollmentProvider(
@@ -56,7 +57,7 @@ public actor DaemonApplication {
             }, cancel: { control.cancel() }, control: control)
     }
     func setPersonalPeerAdminProvider(
-        _ provider: @escaping @Sendable (PeerExchangeRequest, UInt32) async throws -> Data
+        _ provider: @escaping @Sendable (PeerExchangeRequest, UInt32, JMAPReplyBudget?) async throws -> Data
     ) {
         personalPeerAdminProvider = provider
     }
@@ -184,8 +185,14 @@ public actor DaemonApplication {
                     }
                     try invocation.replyBudget?.reserveMutationResponse(
                         maximumResponseBytes: overhead + 256 * 1024)
-                    invocation.replyBudget?.markDomainOperationBegan()
-                    return try call.response(await provider(call.request, uid))
+                    // These observations and the enable preflight have no feature or
+                    // membership effects. Activation marks its first durable prepare.
+                    if !["features.enable", "features.status", "sync.status", "identity"].contains(
+                        call.request.operation)
+                    {
+                        invocation.replyBudget?.markDomainOperationBegan()
+                    }
+                    return try call.response(await provider(call.request, uid, invocation.replyBudget))
                 }
                 if let call = try PeerEnrollmentNativeCall.parse(invocation) {
                     if invocation.method != "TractandaPeerEnrollment/status"

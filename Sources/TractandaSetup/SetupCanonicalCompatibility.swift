@@ -7,6 +7,33 @@ import TractandaCore
     import Glibc
 #endif
 
+enum SetupCanonicalPublishing {
+    static let readerFence = "tractanda.personal-feature-fence.v1"
+
+    /// The pre-unpack peer contract describes formats a binary upgrade authorizes
+    /// immediately. Its manifest separately retains every format it can ever publish.
+    static func initialPackageSupport(
+        _ installed: CanonicalFormatSupport, version: String
+    ) throws -> CanonicalFormatSupport {
+        if version == SetupDocTagsPackageTransition.target {
+            guard !installed.capabilities.contains(readerFence),
+                installed.writeCapabilities.contains(CanonicalFormatSupport.extendedDocTags)
+            else { throw SetupError("The frozen .22 package requires its full DocTags reader and writer.") }
+            return installed
+        }
+        guard installed.capabilities.contains(readerFence) else { return installed }
+        guard installed.writeCapabilities.contains(CanonicalFormatSupport.extendedDocTags),
+            !installed.writeCapabilities.contains(readerFence)
+        else { throw SetupError("Invalid reader-first package profile.") }
+        return CanonicalFormatSupport(
+            readerLevel: installed.readerLevel, writerLevel: installed.writerLevel,
+            read: installed.read, write: installed.write, capabilities: installed.capabilities,
+            writeCapabilities: installed.writeCapabilities.filter {
+                $0 != CanonicalFormatSupport.extendedDocTags
+            })
+    }
+}
+
 extension SetupEngine {
     func verifiedCanonicalSupport(release: URL, expectedDigest: String) throws -> CanonicalFormatSupport {
         guard try sha256(release.appendingPathComponent("bundle-manifest.json")) == expectedDigest else {

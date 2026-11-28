@@ -206,6 +206,24 @@ package enum PersonalPeerBridge {
         }
         try store.validatePersonalPeerBinding(binding)
         switch request.operation {
+        case "personal.features.state":
+            try exact(fields, [])
+            return try JSON.encode(store.personalFeatureStatus())
+        case "personal.features.prepare":
+            try exact(fields, ["proposal"])
+            let proposal = try JSON.decode(PersonalFeatureProposal.self, bytes(fields, "proposal"))
+            return try JSON.encode(store.preparePersonalFeature(proposal))
+        case "personal.features.commit":
+            try exact(fields, ["decision"])
+            let decision = try JSON.decode(PersonalFeatureDecision.self, bytes(fields, "decision"))
+            return try JSON.encode(store.commitPersonalFeature(decision))
+        case "personal.features.decision":
+            try exact(fields, ["feature"])
+            guard let decision = try store.personalFeatureDecision(text(fields, "feature")) else {
+                throw TractandaError(
+                    "featureNotActive", "No cluster activation decision exists for this feature.")
+            }
+            return try JSON.encode(decision)
         case "personal.inventory":
             try exact(
                 fields, ["offset", "limit"], optional: ["snapshotID", "knownGeneration", "afterRowID"])
@@ -275,6 +293,13 @@ package enum PersonalPeerBridge {
         case "identity":
             try exact(fields, [])
             return try JSON.encode(store.personalSyncIdentity())
+        case "features.status":
+            try exact(fields, [])
+            struct LocalFeatureReport: Encodable {
+                let local: PersonalFeatureStatus
+                let members: [String] = []
+            }
+            return try JSON.encode(LocalFeatureReport(local: store.personalFeatureStatus()))
         case "membership.prepare":
             try exact(fields, ["configuration"], optional: ["expectedDigest", "nonce", "readmission"])
             let config = try JSON.decode(PersonalMembershipConfiguration.self, bytes(fields, "configuration"))
@@ -371,11 +396,13 @@ extension ItemStore {
         let baseline = try PersonalSyncConfiguration.read(
             PersonalBaselineSelection.self, root: root,
             name: PersonalSyncConfiguration.baselineName, ownerUID: ownerUID)
+        let features = isCanonicalTrusted ? try personalFeatureStatus() : nil
         let personal = try PersonalClusterCanonicalStatus(
             storeID: profile.storeID, currentMembership: membership,
             pendingMembership: pending?.configuration,
             requiredOnlineReplicaIDs: pending?.requiredOnlineReplicaIDs ?? [],
-            baselineSourceReplicaID: baseline?.sourceReplicaID)
+            baselineSourceReplicaID: baseline?.sourceReplicaID,
+            installedFeatures: features?.installed, enabledFeatures: features?.enabled)
         return .init(
             storeID: profile.storeID, replicaID: profile.replicaID,
             readiness: !isCanonicalTrusted

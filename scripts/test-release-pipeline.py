@@ -1001,17 +1001,72 @@ class ReleaseTests(unittest.TestCase):
     def test_release_builds_the_embedding_host_from_the_sealed_source(self):
         pipeline = release.Pipeline({'directory': '/unused', 'configuration': {'modelDirectory': '/model', 'documentModelDirectory': '/documents'},
                                     'version': 'test', 'steps': {}})
-        with patch.object(pipeline, 'run_command') as run, patch.object(release, 'command', return_value='/built'), \
+        results = [({'artifact': {'path': '/built/immutable/TractandaEmbeddingsHost'},
+                     'runtimeSource': {'mode': 'public'}}, Path('/built/embedding-source.json')),
+                   ({'artifact': {'path': '/built/immutable/tractanda-document-converter'},
+                     'runtimeSource': {'mode': 'public'}}, Path('/built/document-source.json'))]
+        with patch.object(pipeline, 'run_command') as run, \
+                patch.object(pipeline, 'build_runtime_helper', side_effect=results) as helper, \
                 patch.object(pipeline, 'verify_document_model'), \
                 patch.object(release, 'select_metal_toolchain', return_value=({}, {'selection': 'fixture'})), \
                 patch.object(release, 'write'):
             pipeline.build()
-        self.assertEqual(run.call_count, 4)
-        provider = run.call_args_list[1].args[1]
-        self.assertEqual(provider[provider.index('--package-path') + 1], 'Packages/TractandaEmbeddings')
-        self.assertIn('--disable-automatic-resolution', provider)
-        self.assertEqual(run.call_args_list[2].args[1], ['sh', 'scripts/validate-granite-runtime.sh',
-                                                       '/built/TractandaEmbeddingsHost', '/model'])
+        self.assertEqual([call.args[0] for call in helper.call_args_list], ['embeddings', 'documents'])
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[1].args[1], ['sh', 'scripts/validate-granite-runtime.sh',
+                                                       '/built/immutable/TractandaEmbeddingsHost', '/model'])
+
+    def test_release_helper_uses_explicit_public_driver_and_resumes_owned_resolution(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            pipeline = release.Pipeline({'directory': temporary, 'configuration': {}, 'version': 'test', 'steps': {}})
+            pipeline.environment['TRACTANDA_VMLX_SOURCE'] = 'public'
+            with patch.object(pipeline, 'run_command') as run, \
+                    patch.object(pipeline, 'helper_build_result', return_value=('result', 'source')):
+                self.assertEqual(pipeline.build_runtime_helper('documents'), ('result', 'source'))
+                args = run.call_args.args[1]
+                self.assertEqual(args[1:4], ['scripts/build-vmlx-helper.py', '--component', 'documents'])
+                self.assertEqual(args[args.index('--source') + 1], 'public')
+                work = Path(args[args.index('--work') + 1])
+                work.mkdir()
+                (work / 'resolved-build.json').write_text('{}')
+                pipeline.build_runtime_helper('documents')
+                self.assertIn('--reuse-resolved', run.call_args.args[1])
+                self.assertEqual(Path(run.call_args.args[1][args.index('--work') + 1]), work)
+
+    def test_release_helper_rejects_changed_actual_binary_before_execution(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            pipeline = release.Pipeline({'directory': temporary, 'configuration': {}, 'version': 'test', 'steps': {}})
+            pipeline.environment['TRACTANDA_VMLX_SOURCE'] = 'public'
+            work = pipeline.helper_build_directory('embeddings')
+            (work / 'artifacts').mkdir(parents=True)
+            artifact = work / 'artifacts/TractandaEmbeddingsHost'
+            artifact.write_bytes(b'actual compiled helper')
+            source = {'mode': 'public'}
+            release.write(work / 'runtime-source.json', source)
+            release.write(work / 'result.json', {'status': 'COMPILED_NOT_RUNTIME_ADMITTED_NOT_MODEL_QUALIFIED',
+                          'component': 'embeddings', 'runtimeSource': source,
+                          'artifact': {'path': str(artifact), 'sha256': release.sha(artifact)}})
+            artifact.write_bytes(b'foreign changed helper')
+            with self.assertRaisesRegex(RuntimeError, 'actual isolated compiler'):
+                pipeline.helper_build_result('embeddings')
+
+    def test_release_helper_rejects_lexically_contained_parent_escape(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary).resolve()
+            pipeline = release.Pipeline({'directory': str(directory), 'configuration': {}, 'version': 'test', 'steps': {}})
+            pipeline.environment['TRACTANDA_VMLX_SOURCE'] = 'public'
+            work = pipeline.helper_build_directory('embeddings')
+            (work / 'artifacts').mkdir(parents=True)
+            foreign = work / 'foreign'
+            foreign.write_bytes(b'wrong output location')
+            source = {'mode': 'public'}
+            release.write(work / 'runtime-source.json', source)
+            release.write(work / 'result.json', {'status': 'COMPILED_NOT_RUNTIME_ADMITTED_NOT_MODEL_QUALIFIED',
+                          'component': 'embeddings', 'runtimeSource': source,
+                          'artifact': {'path': str(work / 'artifacts/../foreign'), 'sha256': release.sha(foreign)}})
+            with self.assertRaisesRegex(RuntimeError, 'actual isolated compiler'):
+                pipeline.helper_build_result('embeddings')
 
     def test_embedding_package_rejects_stale_host_and_modified_or_extra_assets(self):
         with tempfile.TemporaryDirectory() as temporary:

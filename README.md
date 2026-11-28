@@ -6,9 +6,9 @@ Tractanda keeps versioned items, overlapping categories and reusable views in on
 
 The terminal client offers temporary Text/Semantic item search with `F` / `Ctrl-F` from Views or Categories, across all readable items without saving a view. See the [terminal search guide](docs/terminal-search.md).
 
-The macOS preview targets Apple Silicon (M1 or later) and macOS 15 or later; 16 GiB unified memory is a provisional practical recommendation. Existing bundled-model packages contain their selected model assets; check the particular release notes. Packages built from the current source include the model workers and pinned catalog but omit large weights by default; configured workers fetch missing files from the exact pinned revisions without blocking core service startup. A full offline package can include verified weights. See [macOS installation and service management](docs/install.md), [system requirements](docs/system-requirements.md) and the [model runtime guide](docs/embedding-runtime.md) for current source behavior and storage guidance. Linux installation availability depends on the selected release.
+For a first installation, choose the Apple Silicon `.pkg` from the [GitHub releases](https://github.com/cubiculum-ai/tractanda/releases) or use the [signed APT channel for Kali Rolling](docs/apt.md). The [installation guide](docs/install.md) walks through opening a sample store. The macOS package targets M1 or later with macOS 15 or later. For memory and disk planning, see [system requirements](docs/system-requirements.md).
 
-Optional inline capture resolves authored `#categories` and category-configured dates in one reviewed edit, retaining plain text and stable references. See the [capture guide](docs/inline-capture.md). This source change awaits an explicitly requested release/deployment; the installed preview remains on its existing build.
+Optional inline capture resolves authored `#categories` and category-configured dates in one reviewed edit, retaining plain text and stable references. See the [capture guide](docs/inline-capture.md).
 
 ## Proof-of-concept status
 
@@ -19,11 +19,11 @@ This is source-available evaluation software. Formats and APIs are experimental;
 - Categories, saved/transient views, terminal and JSON clients, stdio MCP, and an example browser Kanban.
 - A shared daemon with a Unix API and optional loopback HTTP, including authenticated Streamable HTTP MCP.
 
-Current source includes personal/workgroup peer synchronization, attachment/document workflows and macOS/Debian installers; live three-node qualification is distinct from the remaining broader lifecycle and fault testing. A native GUI, personal-subset mobile replication, automatic client failover and full agent-account provisioning remain future work. The macOS installer has passed isolated launchd install/restart/rollback/uninstall tests; actual reboot validation remains open. The first two previews were signed without notarization. The current release workflow requires Apple acceptance, ticket stapling and Gatekeeper verification before publishing a new installer; each release records its actual results.
+A standalone store is enough to try the sample Kanban board or connect an MCP client. For a workgroup, full-server peers can sync items and attached documents. The release notes describe the tested platforms and known limitations for each build. See [cluster setup](docs/clustering.md) or [connect an agent](docs/agent-skill.md).
 
-Version `0.1.0-poc.17` changes canonical paths and rewrites item files to the readable `message-v1` encoding. It preserves IDs, logical content and history, permissions, and original attachment payloads. Existing personal stores must use the one-time `.16.2` to `.17` installer bridge before upgrading further. Standalone upgrades migrate automatically. Existing clusters require all members to be prepared and stopped before upgrade. See the [migration instructions](docs/release-notes.md#010-poc17--mandatory-layout-and-record-format-bridge).
+Some older stores require one-time format migrations before they can use newer releases. Follow the exact version-specific instructions in the [release notes](docs/release-notes.md); the `.16.2` to `.17` bridge applies only to stores that have not completed that historical migration.
 
-## Start locally
+## Run from source
 
 ```sh
 swift build

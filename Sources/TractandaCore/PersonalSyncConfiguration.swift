@@ -37,6 +37,9 @@ enum PersonalSyncConfiguration {
             throw TractandaError("resourceLimit", "Local configuration exceeds its bound.")
         }
         try PrivateConfiguration.write(bytes, to: root.appendingPathComponent(name))
+        try confirmDurability(root: root, name: name)
+    }
+    static func confirmDurability(root: URL, name: String) throws {
         let fd = open(root.appendingPathComponent(name).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw FileMetadataError.posix(errno) }
         defer { close(fd) }

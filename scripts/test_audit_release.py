@@ -50,7 +50,7 @@ class ReleaseAuditTests(unittest.TestCase):
         shutil.copyfile(ROOT / '.gitignore', root / '.gitignore')
         (root / 'debian').mkdir()
         (root / 'debian/tractanda.control.in').write_text('Package: tractanda\nVersion: 0.1.0-test\n')
-        for relative in __import__('runpy').run_path(str(AUDIT_SCRIPT))['PUBLIC_BINARY_FIXTURES']:
+        for relative in __import__('runpy').run_path(str(AUDIT_SCRIPT))['REVIEWED_PUBLIC_BINARIES']:
             destination = root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             if relative == PDF_PATH:
@@ -59,7 +59,7 @@ class ReleaseAuditTests(unittest.TestCase):
                 destination.write_bytes((ROOT / relative).read_bytes())
         subprocess.run(['git', 'init', '--quiet'], cwd=root, check=True)
         tracked = ['.gitignore', 'scripts/audit-release.py', 'debian/tractanda.control.in']
-        tracked.extend(__import__('runpy').run_path(str(AUDIT_SCRIPT))['PUBLIC_BINARY_FIXTURES'])
+        tracked.extend(__import__('runpy').run_path(str(AUDIT_SCRIPT))['REVIEWED_PUBLIC_BINARIES'])
         subprocess.run(['git', 'add', '--', *tracked], cwd=root, check=True)
         (root / '.facelift/cache').mkdir(parents=True)
         (root / '.facelift/cache/generated.json').write_text('{"generated":true}\n')
@@ -77,18 +77,20 @@ class ReleaseAuditTests(unittest.TestCase):
         namespace = __import__('runpy').run_path(str(AUDIT_SCRIPT))
         self.assertIn('Tools', namespace['ALLOWED_DIRS'])
 
-    def test_public_binary_fixture_bytes_are_exact_and_pdf_is_reproducible(self):
+    def test_reviewed_binary_bytes_are_exact_and_pdf_is_reproducible(self):
         namespace = __import__('runpy').run_path(str(AUDIT_SCRIPT))
-        fixture_hashes = namespace['PUBLIC_BINARY_FIXTURES']
-        for relative, expected in fixture_hashes.items():
+        reviewed = namespace['REVIEWED_PUBLIC_BINARIES']
+        for relative, expected in reviewed.items():
             data = synthetic_three_page_pdf() if relative == PDF_PATH else (ROOT / relative).read_bytes()
             self.assertEqual((len(data), hashlib.sha256(data).hexdigest()), expected, relative)
         actual_pdf = (ROOT / PDF_PATH).read_bytes()
         self.assertEqual(synthetic_three_page_pdf(), actual_pdf)
         raster_tests = (ROOT / 'Packages/TractandaDocuments/Tests/DoclingRasterTests/RasterTests.swift').read_text()
         self.assertIn('fixture("three-pages.pdf")', raster_tests)
-        for filename in (Path(path).name for path in fixture_hashes if path != PDF_PATH):
-            self.assertIn(f'"{filename}"', raster_tests)
+        for relative in reviewed:
+            path = Path(relative)
+            if path.parent == Path(PDF_PATH).parent and relative != PDF_PATH:
+                self.assertIn(f'"{path.name}"', raster_tests)
 
     def test_debian_source_and_exact_fixtures_pass_but_cache_is_ignored(self):
         root = self.audit_fixture_repo()
@@ -101,12 +103,15 @@ class ReleaseAuditTests(unittest.TestCase):
         paths = {row['path'] for row in report['manifest']}
         self.assertNotIn('.facelift/cache/generated.json', paths)
         self.assertIn('debian/tractanda.control.in', paths)
-        self.assertTrue(set(__import__('runpy').run_path(str(AUDIT_SCRIPT))['PUBLIC_BINARY_FIXTURES']) <= paths)
+        self.assertTrue(set(__import__('runpy').run_path(str(AUDIT_SCRIPT))['REVIEWED_PUBLIC_BINARIES']) <= paths)
 
     def test_changed_binary_private_large_and_noncache_paths_remain_rejected(self):
         root = self.audit_fixture_repo()
         alpha = root / 'Packages/TractandaDocuments/Tests/DoclingRasterTests/Fixtures/alpha.png'
         alpha.write_bytes(alpha.read_bytes() + b'changed')
+        signature = Path('docs/apt/refresh/v0.1.0-poc.20/Release.gpg')
+        original = (root / signature).read_bytes()
+        (root / signature).write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
         (root / '.facelift/notes.json').write_text('{"local":true}\n')
         (root / 'debian/reference.pdf').write_bytes(b'%PDF-1.7\nnot an admitted fixture\n')
         subprocess.run(['git', 'add', '--force', '--', 'debian/reference.pdf'], cwd=root, check=True)
@@ -119,6 +124,7 @@ class ReleaseAuditTests(unittest.TestCase):
         findings = {(row['path'], row['rule']) for row in report['findings']}
         self.assertIn(('Packages/TractandaDocuments/Tests/DoclingRasterTests/Fixtures/alpha.png',
                        'binary file requires explicit review'), findings)
+        self.assertIn((str(signature), 'binary file requires explicit review'), findings)
         self.assertIn(('.facelift/notes.json', 'unexpected release path'), findings)
         self.assertIn(('debian/reference.pdf', 'excluded reference/runtime/secret format'), findings)
         self.assertIn(('debian/unapproved.bin', 'binary file requires explicit review'), findings)

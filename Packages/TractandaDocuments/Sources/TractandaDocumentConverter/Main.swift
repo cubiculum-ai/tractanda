@@ -26,20 +26,22 @@ struct Assets: Decodable {
 
 func verifyModel(_ directory: URL, progress: ((Int64, Int64) throws -> Void)? = nil) throws {
     try require(
-        Idefics3.tractandaVisionGELUPatchIdentifier == "idefics3-vision-gelu-f32-v1",
-        "Required pinned-runtime inference patch is missing.")
+        RuntimeBuildIdentity.vmlxRevision.count == 40
+            && RuntimeBuildIdentity.mlxRevision.count == 40
+            && RuntimeBuildIdentity.receiptSHA256.count == 64,
+        "Runtime source was not captured by the build driver.")
     #if os(Linux)
         _ = try LinuxNativeAdmission.active()
     #else
         try require(
-            DocumentConverterIdentity().converter == "tractanda.docling-native.v2-idefics3-gelu-f32",
+            selectedDocumentIdentity().converter == "tractanda.docling-native.v3-shared-source",
             "Required converter identity is missing.")
     #endif
     let assets = try JSONDecoder().decode(
         Assets.self,
         from: Data(contentsOf: Bundle.module.url(forResource: "ModelAssets", withExtension: "json")!))
     try require(
-        assets.revision == DocumentConverterIdentity().modelRevision && assets.files.count == 14,
+        assets.revision == selectedDocumentIdentity().modelRevision && assets.files.count == 14,
         "Invalid pinned model manifest.")
     let totalBytes = assets.files.reduce(Int64(0)) { $0 + Int64($1.bytes) }
     var verifiedBytes: Int64 = 0
@@ -100,13 +102,29 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
         }
     #endif
     private static func run() async {
+        let args = Array(CommandLine.arguments.dropFirst())
+        if args == ["--runtime-source-v1"] {
+            let metadata: [String: Any] = [
+                "schema": "tractanda.compiled-runtime-source.v1",
+                "vmlxRevision": RuntimeBuildIdentity.vmlxRevision,
+                "mlxRevision": RuntimeBuildIdentity.mlxRevision,
+                "receiptSHA256": RuntimeBuildIdentity.receiptSHA256,
+                "runtimeCodeSHA256": RuntimeBuildIdentity.runtimeCodeSHA256,
+                "qualified": RuntimeBuildIdentity.qualified,
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys]) {
+                try? FileHandle.standardOutput.write(contentsOf: data + Data([10]))
+            } else {
+                exit(1)
+            }
+            return
+        }
         #if os(Linux)
             do { _ = try LinuxNativeAdmission.active() } catch {
                 FileHandle.standardError.write(Data(("Unadmitted Linux document runtime: \(error)\n").utf8))
                 exit(1)
             }
         #endif
-        let args = Array(CommandLine.arguments.dropFirst())
         if args == ["protocols-v1"] {
             do {
                 let metadata = try JSONSerialization.data(
@@ -287,12 +305,12 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
                         "inputSHA256": sha256(input), "pages": rasters.count,
                         "weightShapes": weights.count,
                         "identity": try JSONSerialization.jsonObject(
-                            with: JSON.encode(DocumentConverterIdentity())),
+                            with: JSON.encode(selectedDocumentIdentity())),
                     ],
                     output.appendingPathComponent("summary.json"))
             } else {
                 let result = DocumentConversionResult(
-                    identity: .init(), inputSHA256: sha256(input), pages: pages)
+                    identity: selectedDocumentIdentity(), inputSHA256: sha256(input), pages: pages)
                 let data = try JSON.encode(result)
                 try require(data.count <= 2 * 1024 * 1024, "Document result exceeds its limit.")
                 try data.write(to: output, options: .atomic)

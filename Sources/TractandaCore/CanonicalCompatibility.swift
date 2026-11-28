@@ -41,11 +41,16 @@ enum AtomicAuthorityCompatibility {
 /// new level/capability even when its item MIME version remains 2.
 public struct CanonicalFormatSupport: Codable, Equatable, Sendable {
     public static let profileName = "tractanda.canonical-formats.v1"
+    package static let extendedDocTags = ServerFeature.documentCodeBlocks.rawValue
+    private static let personalFeatureReaders = PersonalFeatureState.registry.flatMap {
+        [$0.id, $0.readerFence]
+    }
+    private static let personalFeatureWriters = PersonalFeatureState.registry.map(\.id)
     public static let current = Self(
         readerLevel: MessageRecordCodec.minimumReaderLevel,
         writerLevel: MessageRecordCodec.minimumReaderLevel,
         read: [1, 2], write: [2],
-        capabilities: [
+        capabilities: ([
             CanonicalPhysicalLayout.capability, MessageRecordCodec.capability,
             PersonalWorkgroupProfile.capability, RevisionProvenance.personalMergeProfile,
             PersonalSyncValidation.capability,
@@ -55,7 +60,7 @@ public struct CanonicalFormatSupport: Codable, Equatable, Sendable {
             "tractanda.authority.v1", "tractanda.authority-causal.v1", "tractanda.authority-review.v1",
             "tractanda.peer-lifecycle.v1", "tractanda.shared-authority.v1", "tractanda.payload-placement.v1",
             "tractanda.peer-originals.v1", "tractanda.document-placement.v1", "tractanda.peer-documents.v1",
-        ].sorted(),
+        ] + personalFeatureReaders).sorted(),
         writeCapabilities: [
             CanonicalPhysicalLayout.capability, MessageRecordCodec.capability,
             PersonalWorkgroupProfile.capability, RevisionProvenance.personalMergeProfile,
@@ -66,25 +71,26 @@ public struct CanonicalFormatSupport: Codable, Equatable, Sendable {
             "tractanda.authority.v1", "tractanda.authority-causal.v1", "tractanda.authority-review.v1",
             "tractanda.peer-lifecycle.v1", "tractanda.shared-authority.v1", "tractanda.payload-placement.v1",
             "tractanda.peer-originals.v1", "tractanda.document-placement.v1", "tractanda.peer-documents.v1",
+            extendedDocTags,
         ].sorted())
     package static let personalWorkgroup = Self(
         readerLevel: MessageRecordCodec.minimumReaderLevel,
         writerLevel: MessageRecordCodec.minimumReaderLevel,
         read: [1, 2], write: [2],
-        capabilities: [
+        capabilities: ([
             CanonicalPhysicalLayout.capability, MessageRecordCodec.capability,
             PersonalWorkgroupProfile.capability, RevisionProvenance.personalMergeProfile,
             PersonalSyncValidation.capability,
             PayloadPlacement.capability,
             "tractanda.document-placement.v1",
-        ].sorted(),
-        writeCapabilities: [
+        ] + personalFeatureReaders).sorted(),
+        writeCapabilities: ([
             CanonicalPhysicalLayout.capability, MessageRecordCodec.capability,
             PersonalWorkgroupProfile.capability, RevisionProvenance.personalMergeProfile,
             PersonalSyncValidation.capability,
             PayloadPlacement.capability,
             "tractanda.document-placement.v1",
-        ].sorted())
+        ] + personalFeatureWriters).sorted())
     public static let legacy = Self(readerLevel: 1, writerLevel: 1, read: [1], write: [1])
     public let profile: String
     public let readerLevel: Int
@@ -176,6 +182,7 @@ public struct CanonicalFormatSupport: Codable, Equatable, Sendable {
 public struct CanonicalReaderRequirement: Codable, Equatable, Sendable {
     public static let fileName = "canonical-reader.json"
     public static let profileName = "tractanda.canonical-reader.v1"
+    private static let persistenceLock = NSLock()
     public let profile: String
     public let storeID: String
     public let minimumReaderLevel: Int
@@ -693,16 +700,55 @@ public struct CanonicalReaderRequirement: Codable, Equatable, Sendable {
         try CanonicalFormatSupport.current.require(raised)
         if raised != prior { try raised.persist(root: root, ownerUID: ownerUID) }
     }
-    static func beforeDocumentPlacementPublication(root: URL, ownerUID: UInt32) throws {
+    static func beforeDocumentPlacementPublication(
+        root: URL, ownerUID: UInt32, requiresExtendedDocTags: Bool = false,
+        support: CanonicalFormatSupport = .current, confirmDurability: Bool = false
+    ) throws {
         let prior =
             try load(root: root, ownerUID: ownerUID)
             ?? admitQuiescent(root: root, ownerUID: ownerUID, persist: false)
+        var capabilities = Set(prior.capabilities + [DocumentPlacement.capability])
+        if requiresExtendedDocTags {
+            guard support.writeCapabilities.contains(CanonicalFormatSupport.extendedDocTags) else {
+                throw TractandaError(
+                    "incompatibleCanonicalReader", "Writer does not support extended saved DocTags.")
+            }
+            capabilities.insert(CanonicalFormatSupport.extendedDocTags)
+        }
         let raised = Self(
             storeID: prior.storeID, minimumReaderLevel: max(10, prior.minimumReaderLevel),
             recordFormats: prior.recordFormats,
-            capabilities: Set(prior.capabilities + [DocumentPlacement.capability]).sorted())
-        try CanonicalFormatSupport.current.require(raised)
-        if raised != prior { try raised.persist(root: root, ownerUID: ownerUID) }
+            capabilities: capabilities.sorted())
+        try (requiresExtendedDocTags ? support : CanonicalFormatSupport.current).require(raised)
+        if raised != prior || confirmDurability {
+            try raised.persist(root: root, ownerUID: ownerUID, confirmDurability: confirmDurability)
+        }
+    }
+
+    /// Called only by the personal feature state machine with the Store's lifetime writer held.
+    /// No write capability is granted by this monotonic reader commitment.
+    static func preparePersonalFeatureReader(
+        _ feature: PersonalFeatureState.Feature, root: URL, ownerUID: UInt32, writerDescriptor: Int32,
+        support: CanonicalFormatSupport
+    ) throws {
+        let custody = try AtomicWriterCustody(root: root, ownerUID: ownerUID, writer: writerDescriptor)
+        defer { close(custody.directory) }
+        guard let prior = try load(root: root, ownerUID: ownerUID),
+            prior.capabilities.contains(PersonalWorkgroupProfile.capability),
+            feature.isInstalled(in: support)
+        else {
+            throw PersonalFeatureState.failure("An installed personal feature reader/writer is required.")
+        }
+        let raised = Self(
+            storeID: prior.storeID, minimumReaderLevel: prior.minimumReaderLevel,
+            recordFormats: prior.recordFormats,
+            capabilities: Set(prior.capabilities + [feature.readerFence, feature.id]).sorted())
+        try support.require(raised)
+        try raised.persist(root: root, ownerUID: ownerUID, confirmDurability: true)
+        try custody.requireUnchanged()
+        guard let current = try load(root: root, ownerUID: ownerUID),
+            Set(raised.capabilities).isSubset(of: current.capabilities)
+        else { throw PersonalFeatureState.failure("Durable reader commitment readback changed.") }
     }
     static func beforePeerDocumentPublication(
         root: URL, ownerUID: UInt32, support: CanonicalFormatSupport = .current
@@ -915,7 +961,38 @@ public struct CanonicalReaderRequirement: Codable, Equatable, Sendable {
         return data
     }
 
-    private func persist(root: URL, ownerUID: UInt32) throws {
+    private func persist(root: URL, ownerUID: UInt32, confirmDurability: Bool = false) throws {
+        // Detached document publication and the owner queue share the lifetime writer lock.
+        // Merge under a process lock so a stale caller cannot remove another operation's fence.
+        Self.persistenceLock.lock()
+        defer { Self.persistenceLock.unlock() }
+        if let current = try Self.load(root: root, ownerUID: ownerUID) {
+            guard current.storeID == storeID else {
+                throw TractandaError("unknownCanonicalCompatibility", "StoreID changed before persistence.")
+            }
+            let merged = Self(
+                storeID: storeID, minimumReaderLevel: max(current.minimumReaderLevel, minimumReaderLevel),
+                recordFormats: Set(current.recordFormats + recordFormats).sorted(),
+                capabilities: Set(current.capabilities + capabilities).sorted())
+            if merged != current {
+                try merged.persistBytes(root: root, ownerUID: ownerUID)
+            } else if confirmDurability {
+                let directory = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard directory >= 0 else { throw FileMetadataError.posix(errno) }
+                defer { close(directory) }
+                let marker = openat(directory, Self.fileName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                guard marker >= 0 else { throw FileMetadataError.posix(errno) }
+                defer { close(marker) }
+                guard tractanda_durable_sync(marker) == 0, fsync(directory) == 0,
+                    tractanda_durable_sync(marker) == 0
+                else { throw FileMetadataError.posix(errno) }
+            }
+        } else {
+            try persistBytes(root: root, ownerUID: ownerUID)
+        }
+    }
+
+    private func persistBytes(root: URL, ownerUID: UInt32) throws {
         try CanonicalMaintenanceContext.deny(
             root: root, path: [Self.fileName], operation: "canonical reader capability publication")
         try validate()

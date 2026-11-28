@@ -183,9 +183,8 @@ enum DocumentContentExport {
                         throw integrity("Export page identity or source changed.")
                     }
                     if let output = page.page {
+                        try output.parsed.validateStoredDocTags()
                         guard
-                            try DoclingDocTagsParser.parse(Data(output.parsed.rawDocTags.utf8))
-                                == output.parsed,
                             output.geometry.sourceUnit
                                 == (manifest.source.mediaType == "application/pdf" ? "pdfPoint" : "pixel")
                         else { throw integrity("Export parsed page differs from stored source output.") }

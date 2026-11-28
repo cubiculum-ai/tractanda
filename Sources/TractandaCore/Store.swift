@@ -1442,7 +1442,8 @@ public final class ItemStore {
         documentContents = DocumentContentStore(
             root: root, ownerUID: ownerUID, minimumFreeBytes: bytes,
             availableBytes: attachmentCapacityProvider, stagingQuota: stagingByteQuota,
-            indexDirectory: indexDirectory, maintenance: maintenanceContext)
+            indexDirectory: indexDirectory, maintenance: maintenanceContext,
+            canonicalFormatSupport: canonicalFormatSupport, personalFeatureGuard: personalProfile != nil)
         documentJobRecords = DocumentJobRecords(
             root: root,
             files: DocumentContentFiles(
@@ -1613,7 +1614,8 @@ public final class ItemStore {
             root: root, ownerUID: ownerUID,
             minimumFreeBytes: attachmentUploadPolicy.minimumFreeBytes,
             availableBytes: attachmentCapacityProvider, indexDirectory: indexDirectory,
-            maintenance: maintenanceContext)
+            maintenance: maintenanceContext, canonicalFormatSupport: canonicalFormatSupport,
+            personalFeatureGuard: personalProfile != nil)
         try recoveryDocuments.preparePlacement()
         attachmentUploads = try recoveryPayloads.loadUploads()
         stagingByteQuota = try StagingByteQuota(
@@ -1627,7 +1629,8 @@ public final class ItemStore {
             root: root, ownerUID: ownerUID,
             minimumFreeBytes: attachmentUploadPolicy.minimumFreeBytes,
             availableBytes: attachmentCapacityProvider, stagingQuota: stagingByteQuota,
-            indexDirectory: indexDirectory, maintenance: maintenanceContext)
+            indexDirectory: indexDirectory, maintenance: maintenanceContext,
+            canonicalFormatSupport: canonicalFormatSupport, personalFeatureGuard: personalProfile != nil)
         documentJobRecords = DocumentJobRecords(
             root: root,
             files: DocumentContentFiles(
@@ -1792,6 +1795,8 @@ public final class ItemStore {
             }
             let record = try PersonalWorkgroupProfile.prepare(root, opening: opening, accounts: accounts)
             personalProfile = record
+            _ = try PersonalFeatureState.loadAll(
+                root: root, ownerUID: ownerUID, storeID: record.storeID, replicaID: record.replicaID)
             let selectedBaseline = try PersonalSyncConfiguration.read(
                 PersonalBaselineSelection.self,
                 root: root, name: PersonalSyncConfiguration.baselineName, ownerUID: ownerUID)
@@ -18472,6 +18477,38 @@ extension ItemStore {
         }
         return .init(storeID: profile.storeID, replicaID: profile.replicaID, membership: membership)
     }
+
+    func personalFeatureActivationIdentity() throws -> PersonalSyncIdentity {
+        try requireOperationalContent()
+        let identity = try personalSyncIdentity()
+        guard writer >= 0, let membership = identity.membership,
+            membership.members.contains(where: { $0.replicaID == identity.replicaID }),
+            try CanonicalReaderRequirement.localConfigurationBytes(
+                root: root, name: PersonalSyncConfiguration.pendingName, ownerUID: ownerUID,
+                maximumBytes: 128 * 1024) == nil
+        else {
+            throw PersonalFeatureState.failure("Feature activation requires its ready current membership.")
+        }
+        if let enrollment = try PersonalEnrollmentJobRegistry(root: root).job(),
+            enrollment.plan != nil, enrollment.phase != .complete
+        {
+            throw PersonalFeatureState.failure(
+                "Finish the accepted enrollment plan before activating features.")
+        }
+        if let membershipWork = try PersonalEnrollmentMemberRegistry(root: root).state(),
+            membershipWork.phase != .complete
+        {
+            throw PersonalFeatureState.failure(
+                "Finish the accepted enrollment plan before activating features.")
+        }
+        return identity
+    }
+
+    func preparePersonalFeatureReader(_ feature: PersonalFeatureState.Feature) throws {
+        try CanonicalReaderRequirement.preparePersonalFeatureReader(
+            feature, root: root, ownerUID: ownerUID, writerDescriptor: writer, support: canonicalFormatSupport
+        )
+    }
     public func preparePersonalMembershipChange(
         configuration: PersonalMembershipConfiguration, expectedDigest: String?, nonce: String? = nil,
         readmission: Bool = false, actorUID: UInt32? = nil
@@ -18522,13 +18559,17 @@ extension ItemStore {
                 administrator: plan.administrator,
                 requiredOnlineReplicaIDs: plan.configuration.members.map(\.replicaID), readmission: false)
         }
+        if identity.membership == nil && plan.previousMembership != nil {
+            try inheritPersonalFeaturesForEnrollment(authorization)
+        }
         return try personalPrepareMembershipChange(
             configuration: plan.configuration, expectedDigest: expected,
-            nonce: plan.nonce, readmission: false, administrator: plan.administrator)
+            nonce: plan.nonce, readmission: false, administrator: plan.administrator, enrollment: plan)
     }
     private func personalPrepareMembershipChange(
         configuration: PersonalMembershipConfiguration,
-        expectedDigest: String?, nonce: String?, readmission: Bool, administrator: String
+        expectedDigest: String?, nonce: String?, readmission: Bool, administrator: String,
+        enrollment: PersonalEnrollmentPlan? = nil
     ) throws
         -> PersonalMembershipPreparation
     {
@@ -18553,20 +18594,25 @@ extension ItemStore {
             configuration: configuration,
             expectedDigest: expectedDigest, nonce: operationNonce, administrator: administrator,
             requiredOnlineReplicaIDs: required.sorted(), readmission: readmission)
-        if let pending = try PersonalSyncConfiguration.read(
-            PersonalMembershipPreparation.self,
-            root: root, name: PersonalSyncConfiguration.pendingName, ownerUID: ownerUID)
-        {
-            guard pending == preparation else {
-                throw TractandaError(
-                    "membershipConflict", "Resume or explicitly cancel the pending membership operation.")
+        try PersonalFeatureState.synchronized {
+            try PersonalFeatureState.requireMembershipChange(
+                configuration, from: identity, readmission: readmission, root: root, ownerUID: ownerUID,
+                enrollment: enrollment)
+            if let pending = try PersonalSyncConfiguration.read(
+                PersonalMembershipPreparation.self,
+                root: root, name: PersonalSyncConfiguration.pendingName, ownerUID: ownerUID)
+            {
+                guard pending == preparation else {
+                    throw TractandaError(
+                        "membershipConflict", "Resume or explicitly cancel the pending membership operation.")
+                }
+            } else {
+                try CanonicalReaderRequirement.beforePersonalSyncPublication(
+                    root: root, ownerUID: ownerUID,
+                    afterPersist: afterCanonicalReaderRequirementForTesting)
+                try PersonalSyncConfiguration.write(
+                    preparation, root: root, name: PersonalSyncConfiguration.pendingName)
             }
-        } else {
-            try CanonicalReaderRequirement.beforePersonalSyncPublication(
-                root: root, ownerUID: ownerUID,
-                afterPersist: afterCanonicalReaderRequirementForTesting)
-            try PersonalSyncConfiguration.write(
-                preparation, root: root, name: PersonalSyncConfiguration.pendingName)
         }
         return preparation
     }
@@ -18750,11 +18796,12 @@ extension ItemStore {
         guard exact == preparation else { throw PersonalEnrollmentError.conflict() }
         return try personalCommitMembershipChange(
             preparation: preparation, acknowledgements: acknowledgements,
-            administrator: authorization.plan.administrator)
+            administrator: authorization.plan.administrator, enrollment: authorization.plan)
     }
     private func personalCommitMembershipChange(
         preparation: PersonalMembershipPreparation,
-        acknowledgements: [PersonalMembershipOnlineAcknowledgement], administrator: String
+        acknowledgements: [PersonalMembershipOnlineAcknowledgement], administrator: String,
+        enrollment: PersonalEnrollmentPlan? = nil
     ) throws
         -> PersonalMembershipConfiguration
     {
@@ -18802,12 +18849,17 @@ extension ItemStore {
                 "membersOffline", "All required current/joining or retained members must be online.")
         }
         for acknowledgement in acknowledgements { try acknowledgement.control.check() }
-        try CanonicalReaderRequirement.beforePersonalSyncPublication(root: root, ownerUID: ownerUID)
-        try PersonalSyncConfiguration.write(
-            preparation.configuration, root: root, name: PersonalSyncConfiguration.membershipName)
-        try PersonalSyncConfiguration.remove(
-            root: root, name: PersonalSyncConfiguration.pendingName,
-            afterUnlink: { try self.personalSyncAfterConfigurationUnlinkForTesting?() })
+        try PersonalFeatureState.synchronized {
+            try PersonalFeatureState.requireMembershipChange(
+                preparation.configuration, from: identity, readmission: preparation.readmission,
+                root: root, ownerUID: ownerUID, enrollment: enrollment)
+            try CanonicalReaderRequirement.beforePersonalSyncPublication(root: root, ownerUID: ownerUID)
+            try PersonalSyncConfiguration.write(
+                preparation.configuration, root: root, name: PersonalSyncConfiguration.membershipName)
+            try PersonalSyncConfiguration.remove(
+                root: root, name: PersonalSyncConfiguration.pendingName,
+                afterUnlink: { try self.personalSyncAfterConfigurationUnlinkForTesting?() })
+        }
         personalSyncInventories.removeAll()
         personalSyncInventoryOrder.removeAll()
         return preparation.configuration

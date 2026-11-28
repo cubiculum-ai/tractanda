@@ -1,26 +1,49 @@
 # macOS and Linux preview installation
 
-Follow the version-pinned instructions for the selected release. Kali Rolling is the current Linux package build baseline. The Debian 13 package and installation details below describe the already-published 0.1.0-poc.17.1 artifacts and their historical receipts only; they do not qualify current-source packages on Debian or promise a future Debian build route. A new Linux release is available only when its exact artifacts and checksums are attached to that release. Use 17.1 for new migrations from 16.2. A standalone 16.2 installation migrates automatically. Clusters prepare all members, install while held, and run `complete` on each member only after every installation finishes. Resume an interrupted 17 operation with its exact original package before updating to 17.1. See the [17.1 release notes](release-notes.md#010-poc171--retain-reviews-backed-by-canonical-history).
+## Install the released preview
 
-See [system requirements](system-requirements.md) for the macOS version/architecture floor and provisional RAM and disk planning guidance.
+Choose a preview from [GitHub releases](https://github.com/cubiculum-ai/tractanda/releases). Use the installer and `SHA256SUMS` from the same release. On Kali Rolling, the signed APT channel selects the package for your architecture. A single machine can run a complete store.
 
-## Install an empty or sample database
+### macOS: install and open the sample store
 
-The native `.pkg` opens in macOS Installer and asks for administrator authentication. On a new installation it creates a standalone sample database for the logged-in console user by default. For a first cluster member, keep that sample store and configure its peer listener as described in [clustering](clustering.md). For a joining host, choose **Customize** and deselect **Initialize a sample store**; then use Setup's full-listener fresh-target procedure in [fresh target setup](personal-fresh-target-setup.md). The `cluster join --prepare-new` shortcut is outbound-only and is intended for a two-node connection, not a full listening mesh. On an existing installation the `.pkg` upgrades the system registry's default database, preserving its owner, data and port. The welcome and license pages explain the preview's scope. Use the archive installer below to choose an empty database, a different name or custom ports; the same native setup engine performs both forms of installation.
+On Apple Silicon with macOS 15 or later, open the release’s `-arm64.pkg` in Installer and authenticate as an administrator. A new installation initializes the `default` sample store for the logged-in console user, who is admitted to it and owns the sample items. When installation finishes, open [the local web example](http://127.0.0.1:48728/) and sign in with that macOS username and password. The sample items are ready to browse. Installer upgrades the existing registered default store while preserving its owner, data and port.
 
-Unpack the bundle, open Terminal in its directory, and run:
+For an empty store or custom name/port, download the matching `-macos-arm64.tar.gz` archive from the same release, unpack it, then run the included installer from Terminal:
 
 ```sh
-sudo ./install.sh --name default --sample
+sudo ./install.sh --name default --empty
 ```
 
-The account invoking `sudo` becomes the initial admitted user and owns the sample items. When installing from an existing root shell, supply `--owner` with an existing OS username. Use `--empty` instead of `--sample` to initialize only the access policy, without optional categories, views or example items.
+The account invoking `sudo` becomes the initial admitted user; use `--sample` instead of `--empty` to include example items. When installing from an existing root shell, pass `--owner USERNAME` for the intended existing OS account.
+
+### Linux: install through signed APT
+
+Follow the [signed APT setup](apt.md) to verify the archive key, add the preview source and install `tractanda`. Packages target amd64 and arm64 on Kali Rolling. A clean Debian 13.7 arm64 system can authenticate the repository, but its libraries are too old for the published poc.20-1 package. Use `apt-get -s install tractanda` to check dependencies on another distribution.
+
+If a VM reports `uuidNodeUnavailable` during installation, it has no permanent hardware MAC that Tractanda can discover. Configure its UUID node for that issuer before retrying. The fixed synthetic node in the [build guide](build.md) is for disposable test stores only.
+
+After installing the package, run the following as the local user who should own the sample items. Setup creates the store and starts its service.
+
+```sh
+sudo /opt/tractanda/current/bin/tractanda-setup install \
+  --name default --owner "$(id -un)" --first-source --sample
+```
+
+Check the result by opening [the local web example](http://127.0.0.1:48728/) and signing in with that Linux username and password. Use `--empty` instead of `--sample` for an empty first store. A new store has peer synchronization disabled unless you explicitly configure it.
+
+## Add another machine
+
+A single-node store is ready to use. To form a cluster, configure a peer listener on the first node. On a Mac that will **join** an existing store, choose **Customize** in Installer and deselect **Initialize a sample store**. Then follow [fresh target setup](personal-fresh-target-setup.md) to prepare a listening peer. The `cluster join --prepare-new` shortcut creates an outbound-only target for a two-node connection. See [cluster architecture and operations](clustering.md) for a full mesh.
+
+## Requirements and installed layout
+
+See [system requirements](system-requirements.md) for the macOS version, supported architectures and memory and disk planning. Keep canonical data outside the source checkout and retain a backup.
 
 The preview reuses the existing `daemon` OS account and creates no users or groups. The server's storage identity is separate from the human ownership and permissions recorded in items. Root and members of the macOS `admin` group administer the server.
 
 The installer registers system LaunchDaemons for the server and included local model workers. The core service starts after its identity, admission policy and HTTP endpoint checks pass; it does not wait for model downloads. Standard packages include pinned model metadata but omit bulky weights; configured workers retrieve missing files from their fixed model revisions and verify file sizes and SHA-256 values. This first-use step needs network access. For offline installation, provide complete verified model artifacts or use a full package built with `--include-model-weights` on the Mac packager or Linux producer and packager. Package assembly itself never downloads weights. See [model status, prefetch and offline import](embedding-runtime.md) for the `Models` paths and vector catch-up behavior.
 
-The following layout is used by current macOS packages and the historical Debian 13 0.1.0-poc.17.1 packages. It is the layout basis for the Kali Rolling candidate; only candidate-bound package receipts can qualify that implementation. Keep one directory per store, including its separate rebuildable index.
+The managed installation uses one canonical directory and one rebuildable index per store. On Linux, the package uses system paths alongside aliases under `/opt/tractanda`.
 
 | Purpose | macOS target | Debian target |
 | --- | --- | --- |
@@ -153,8 +176,9 @@ manifest. Build scripts never download model weights. Pinned SwiftPM source depe
 resolution remains part of the normal explicitly requested release build.
 
 The data-only `documentExtraction` descriptor records converter identity, worker protocol,
-model revision/manifest hash, the `osaurus-ai/vmlx-swift` runtime revision and the reviewed GELU
-patch identity/hash. The shared `models/manifest.json` lists both models' fixed-revision files;
+model revision/manifest hash and exact runtime source provenance. Source-based helpers
+use the selected vmlx/MLX identities and reviewed qualification; older packages retain their
+GELU patch identity/hash. See [runtime source selection](runtime-sources.md). The shared `models/manifest.json` lists both models' fixed-revision files;
 the ordinary bundle inventory hashes that manifest and any weights included in a full package.
 Shared MLX resource bundle names must have identical contents and modes;
 assembly rejects collisions. The converter uses the same dependency, signing, installer,

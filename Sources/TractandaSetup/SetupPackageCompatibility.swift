@@ -5,7 +5,7 @@ import TractandaCore
 /// Execution capabilities stay in the separately hash-bound full bundle manifest.
 extension DocumentExtractionPayload {
     var compatibilityTransport: Self {
-        Self(
+        var value = Self(
             converterPath: converterPath, identity: identity, workerProtocol: workerProtocol,
             workerPoolProtocol: nil, modelDirectory: modelDirectory, modelManifestPath: modelManifestPath,
             modelManifestSHA256: modelManifestSHA256, runtimeRepository: runtimeRepository,
@@ -13,6 +13,8 @@ extension DocumentExtractionPayload {
             runtimePatchManifestSHA256: runtimePatchManifestSHA256,
             runtimePatchIdentifier: runtimePatchIdentifier, runtimePatchPath: runtimePatchPath,
             runtimePatchSHA256: runtimePatchSHA256, noticePaths: noticePaths)
+        value.runtimeSource = runtimeSource
+        return value
     }
 }
 
@@ -21,6 +23,7 @@ extension DocumentExtractionPayload {
 struct SetupPackageCompatibility: Codable, Equatable {
     static let profileName = "tractanda.linux-package.v1"
     static let maximumBytes = 65_536
+    static let selectedSourcePreUnpack = "selected-source-runtime-pre-unpack:"
     enum Upgrade: String, Codable {
         case compatible
         case coordinatedMaintenance = "coordinated-maintenance"
@@ -64,6 +67,12 @@ struct SetupPackageCompatibility: Codable, Equatable {
             throw SetupError("Unknown or invalid Linux package compatibility declaration.")
         }
         try canonicalFormats.validate()
+        if version == SetupDocTagsPackageTransition.target {
+            guard upgrade == .coordinatedMaintenance else {
+                throw SetupError("The frozen .22 package requires coordinated maintenance.")
+            }
+            _ = try SetupCanonicalPublishing.initialPackageSupport(canonicalFormats, version: version)
+        }
     }
 
     func requireRollingUpgrade(from old: Self) throws {
@@ -71,7 +80,7 @@ struct SetupPackageCompatibility: Codable, Equatable {
         try old.validate()
         guard upgrade == .compatible, semanticProfile == old.semanticProfile,
             semanticProfile == PeerCompatibilityDeclaration.semanticProfile, arch == old.arch,
-            embedding == old.embedding,
+            permitsBundledEmbeddingUpgrade(from: old.embedding),
             try documentExtraction?.identity.storedSemanticProfile()
                 == old.documentExtraction?.identity.storedSemanticProfile()
         else {
@@ -83,11 +92,32 @@ struct SetupPackageCompatibility: Codable, Equatable {
         try canonicalFormats.requireWriter(old.canonicalFormats)
     }
 
+    func permitsBundledEmbeddingUpgrade(from previous: EmbeddingPayload?) -> Bool {
+        if EmbeddingPayload.sameModelRecipe(embedding, previous) { return true }
+        guard version == "0.1.0-poc.21", previous == .granite,
+            let candidate = embedding, let source = candidate.runtimeSource,
+            candidate.backend == EmbeddingPayload.granite.backend,
+            candidate.modelDirectory == EmbeddingPayload.granite.modelDirectory,
+            candidate.model == EmbeddingPayload.granite.model,
+            candidate.dimensions == EmbeddingPayload.granite.dimensions,
+            let recipe = EmbeddingPayload.granite.modelRevision.range(of: ":vmlx-")
+        else { return false }
+        let expected =
+            EmbeddingPayload.granite.modelRevision[..<recipe.lowerBound]
+            + ":runtime-code-" + source.runtimeCodeSHA256
+        return candidate.modelRevision == expected
+            && (try? source.requireAdmission(component: "embeddings", platform: "linux", arch: arch))
+                != nil
+    }
+
     func requirePayload(_ manifest: BundleManifest, digest: String) throws {
         try validate()
+        let initialSupport = try manifest.canonicalFormats.map {
+            try SetupCanonicalPublishing.initialPackageSupport($0, version: manifest.version)
+        }
         guard manifest.platform == "linux", digest == manifestSHA256,
             manifest.version == version, manifest.arch == arch,
-            manifest.canonicalFormats == canonicalFormats, manifest.embedding == embedding,
+            initialSupport == canonicalFormats, manifest.embedding == embedding,
             manifest.documentExtraction?.compatibilityTransport == documentExtraction,
             manifest.documentExtraction?.workerPoolProtocol == nil
                 || manifest.documentExtraction?.workerPoolProtocol == "tractanda.native-document-pool.v1",
@@ -186,7 +216,11 @@ extension SetupEngine {
         }
         return SetupPackageCompatibility(
             manifestSHA256: try sha256(packagePayload.appendingPathComponent("bundle-manifest.json")),
-            version: manifest.version, arch: manifest.arch, canonicalFormats: formats,
+            version: manifest.version, arch: manifest.arch,
+            canonicalFormats: try SetupCanonicalPublishing.initialPackageSupport(
+                formats, version: manifest.version),
+            upgrade: manifest.version == SetupDocTagsPackageTransition.target
+                ? .coordinatedMaintenance : .compatible,
             embedding: manifest.embedding, documentExtraction: manifest.documentExtraction)
     }
 }

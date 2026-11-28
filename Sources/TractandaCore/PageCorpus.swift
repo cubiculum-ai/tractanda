@@ -224,7 +224,8 @@ enum PageCorpusEmitter {
             throw TractandaError("documentIntegrity", "Corpus page source differs.")
         }
         guard let output = saved.page else { return nil }
-        guard try DoclingDocTagsParser.parse(output.parsed.rawDocTags) == output.parsed,
+        try output.parsed.validateStoredDocTags()
+        guard
             output.geometry.sourceUnit
                 == (document.source.mediaType == "application/pdf" ? "pdfPoint" : "pixel")
         else {

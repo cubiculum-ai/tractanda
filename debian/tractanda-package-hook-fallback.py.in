@@ -294,7 +294,7 @@ def hash_payload_file(path, expected_size, expected_mode):
     finally:
         os.close(fd)
 
-def verify_helper(arguments):
+def verify_helper(arguments, configure_descriptor=None):
     if len(arguments) != 2 or os.geteuid() != 0:
         refuse("helper admission requires root and one fixed helper path")
     expected_path = os.path.join(ACTIVE, "bin", "tractanda-setup")
@@ -376,7 +376,9 @@ def verify_helper(arguments):
                 refuse("untracked receipts do not share one package manifest")
             commitments.update(receipt_digests)
     if commitments and manifest_digest not in commitments:
-        refuse("active manifest has no package-state or receipt commitment")
+        if not state_present or not selected_source_configure_commitment(
+                configure_descriptor, state, manifest, manifest_digest):
+            refuse("active manifest has no package-state or receipt commitment")
     return 0
 
 def inspect_units(instances, receipts):
@@ -608,6 +610,170 @@ LEGACY_DEBIAN_VERSIONS = {
     "0.1.0~poc.16.1-1": "0.1.0-poc.16.1",
     "0.1.0~poc.16.2-1": "0.1.0-poc.16.2",
 }
+SOURCE_RUNTIME_PREDECESSOR = "0.1.0~poc.20-1"
+SOURCE_RUNTIME_PREUNPACK = "selected-source-runtime-pre-unpack:"
+DOCTAGS_PREDECESSOR = "0.1.0~poc.21-2"
+DOCTAGS_SOURCE = "0.1.0-poc.21"
+DOCTAGS_TARGET = "0.1.0-poc.22"
+DOCTAGS_CAPABILITY = "tractanda.document-doctags-code.v1"
+DOCTAGS_PREPARATION = "doctags-package-preparation.json"
+DOCTAGS_RELEASE = "doctags-package-release.json"
+DOCTAGS_PREUNPACK = "coordinated-doctags-pre-unpack:"
+
+
+def doctags_uuid(value):
+    try:
+        return type(value) is str and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def doctags_transition(original, incoming):
+    if (type(original) is not dict or original.get("version") != DOCTAGS_SOURCE
+            or incoming.get("version") != DOCTAGS_TARGET
+            or incoming.get("upgrade") != "coordinated-maintenance"
+            or original.get("manifestSHA256") == incoming.get("manifestSHA256")
+            or any(original.get(key) != incoming.get(key) for key in
+                   ("arch", "semanticProfile", "embedding", "documentExtraction"))):
+        refuse("not the reviewed coordinated DocTags package transition")
+    before, after = original.get("canonicalFormats"), incoming["canonicalFormats"]
+    keys = {"profile", "readerLevel", "writerLevel", "read", "write", "capabilities", "writeCapabilities"}
+    if (type(before) is not dict or set(before) != keys
+            or any(type(before[key]) is not list or DOCTAGS_CAPABILITY in before[key]
+                   or not all(type(value) is str for value in before[key])
+                   for key in ("capabilities", "writeCapabilities"))
+            or after != {**before,
+                         "capabilities": sorted(before["capabilities"] + [DOCTAGS_CAPABILITY]),
+                         "writeCapabilities": sorted(before["writeCapabilities"] + [DOCTAGS_CAPABILITY])}):
+        refuse("coordinated DocTags package capability declaration differs")
+
+
+def doctags_preparation(state, incoming):
+    raw = read_private_regular(os.path.join(INSTALLATION, DOCTAGS_PREPARATION), 65_536)
+    preparation = decode_object(raw)
+    keys = {"profile", "cohortID", "transactionID", "instance", "storeID", "replicaID",
+            "membershipSHA256", "participants"}
+    original = state.get("original")
+    doctags_transition(original, incoming)
+    if (set(preparation) != keys or preparation["profile"] != "tractanda.doctags-package-preparation.v1"
+            or not all(doctags_uuid(preparation[key]) for key in ("cohortID", "storeID", "replicaID"))
+            or preparation["transactionID"] != state["operationID"]
+            or len(state["instances"]) != 1 or state["instances"][0]["name"] != preparation["instance"]
+            or state["instances"][0]["originalManifestSHA256"] != original["manifestSHA256"]):
+        refuse("administrator DocTags preparation differs from the stopped package transaction")
+    participants = preparation["participants"]
+    fields = {"replicaID", "oldManifestSHA256", "newManifestSHA256", "artifactSHA256", "stoppedProofSHA256"}
+    if (type(participants) is not list or not 2 <= len(participants) <= 256
+            or any(type(row) is not dict or set(row) != fields or not doctags_uuid(row["replicaID"])
+                   or any(not valid_digest(row[key]) for key in fields - {"replicaID"}) for row in participants)):
+        refuse("invalid stopped-member evidence for coordinated DocTags upgrade")
+    replicas = [row["replicaID"] for row in participants]
+    by_replica = {row["replicaID"]: row for row in participants}
+    local = by_replica.get(preparation["replicaID"], {})
+    if (replicas != sorted(by_replica) or local.get("oldManifestSHA256") != original["manifestSHA256"]
+            or local.get("newManifestSHA256") != incoming["manifestSHA256"]):
+        refuse("cohort does not bind this exact DocTags package transition")
+    receipt = read_receipts({preparation["instance"]})[preparation["instance"]]
+    if receipt["initialized"] is not True or receipt["state"] != "active":
+        refuse("DocTags package transition requires an initialized active receipt")
+    store, daemon_uid = receipt["store"], pwd.getpwnam("daemon").pw_uid
+    profile = decode_object(layout17_store_file(store, ".tractanda-personal-profile.json", daemon_uid))
+    raw_membership = layout17_store_file(store, ".personal-membership.json", daemon_uid)
+    membership = decode_object(raw_membership)
+    members = membership.get("members")
+    if (profile.get("profile") != "tractanda.personal-workgroup.v1"
+            or profile.get("storeID") != preparation["storeID"] or profile.get("replicaID") != preparation["replicaID"]
+            or membership.get("profile") != "tractanda.personal-membership.v1"
+            or membership.get("storeID") != preparation["storeID"]
+            or type(members) is not list or any(type(member) is not dict for member in members)
+            or [member.get("replicaID") for member in members] != replicas
+            or hashlib.sha256(raw_membership).hexdigest() != preparation["membershipSHA256"]):
+        refuse("live canonical membership differs from the stopped DocTags cohort")
+    return preparation, hashlib.sha256(raw).hexdigest()
+
+
+def doctags_preinst(arguments):
+    if len(arguments) != 4 or arguments[3] != DOCTAGS_PREDECESSOR or LAYOUT != "current":
+        refuse("unsupported coordinated DocTags predecessor")
+    verify_helper(["verify-helper", arguments[1]])
+    incoming = validate_descriptor(arguments[2])
+    result = subprocess.run(["/usr/bin/dpkg-query", "-W", "-f=${Status}\n${Version}\n", "tractanda"],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+    if result.returncode or result.stderr or result.stdout != "install reinstreq half-installed\n" + arguments[3] + "\n":
+        refuse("coordinated DocTags preinst requires the matching Debian upgrade operation")
+    state = safe_state()
+    _, prepared = doctags_preparation(state, incoming)
+    raw = read_private_regular(os.path.join(ACTIVE, "bundle-manifest.json"), 16 * 1024 * 1024, private=False)
+    if (state["phase"] not in ("quiesced", "awaitingUnpack") or state.get("observed") != state.get("original")
+            or hashlib.sha256(raw).hexdigest() != state["original"]["manifestSHA256"]
+            or state.get("incoming") not in (None, incoming)
+            or state["phase"] == "awaitingUnpack" and state.get("recoveryReason") != DOCTAGS_PREUNPACK + prepared):
+        refuse("coordinated DocTags upgrade requires a durable quiescent original payload")
+    state["incoming"] = incoming
+    state["phase"] = "awaitingUnpack"
+    state["recoveryReason"] = DOCTAGS_PREUNPACK + prepared
+    write_state(state)
+    return 0
+
+
+def require_doctags_release(path):
+    descriptor = validate_descriptor(path)
+    if descriptor["version"] != DOCTAGS_TARGET:
+        return
+    try:
+        state = decode_object(read_private_regular(STATE), STATE_REQUIRED, STATE_ALLOWED)
+    except FileNotFoundError:
+        return  # Fresh unconfigured hosts have no old cluster writer to replace.
+    if (state.get("original") or {}).get("version") != DOCTAGS_SOURCE or state.get("phase") == "committed":
+        return
+    state = safe_state()
+    preparation, prepared = doctags_preparation(state, descriptor)
+    if (state.get("incoming") != descriptor or state["phase"] not in ("awaitingUnpack", "failed")
+            or state["phase"] == "awaitingUnpack" and state.get("recoveryReason") != DOCTAGS_PREUNPACK + prepared):
+        refuse("DocTags configure lacks the exact quiescent pre-unpack commitment")
+    release = decode_object(read_private_regular(os.path.join(INSTALLATION, DOCTAGS_RELEASE), 65_536))
+    if (set(release) != {"profile", "cohortID", "preparationSHA256", "participants"}
+            or release["profile"] != "tractanda.doctags-package-release.v1"
+            or release["cohortID"] != preparation["cohortID"] or release["preparationSHA256"] != prepared
+            or type(release["participants"]) is not list
+            or len(release["participants"]) != len(preparation["participants"])):
+        refuse("missing release evidence for the exact DocTags cohort")
+    for planned, installed in zip(preparation["participants"], release["participants"], strict=True):
+        if (type(installed) is not dict
+                or set(installed) != {"replicaID", "manifestSHA256", "installedStoppedProofSHA256"}
+                or installed["replicaID"] != planned["replicaID"]
+                or installed["manifestSHA256"] != planned["newManifestSHA256"]
+                or not valid_digest(installed["installedStoppedProofSHA256"])):
+            refuse("cohort member lacks its exact stopped installed DocTags payload proof")
+
+
+def source_runtime_marker(descriptor):
+    encoded = json.dumps(descriptor, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return SOURCE_RUNTIME_PREUNPACK + hashlib.sha256(encoded).hexdigest()
+
+
+def selected_source_configure_commitment(path, state, manifest, digest):
+    """Recognize the exact unpacked target only at the postinst configure handoff."""
+    original = state.get("original")
+    if (path is None or LAYOUT != "current" or state["phase"] != "quiesced"
+            or state.get("owner") is not None or state["startupPermitted"] != []
+            or type(original) is not dict or original.get("version") != "0.1.0-poc.20"
+            or state.get("observed") != original or state.get("incoming") not in (None, original)):
+        return False
+    incoming = validate_descriptor(path)
+    document = manifest.get("documentExtraction")
+    embedding = manifest.get("embedding")
+    if (incoming["manifestSHA256"] != digest or incoming["version"] != "0.1.0-poc.21"
+            or incoming["upgrade"] != "compatible"
+            or any(incoming.get(key) != manifest.get(key) for key in ("version", "arch", "canonicalFormats"))
+            or type(document) is not dict or not document.get("runtimeSource")
+            or incoming.get("documentExtraction") != {k: v for k, v in document.items() if k != "workerPoolProtocol"}
+            or type(embedding) is not dict or not embedding.get("runtimeSource")
+            or incoming.get("embedding") != embedding or state.get("recoveryReason") != source_runtime_marker(incoming)
+            or any(entry.get("originalManifestSHA256") != original["manifestSHA256"] for entry in state["instances"])):
+        return False
+    return safe_state() == state
+
 
 def layout17_store_file(store, name, daemon_uid):
     """Bounded read-only operational metadata; never interpret an item or rewrite content."""
@@ -1265,6 +1431,72 @@ def layout17_restore_original(helper, original, targets):
         if restored.returncode:
             refuse("layout17 inspection failed and genuine16.2 service-intent recovery also failed")
 
+def source_runtime_pre_stop(manifest, digest, incoming):
+    """Check the finite 20-to-21 change before asking the old Setup to quiesce."""
+    state = decode_object(read_private_regular(STATE), STATE_REQUIRED, STATE_ALLOWED)
+    original = state.get("incoming") if state["phase"] == "committed" else state.get("original")
+    if (state["phase"] not in ("committed", "quiesced", "failed")
+            or state.get("owner") is not None or state.get("startupPermitted") != []
+            or type(original) is not dict or original.get("manifestSHA256") != digest
+            or original.get("version") != "0.1.0-poc.20"
+            or incoming["version"] != "0.1.0-poc.21" or incoming["upgrade"] != "compatible"
+            or incoming["manifestSHA256"] == digest
+            or any(original.get(key) != manifest.get(key)
+                   for key in ("version", "arch", "canonicalFormats", "embedding"))
+            or any(original.get(key) != incoming.get(key)
+                   for key in ("arch", "canonicalFormats", "semanticProfile"))):
+        refuse("selected runtime upgrade lacks an exact predecessor and compatible package declaration")
+
+    def selected_source(feature, role):
+        source = feature.get("runtimeSource") if type(feature) is dict else None
+        if (type(source) is not dict or source.get("schema") != "tractanda.runtime-source-payload.v1"
+                or source.get("sourceManifestPath") != f"licenses/RuntimeSources/{role}.json"
+                or any(not valid_digest(source.get(key)) for key in (
+                    "runtimeCodeSHA256", "executionSHA256", "sourceReceiptSHA256",
+                    "sourceManifestSHA256", "qualificationSHA256"))
+                or source["qualificationSHA256"] == "0" * 64
+                or any(re.fullmatch("[0-9a-f]{40}", str(source.get(key))) is None
+                       for key in ("vmlxRevision", "mlxRevision"))):
+            refuse("selected runtime upgrade lacks qualified execution provenance")
+        return source
+
+    old_embedding = original.get("embedding")
+    embedding = incoming.get("embedding")
+    source = selected_source(embedding, "embeddings")
+    historical_revision = (old_embedding.get("modelRevision", "") if type(old_embedding) is dict else "")
+    historical_suffix = ":vmlx-61a4b20d4ad01b10466e8fc94c50402a9f994430"
+    new_revision = historical_revision.removesuffix(historical_suffix) + ":runtime-code-" + source["runtimeCodeSHA256"]
+    if (not historical_revision.endswith(historical_suffix)
+            or old_embedding.get("backend") != "vmlx-granite-embedding-f32-v1"
+            or not new_revision.startswith("44399559930365213510b1ee2eb15ded83374f0e:weights-bf16:compute-f32:")
+            or embedding != {**old_embedding, "modelRevision": new_revision, "runtimeSource": source}):
+        refuse("selected runtime upgrade changes the pinned Granite model recipe")
+
+    old_document = original.get("documentExtraction")
+    historical_document = manifest.get("documentExtraction")
+    document = incoming.get("documentExtraction")
+    document_source = selected_source(document, "documents")
+    if (type(old_document) is not dict or type(historical_document) is not dict
+            or old_document != {k: v for k, v in historical_document.items() if k != "workerPoolProtocol"}
+            or layout17_document_semantics(old_document) != "contentCropV2"):
+        refuse("selected runtime upgrade lacks the exact historical document recipe")
+    expected_document = {k: v for k, v in old_document.items() if not k.startswith("runtimePatch")}
+    expected_document.update(
+        runtimeSource=document_source, runtimeRepository=document.get("runtimeRepository"),
+        identity={**old_document["identity"], "converter": "tractanda.docling-native.v3-shared-source",
+                  "runtimeRevision": document_source["runtimeCodeSHA256"]})
+    if (document != expected_document or document_source["runtimeCodeSHA256"] != source["runtimeCodeSHA256"]
+            or document_source["executionSHA256"] != source["executionSHA256"]
+            or document["runtimeRepository"] not in ("local-shared", "https://github.com/cubiculum-ai/vmlx-swift.git",
+                                                       "https://github.com/osaurus-ai/vmlx-swift.git")):
+        refuse("selected runtime upgrade changes the pinned document model or stored-page semantics")
+
+    marker = source_runtime_marker(incoming)
+    prior_marker = state.get("recoveryReason") or ""
+    if prior_marker.startswith(SOURCE_RUNTIME_PREUNPACK) and (state["phase"] != "quiesced" or prior_marker != marker):
+        refuse("selected runtime upgrade differs from the exact quiesced transaction")
+    return marker, prior_marker == marker
+
 
 def legacy_preinst_helper(arguments):
     """Retain genuine expected payload metadata only after the old helper stops.
@@ -1272,9 +1504,13 @@ def legacy_preinst_helper(arguments):
     This is not payload/semantic admission. New configure still verifies the
     real unpacked inventory and current execution pins before activation.
     """
-    if len(arguments) not in (4, 6) or arguments[3] not in LEGACY_DEBIAN_VERSIONS:
+    if len(arguments) not in (4, 6):
         refuse("unsupported legacy preinst source version")
     helper, path, version = arguments[1:4]
+    source_runtime = version == SOURCE_RUNTIME_PREDECESSOR
+    expected_previous = "0.1.0-poc.20" if source_runtime else LEGACY_DEBIAN_VERSIONS.get(version)
+    if expected_previous is None:
+        refuse("unsupported legacy preinst source version")
     verify_helper(["verify-helper", helper])
     incoming = validate_descriptor(path)
     if incoming.get("version") in LAYOUT17_POLICIES and version != "0.1.0~poc.16.2-1":
@@ -1283,8 +1519,10 @@ def legacy_preinst_helper(arguments):
                                16 * 1024 * 1024, private=False)
     previous_manifest = decode_object(raw)
     previous_digest = hashlib.sha256(raw).hexdigest()
-    if previous_manifest.get("version") != LEGACY_DEBIAN_VERSIONS[version]:
+    if previous_manifest.get("version") != expected_previous:
         refuse("legacy Debian version differs from the installed payload")
+    runtime_marker, already_prepared = (source_runtime_pre_stop(previous_manifest, previous_digest, incoming)
+                                        if source_runtime else (None, False))
     targets = {}
     manager = contextlib.nullcontext(None)
     if version == "0.1.0~poc.16.2-1":
@@ -1310,21 +1548,30 @@ def legacy_preinst_helper(arguments):
             layout17_inspect_targets(inspector, targets)
         # The old SDK must never be asked to decode the new descriptor. It sees only
         # its own stopped payload/intent, before the protected expected binding changes.
-        stopped = subprocess.run([helper, "--package-lifecycle", "prerm-upgrade"],
-                                 stdin=subprocess.DEVNULL, check=False)
-        if stopped.returncode != 0:
-            raise SystemExit(stopped.returncode)
+        if not already_prepared:
+            stopped = subprocess.run([helper, "--package-lifecycle", "prerm-upgrade"],
+                                     stdin=subprocess.DEVNULL, check=False)
+            if stopped.returncode != 0:
+                raise SystemExit(stopped.returncode)
         state = safe_state()  # Actual stopped units, private receipts and writer locks.
         original = state.get("original")
         if (state["phase"] != "quiesced" or type(original) is not dict
                 or original.get("manifestSHA256") != previous_digest
-                or original.get("version") != LEGACY_DEBIAN_VERSIONS[version]
+                or original.get("version") != expected_previous
                 or any(entry["originalManifestSHA256"] != previous_digest for entry in state["instances"])
                 or state.get("incoming") not in (None, original, incoming)):
             refuse("legacy stopped transaction differs from the original installed payload")
         receipts = read_receipts({entry["name"] for entry in state["instances"]})
         if any(receipt["manifestSHA256"] != previous_digest for receipt in receipts.values()):
             refuse("legacy receipt is not bound to the original installed payload")
+        if source_runtime:
+            # Keep the journal decodable by poc.20 on retries and abort. The
+            # new Setup must match this exact genuine descriptor before configure.
+            if state.get("incoming") not in (None, original):
+                refuse("the old runtime journal contains an undecodable incoming descriptor")
+            state["recoveryReason"] = runtime_marker
+            write_state(state)
+            return 0
         if inspector is not None:
             if any(target["clustered"] and any(entry[key] for key in
                     ("wasRunning", "wasEnabled", "embeddingWasRunning", "authenticationWasRunning"))
@@ -1492,16 +1739,19 @@ def fallback(arguments):
         refuse("root custody and a finite fallback action are required")
     action = arguments[0]
     if action == "configure-helper":
-        if len(arguments) != 2:
+        if len(arguments) not in (2, 3):
             refuse("invalid configure-helper arguments")
-        verify_helper(["verify-helper", arguments[1]])
+        options = {"configure_descriptor": arguments[2]} if len(arguments) == 3 else {}
+        verify_helper(["verify-helper", arguments[1]], **options)
+        if len(arguments) == 3:
+            require_doctags_release(arguments[2])
         if LAYOUT in ("legacy", "migrating-current"):
             result = subprocess.run([arguments[1], "--migrate-system-layout"], check=False)
             if result.returncode != 0:
                 refuse("explicit system layout migration failed")
             if select_layout() != "current":
                 refuse("system layout migration did not complete")
-            verify_helper(["verify-helper", arguments[1]])
+            verify_helper(["verify-helper", arguments[1]], **options)
         ensure_layout_aliases()
         return uuidd_configure()
     if action == "uuidd-remove":
@@ -1587,6 +1837,8 @@ def fallback(arguments):
         return 0
     if action == "legacy-preinst-helper":
         return legacy_preinst_helper(arguments)
+    if action == "doctags-preinst":
+        return doctags_preinst(arguments)
     if action == "preinst":
         if len(arguments) != 3 or arguments[1] not in ("install", "upgrade"):
             refuse("invalid preinst fallback arguments")
@@ -1609,6 +1861,8 @@ def fallback(arguments):
         if state["phase"] not in ("quiesced", "awaitingUnpack", "failed", "removed"):
             refuse("retained state is not eligible for missing-helper unpack")
         original = state.get("original") or {}
+        if descriptor["version"] == DOCTAGS_TARGET and original.get("version") == DOCTAGS_SOURCE:
+            refuse("coordinated DocTags upgrade requires the verified predecessor Setup")
         if descriptor["version"] in LAYOUT17_POLICIES:
             if original.get("version") == descriptor["version"]:
                 if descriptor != original or descriptor.get("upgrade") != LAYOUT17_POLICIES[descriptor["version"]]:

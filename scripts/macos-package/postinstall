@@ -4,10 +4,24 @@ set -eu
 [ "${3:-/}" = / ] || { echo 'Install Tractanda on the running system volume.' >&2; exit 1; }
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 IFS= read -r bundle < "$script_dir/release-path"
+base='/Library/Tractanda/Software'
 configuration='/Library/Tractanda/Configuration'
 installation='/Library/Tractanda/Installation'
 registry="$configuration/connections.json"
 instance=default
+
+if [ -f "$script_dir/coordinated-capability" ]; then
+    . "$script_dir/coordinated-upgrade.sh"
+    if require_coordinated_hold; then
+        IFS= read -r expected_setup < "$script_dir/setup-sha256"
+        [ "$(package_hash "$bundle/bundle-manifest.json")" = "$incoming" ] && \
+            [ "$(package_hash "$bundle/bin/tractanda-setup")" = "$expected_setup" ] || \
+            coordinated_error 'The installed coordinated payload differs from the signed package.'
+        "$bundle/bin/tractanda-setup" plan --bundle "$bundle" --name "$instance"
+        echo 'Coordinated upgrade payload installed. Managed services remain stopped.'
+        exit 0
+    fi
+fi
 
 # A reinstall may have paused peers using this exact release. Always resume them,
 # even if the default database's setup reports an error.

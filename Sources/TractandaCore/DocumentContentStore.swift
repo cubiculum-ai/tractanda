@@ -74,6 +74,8 @@ final class DocumentContentStore: @unchecked Sendable {
     private let files: DocumentContentFiles
     private let root: URL
     private let ownerUID: UInt32
+    private let canonicalFormatSupport: CanonicalFormatSupport
+    private let personalFeatureGuard: Bool
     private var placement: DocumentPlacement!
     var placementArrivalMinuteForTesting: () throws -> String {
         get { placement.arrivalMinute }
@@ -108,10 +110,13 @@ final class DocumentContentStore: @unchecked Sendable {
     init(
         root: URL, ownerUID: UInt32, minimumFreeBytes: Int64 = AttachmentPayloadStore.defaultReserveBytes,
         availableBytes: (@Sendable () throws -> UInt64)? = nil, stagingQuota: StagingByteQuota? = nil,
-        indexDirectory: URL? = nil, maintenance: CanonicalMaintenanceContext? = nil
+        indexDirectory: URL? = nil, maintenance: CanonicalMaintenanceContext? = nil,
+        canonicalFormatSupport: CanonicalFormatSupport = .current, personalFeatureGuard: Bool = false
     ) {
         self.root = root.standardizedFileURL.resolvingSymlinksInPath()
         self.ownerUID = ownerUID
+        self.canonicalFormatSupport = canonicalFormatSupport
+        self.personalFeatureGuard = personalFeatureGuard
         files = DocumentContentFiles(
             root: self.root, ownerUID: ownerUID, minimumFreeBytes: minimumFreeBytes,
             availableBytes: availableBytes, stagingQuota: stagingQuota
@@ -282,9 +287,16 @@ final class DocumentContentStore: @unchecked Sendable {
         identity: DocumentConverterIdentity, extractedAt: String, boundary: () throws -> Void = {},
         progress: (Int64) throws -> Void = { _ in }
     ) throws {
+        var extended = false
         try validateStoredContent(
             reference, source: source, identity: identity, extractedAt: extractedAt,
-            base: directory(reference.contentID), boundary: boundary, progress: progress)
+            base: directory(reference.contentID), boundary: boundary, progress: progress,
+            visit: { page, _ in
+                extended = extended || page.page?.parsed.requiresExtendedDocTags == true
+            })
+        if personalFeatureGuard && extended {
+            try PersonalFeatureState.requireRetainedExtendedDocument(root: root, ownerUID: ownerUID)
+        }
     }
     /// A complete proposal remains private until its current item authority is accepted.
     func validatePersonalIncomingStage(_ stage: [String], representation: AttachmentDocumentRepresentation)
@@ -295,9 +307,16 @@ final class DocumentContentStore: @unchecked Sendable {
         else {
             throw TractandaError("documentIntegrity", "Invalid private personal document closure.")
         }
+        var extended = false
         try validateStoredContent(
             reference, source: representation.source,
-            identity: representation.identity, extractedAt: representation.extractedAt, base: stage)
+            identity: representation.identity, extractedAt: representation.extractedAt, base: stage,
+            visit: { page, _ in
+                extended = extended || page.page?.parsed.requiresExtendedDocTags == true
+            })
+        if personalFeatureGuard && extended {
+            try PersonalFeatureState.requireIncomingExtendedDocument(root: root, ownerUID: ownerUID)
+        }
     }
 
     /// Startup checks the immutable proof nodes and page custody/length without reading page
@@ -408,6 +427,8 @@ final class DocumentContentStore: @unchecked Sendable {
     ) {
         root = inventoryRoot
         self.ownerUID = ownerUID
+        canonicalFormatSupport = .current
+        personalFeatureGuard = false
         files = DocumentContentFiles(
             root: inventoryRoot, ownerUID: ownerUID, minimumFreeBytes: 0, rootDescriptor: rootDescriptor,
             readFailureForTesting: readFailureForTesting)
@@ -827,16 +848,17 @@ final class DocumentContentStore: @unchecked Sendable {
                 guard raw == manifestBytes else {
                     throw integrity("Document identity already names different bytes.")
                 }
-                _ = try validateTree(base: destination, reference: reference, synchronize: true)
+                if try validateTree(base: destination, reference: reference, synchronize: true) {
+                    try beforeCanonicalDocumentPublication(requiresExtendedDocTags: true)
+                }
                 try files.synchronizePublication(stage, to: destination)
             } else {
                 guard
                     try files.read(path: stage + ["manifest.json"], maximumBytes: Self.maximumNodeBytes)
                         == manifestBytes
                 else { throw integrity("Exact stage manifest differs.") }
-                _ = try validateTree(base: stage, reference: reference, synchronize: true)
-                try CanonicalReaderRequirement.beforeDocumentPlacementPublication(
-                    root: root, ownerUID: ownerUID)
+                let extended = try validateTree(base: stage, reference: reference, synchronize: true)
+                try beforeCanonicalDocumentPublication(requiresExtendedDocTags: extended)
                 try beforeDirectoryPublicationForTesting?()
                 try files.publishDirectory(stage, to: destination)
             }
@@ -971,6 +993,7 @@ final class DocumentContentStore: @unchecked Sendable {
     func stepFrozenPeerPublication(
         stage: [String], reference: DocumentContentReference, manifestBytes: Data,
         inspection: DocumentContentFiles.PeerTreeInspection, expectedParts: Int64,
+        requiresExtendedDocTags: Bool,
         budget: PeerOriginalReadBudget, inspect: ([String], PeerOriginalFile) throws -> Void,
         beforePublication: () throws -> Void
     ) throws -> Bool {
@@ -1007,11 +1030,12 @@ final class DocumentContentStore: @unchecked Sendable {
                 readBudget: budget.charge)
             guard raw == manifestBytes else { throw integrity("Closed peer manifest changed.") }
             try inspection.checkRoot()
+            if requiresExtendedDocTags || !existing {
+                try beforeCanonicalDocumentPublication(requiresExtendedDocTags: requiresExtendedDocTags)
+            }
             if existing {
                 try files.synchronizePublication(stage, to: destination)
             } else {
-                try CanonicalReaderRequirement.beforeDocumentPlacementPublication(
-                    root: root, ownerUID: ownerUID)
                 try beforeDirectoryPublicationForTesting?()
                 try beforePublication()
                 try files.publishDirectory(
@@ -1021,15 +1045,35 @@ final class DocumentContentStore: @unchecked Sendable {
         return true
     }
 
+    private func beforeCanonicalDocumentPublication(requiresExtendedDocTags: Bool) throws {
+        if personalFeatureGuard && requiresExtendedDocTags {
+            try PersonalFeatureState.beforeExtendedDocumentPublication(
+                root: root, ownerUID: ownerUID, support: canonicalFormatSupport)
+        } else {
+            try CanonicalReaderRequirement.beforeDocumentPlacementPublication(
+                root: root, ownerUID: ownerUID, requiresExtendedDocTags: requiresExtendedDocTags,
+                support: canonicalFormatSupport)
+        }
+    }
+
+    private func requireRetainedTreeFeatures(in base: [String], reference: DocumentContentReference) throws {
+        let extended = try validateTree(base: base, reference: reference, synchronize: true)
+        if personalFeatureGuard && extended {
+            try PersonalFeatureState.reconcileRecoveredExtendedDocument(
+                root: root, ownerUID: ownerUID, support: canonicalFormatSupport)
+        }
+    }
+
     private func validateTree(
         base: [String], reference: DocumentContentReference, synchronize: Bool
-    ) throws -> DocumentManifest {
+    ) throws -> Bool {
         let data = try files.read(path: base + ["manifest.json"], maximumBytes: Self.maximumNodeBytes)
         let manifest = try decodeManifest(data, reference: reference)
         var parts: Int64 = 1
         var pages: Int64 = 0
         var bytes: Int64 = 0
         var counts = [Int64](repeating: 0, count: 5)
+        var requiresExtendedDocTags = false
         try visitClosure(
             base: base,
             rootEntry: .init(
@@ -1050,6 +1094,7 @@ final class DocumentContentStore: @unchecked Sendable {
                 pages = next.partialValue
                 bytes = total.partialValue
                 counts[try statusIndex(page.status)] += 1
+                if page.page?.parsed.requiresExtendedDocTags == true { requiresExtendedDocTags = true }
             })
         let coverage = try DocumentCoverage(
             converted: counts[0], unsupported: counts[1], truncated: counts[2], timedOut: counts[3],
@@ -1058,7 +1103,7 @@ final class DocumentContentStore: @unchecked Sendable {
             coverage == reference.coverage,
             try files.inspectDocumentTree(base, synchronize: synchronize) == parts
         else { throw integrity("Complete document tree differs from its canonical closure.") }
-        return manifest
+        return requiresExtendedDocTags
     }
 
     func preparePlacement() throws {
@@ -1085,7 +1130,7 @@ final class DocumentContentStore: @unchecked Sendable {
             try files.readIfPresent(path: base + ["manifest.json"], maximumBytes: Self.maximumNodeBytes)
                 != nil
         else { return false }
-        _ = try validateTree(base: base, reference: reference, synchronize: true)
+        try requireRetainedTreeFeatures(in: base, reference: reference)
         try files.confirmPublishedDocumentDurability(base)
         return true
     }
@@ -1105,7 +1150,7 @@ final class DocumentContentStore: @unchecked Sendable {
                     let data = try files.read(
                         path: path + ["manifest.json"], maximumBytes: Self.maximumNodeBytes)
                     let reference = try recoveredReference(data, id: name)
-                    _ = try validateTree(base: path, reference: reference, synchronize: true)
+                    try requireRetainedTreeFeatures(in: path, reference: reference)
                     try files.confirmPublishedDocumentDurability(path)
                     try visit(name, relative)
                 }
@@ -1124,7 +1169,8 @@ final class DocumentContentStore: @unchecked Sendable {
                 throw TractandaError("invalidDocumentOutput", "Generated page original hash changed.")
             }
             if let output = page.page {
-                guard try DoclingDocTagsParser.parse(Data(output.parsed.rawDocTags.utf8)) == output.parsed,
+                try output.parsed.validateStoredDocTags()
+                guard
                     output.geometry.sourceUnit
                         == (source.mediaType == "application/pdf" ? "pdfPoint" : "pixel")
                 else {

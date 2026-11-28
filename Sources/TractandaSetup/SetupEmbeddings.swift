@@ -20,6 +20,7 @@ struct BundledSemanticConfiguration: Codable, Equatable {
     var pooling: String
     var normalization: String
     var inputEncoding: String
+    var providerTimeoutSeconds: Double? = nil
 
     func object() throws -> [String: Any] {
         let value = try JSONSerialization.jsonObject(with: JSONEncoder().encode(self))
@@ -183,7 +184,12 @@ extension SetupEngine {
     func isSupportedBundledEmbeddingTransition(
         from previous: EmbeddingPayload, to candidate: EmbeddingPayload?
     ) -> Bool {
-        guard candidate == .granite else { return false }
+        guard let candidate, knownBundledEmbeddingRecipe(for: candidate) != nil else { return false }
+        if let source = candidate.runtimeSource {
+            guard (try? source.requireAdmission(component: "embeddings")) != nil else { return false }
+        } else if candidate != .granite {
+            return false
+        }
         return knownBundledEmbeddingRecipe(for: previous) != nil
     }
 
@@ -250,7 +256,8 @@ extension SetupEngine {
             endpoint: "http://127.0.0.1:\(receipt.port + 1)/v1/embeddings",
             model: payload.model, modelRevision: payload.modelRevision, dimensions: payload.dimensions,
             documentPrefix: "", queryPrefix: "", chunkBytes: 384, overlapBytes: 64,
-            pooling: "cls", normalization: "l2", inputEncoding: "item-text-utf8-v2")
+            pooling: "cls", normalization: "l2", inputEncoding: "item-text-utf8-v2",
+            providerTimeoutSeconds: receipt.embeddingPreviousConfiguration?.providerTimeoutSeconds)
     }
 
     func prepareBundledEmbeddingUpgrade(_ receipt: inout InstallationReceipt) throws {
@@ -277,7 +284,9 @@ extension SetupEngine {
     }
 
     func configureEmbedding(_ receipt: inout InstallationReceipt) throws {
-        guard let payload = receipt.embedding, !receipt.embeddingConfigured else { return }
+        guard let payload = receipt.embedding,
+            !receipt.embeddingConfigured || receipt.embeddingPreviousConfiguration != nil
+        else { return }
         let candidate = graniteConfiguration(for: receipt, payload: payload)
         let expected = receipt.embeddingPreviousConfiguration?.configurationID
         let current = try semanticCall(
@@ -302,5 +311,27 @@ extension SetupEngine {
             receipt.socket, roots.platform.serviceUser, "TractandaSemantic/configure", arguments)
         receipt.embeddingConfigured = true
         try writeReceipt(receipt)
+    }
+
+    func configureStoppedBundledEmbedding(_ receipt: inout InstallationReceipt) throws {
+        guard let previous = receipt.embeddingPreviousConfiguration, let payload = receipt.embedding else {
+            return
+        }
+        let encoder = JSONEncoder()
+        let candidate = graniteConfiguration(for: receipt, payload: payload)
+        let result = try runner.run(
+            "/usr/bin/sudo",
+            [
+                "-n", "-u", roots.platform.serviceUser, "--",
+                packagePayload.appendingPathComponent("bin/tractanda-setup").path,
+                "--configure-stopped-bundled-embedding", receipt.store,
+                try encoder.encode(previous).base64EncodedString(),
+                try encoder.encode(candidate).base64EncodedString(),
+            ], environment: [:])
+        guard result.status == 0, try semanticConfigurationSnapshot(receipt) == candidate else {
+            throw SetupError("Could not verify the stopped bundled runtime configuration.")
+        }
+        receipt.embeddingConfigured = true
+        receipt.embeddingPreviousConfiguration = nil
     }
 }

@@ -24,6 +24,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('tractanda_linux_bundle', ROOT / 'scripts/package-linux.py')
 B = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(B)
+FORMAT_SPEC = importlib.util.spec_from_file_location(
+    'tractanda_canonical_format_guard', ROOT / 'scripts/canonical-format-guard.py')
+FORMAT = importlib.util.module_from_spec(FORMAT_SPEC)
+FORMAT_SPEC.loader.exec_module(FORMAT)
 CPU_PATH = ROOT / 'debian/tractanda-runtime-cpu.py'
 CPU_SOURCE = B.captured_bytes(CPU_PATH, 65_536).decode('utf-8')
 CPU = types.ModuleType('tractanda_runtime_cpu')
@@ -58,6 +62,12 @@ def render(source, values):
 def package_descriptor(manifest, digest, upgrade):
     if upgrade not in ('compatible', 'coordinated-maintenance'):
         raise ValueError('Explicit reviewed upgrade classification is required.')
+    if manifest.get('version') == FORMAT.FROZEN_DOCTAGS_RELEASE:
+        formats = manifest['canonicalFormats']
+        capability = FORMAT.DOCTAGS
+        if (upgrade != 'coordinated-maintenance' or capability not in formats['capabilities']
+                or capability not in formats['writeCapabilities']):
+            raise ValueError('The .22 DocTags transition requires truthful coordinated-maintenance metadata.')
     if manifest.get('version') in ('0.1.0-poc.17', '0.1.0-poc.17.1'):
         formats = manifest.get('canonicalFormats', {})
         capabilities = {'tractanda.physical-layout.flat-items.v1', 'tractanda.message-items.v1'}
@@ -77,7 +87,8 @@ def package_descriptor(manifest, digest, upgrade):
         document = {key: value for key, value in document.items() if key != 'workerPoolProtocol'}
     result = dict(profile='tractanda.linux-package.v1', manifestSHA256=digest,
                   version=manifest['version'], arch=manifest['arch'],
-                  canonicalFormats=manifest['canonicalFormats'], semanticProfile=B.SEMANTIC_PROFILE,
+                  canonicalFormats=FORMAT.initial_package_support(manifest['canonicalFormats'], manifest['version']),
+                  semanticProfile=B.SEMANTIC_PROFILE,
                   upgrade=upgrade, embedding=manifest['embedding'], documentExtraction=document)
     encoded = B.canonical(result)
     if len(encoded) > 65_536 or b'\n' in encoded:
@@ -334,7 +345,7 @@ def build(bundle, output, arch, maintainer, copyright_file, revision, upgrade, e
     spec = verified_build_receipt(bundle, snapshot, arch)['input']
     manifest = B.verify_bundle(bundle, arch, snapshot, spec['buildOS'])  # No incomplete-package bypass.
     B.public_assets(bundle)
-    embedding, document = B.full_components(bundle, spec, manifest['files'])
+    embedding, document = B.full_components(bundle, spec, manifest['files'], arch=arch)
     if (embedding, document) != (manifest['embedding'], manifest['documentExtraction']):
         raise ValueError('Pinned component descriptors differ from the admitted bundle manifest.')
     info = copyright_file.lstat()

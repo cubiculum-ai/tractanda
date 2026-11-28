@@ -24,6 +24,7 @@ final class SetupPackageLifecycleTests: XCTestCase {
         var inventoryResults: [String: ProcessResult] = [:]
         var bootstraps = 0
         var layout17Call: (([String]) throws -> ProcessResult)?
+        var stoppedEmbeddingCall: (([String]) throws -> ProcessResult)?
         init(_ definitions: URL) { self.definitions = definitions }
         func run(_ executable: String, _ arguments: [String], environment: [String: String]) throws
             -> ProcessResult
@@ -31,6 +32,11 @@ final class SetupPackageLifecycleTests: XCTestCase {
             calls.append([executable] + arguments)
             if executable.hasSuffix("/tractanda-layout17"), let layout17Call {
                 return try layout17Call(arguments)
+            }
+            if let command = arguments.firstIndex(of: "--configure-stopped-bundled-embedding"),
+                let stoppedEmbeddingCall
+            {
+                return try stoppedEmbeddingCall(Array(arguments.dropFirst(command + 1)))
             }
             if let index = arguments.firstIndex(of: "--bootstrap-store") {
                 bootstraps += 1
@@ -139,7 +145,7 @@ final class SetupPackageLifecycleTests: XCTestCase {
                 let arch = "x86_64"
             #endif
             let manifest = BundleManifest(
-                version: "0.1.0-poc.15", platform: "linux", arch: arch,
+                version: "0.1.0-poc.23-package-fixture", platform: "linux", arch: arch,
                 files: files, canonicalFormats: .current)
             try JSONEncoder().encode(manifest).write(to: manifestURL)
         }
@@ -182,7 +188,8 @@ final class SetupPackageLifecycleTests: XCTestCase {
             return (
                 .init(
                     manifestSHA256: Self.digest(bytes), version: version, arch: old.arch,
-                    canonicalFormats: try XCTUnwrap(old.canonicalFormats)), bytes
+                    canonicalFormats: try SetupCanonicalPublishing.initialPackageSupport(
+                        XCTUnwrap(old.canonicalFormats), version: version)), bytes
             )
         }
         func canonicalBytes(_ name: String = "a") throws -> [String: Data] {
@@ -533,6 +540,97 @@ final class SetupPackageLifecycleTests: XCTestCase {
         XCTAssertEqual(try f.engine.readPackageState()?.phase, .committed)
     }
 
+    private func selectedGranite() -> EmbeddingPayload {
+        let code = DocumentConverterIdentity.currentRuntimeCodeSHA256
+        let previous = EmbeddingPayload.granite
+        var candidate = EmbeddingPayload(
+            backend: previous.backend, modelDirectory: previous.modelDirectory, model: previous.model,
+            modelRevision: previous.modelRevision.components(separatedBy: ":vmlx-")[0] + ":runtime-code-"
+                + code, dimensions: previous.dimensions)
+        candidate.runtimeSource = .init(
+            schema: "tractanda.runtime-source-payload.v1",
+            vmlxRevision: "698e6ce2511d227eae9a53b7ed6a032fbf1e65b2",
+            mlxRevision: "6b113d2fc115fabb3ea033191c79398b934395c2",
+            runtimeCodeSHA256: code,
+            executionSHA256: "fdf7855b2feb424ef4ebafe9ff298fd680af936bdb0d90a92d9ffd5a50154ee2",
+            sourceReceiptSHA256: String(repeating: "a", count: 64),
+            sourceManifestPath: "licenses/RuntimeSources/embeddings.json",
+            sourceManifestSHA256: String(repeating: "b", count: 64),
+            qualificationSHA256: "e382c7796bf181edfd8de29f5aff187f6ccf060d333018714019dff756e980e4")
+        return candidate
+    }
+
+    func testRollingPackageAdmitsQualifiedRuntimeWithoutTreatingItAsSameEmbeddingFingerprint() throws {
+        let candidate = selectedGranite()
+        let old = SetupPackageCompatibility(
+            manifestSHA256: String(repeating: "0", count: 64), version: "0.1.0-poc.20", arch: "x86_64",
+            canonicalFormats: .current, embedding: .granite)
+        let incoming = SetupPackageCompatibility(
+            manifestSHA256: String(repeating: "1", count: 64), version: "0.1.0-poc.21", arch: "x86_64",
+            canonicalFormats: .current, embedding: candidate)
+        XCTAssertFalse(EmbeddingPayload.sameModelRecipe(candidate, .granite))
+        XCTAssertNoThrow(try incoming.requireRollingUpgrade(from: old))
+        XCTAssertFalse(incoming.permitsBundledEmbeddingUpgrade(from: .legacyQwen))
+        let wrongArchitecture = SetupPackageCompatibility(
+            manifestSHA256: incoming.manifestSHA256, version: incoming.version, arch: "arm64",
+            canonicalFormats: .current, embedding: candidate)
+        XCTAssertFalse(wrongArchitecture.permitsBundledEmbeddingUpgrade(from: .granite))
+    }
+
+    func testStoppedSemanticRuntimeCASReplaysAfterUncertainWriteAndPreservesConfiguration() throws {
+        let f = try fixture()
+        try f.configureFresh()
+        try f.install()
+        try f.engine.stop(f.options())
+        var receipt = try XCTUnwrap(f.engine.readReceipt("a"))
+        receipt.embedding = .granite
+        receipt.embeddingConfigured = true
+        let configPath = URL(fileURLWithPath: receipt.store).appendingPathComponent("semantic.json")
+        var original = f.engine.graniteConfiguration(for: receipt, payload: .granite)
+        original.providerTimeoutSeconds = 45
+        var foreign = original
+        foreign.endpoint = "http://127.0.0.1:8090/v1/embeddings"
+        try JSONEncoder().encode(foreign).write(to: configPath)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configPath.path)
+        XCTAssertThrowsError(try f.engine.prepareBundledEmbeddingUpgrade(&receipt))
+        try JSONEncoder().encode(original).write(to: configPath)
+        try f.engine.prepareBundledEmbeddingUpgrade(&receipt)
+        XCTAssertNotEqual(receipt.embeddingConfigurationID, original.configurationID)
+        receipt.embedding = selectedGranite()
+        try f.engine.writeReceipt(receipt)
+        let intendedID = receipt.embeddingConfigurationID
+        let running = f.runner.running
+        f.runner.calls.removeAll()
+        var accepted = 0
+        f.runner.stoppedEmbeddingCall = { args in
+            let expected = try XCTUnwrap(Data(base64Encoded: args[1]))
+            let target = try XCTUnwrap(Data(base64Encoded: args[2]))
+            let persisted = try XCTUnwrap(f.engine.readReceipt("a"))
+            XCTAssertEqual(persisted.embeddingConfigurationID, intendedID)
+            XCTAssertEqual(persisted.embeddingPreviousConfiguration, original)
+            XCTAssertFalse(persisted.embeddingConfigured)
+            try StoppedBundledEmbeddingUpgrade.apply(
+                root: URL(fileURLWithPath: args[0]), ownerUID: getuid(),
+                expected: expected, candidate: target)
+            accepted += 1
+            return ProcessResult(status: accepted == 1 ? 1 : 0)
+        }
+        XCTAssertThrowsError(try f.engine.configureStoppedBundledEmbedding(&receipt))
+        receipt = try XCTUnwrap(f.engine.readReceipt("a"))
+        XCTAssertEqual(receipt.embeddingConfigurationID, intendedID)
+        try f.engine.configureStoppedBundledEmbedding(&receipt)
+        XCTAssertNil(receipt.embeddingPreviousConfiguration)
+        XCTAssertTrue(receipt.embeddingConfigured)
+        let effective = try XCTUnwrap(f.engine.semanticConfigurationSnapshot(receipt))
+        XCTAssertEqual(effective.configurationID, intendedID)
+        XCTAssertEqual(effective.providerTimeoutSeconds, original.providerTimeoutSeconds)
+        XCTAssertEqual(effective.endpoint, original.endpoint)
+        XCTAssertEqual(effective.modelRevision, selectedGranite().modelRevision)
+        XCTAssertEqual(accepted, 2)
+        XCTAssertEqual(f.runner.running, running)
+        XCTAssertFalse(f.runner.calls.contains(where: { $0.contains("start") }))
+    }
+
     func testHistoricalInstalledVerificationRequiresReceiptAndExactInventory() throws {
         let f = try fixture()
         try f.configureFresh()
@@ -572,7 +670,7 @@ final class SetupPackageLifecycleTests: XCTestCase {
             [
                 document.converterPath, document.modelManifestPath,
                 document.runtimePatchManifestPath, document.runtimePatchPath,
-            ] + document.noticePaths)
+            ].compactMap { $0 } + document.noticePaths)
         for path in paths {
             let url = f.engine.packagePayload.appendingPathComponent(path)
             try FileManager.default.createDirectory(
@@ -592,7 +690,9 @@ final class SetupPackageLifecycleTests: XCTestCase {
         try bytes.write(to: f.manifestURL)
         let descriptor = SetupPackageCompatibility(
             manifestSHA256: Fixture.digest(bytes),
-            version: prior.version, arch: prior.arch, canonicalFormats: try XCTUnwrap(prior.canonicalFormats),
+            version: prior.version, arch: prior.arch,
+            canonicalFormats: try SetupCanonicalPublishing.initialPackageSupport(
+                XCTUnwrap(prior.canonicalFormats), version: prior.version),
             documentExtraction: document)
         var state = try SetupPackageState(original: descriptor, instances: [])
         state.incoming = descriptor
@@ -1063,6 +1163,44 @@ final class SetupPackageLifecycleTests: XCTestCase {
         XCTAssertEqual(try f.engine.readPackageState()?.phase, .failed)
         XCTAssertEqual(try f.engine.readPackageState()?.observed, current)
         XCTAssertEqual(try f.engine.sha256(f.manifestURL), current.manifestSHA256)
+        XCTAssertTrue(f.runner.running.isEmpty)
+        XCTAssertEqual(try f.canonicalBytes(), canonical)
+    }
+
+    func testReaderFirstDowngradeRechecksPreparedFeatureFenceBeforeUnpack() throws {
+        let f = try fixture()
+        try f.configureFresh()
+        try f.install()
+        let installed = try f.engine.installedPackageCompatibility()
+        let receipt = try XCTUnwrap(f.engine.readReceipt("a"))
+        let store = URL(fileURLWithPath: receipt.store)
+        let before = try XCTUnwrap(CanonicalReaderRequirement.load(root: store, ownerUID: getuid()))
+        let full = CanonicalFormatSupport.current
+        let gated = [CanonicalFormatSupport.extendedDocTags, SetupCanonicalPublishing.readerFence]
+        let previous = SetupPackageCompatibility(
+            manifestSHA256: String(repeating: "b", count: 64),
+            version: SetupDocTagsPackageTransition.source, arch: installed.arch,
+            canonicalFormats: .init(
+                readerLevel: full.readerLevel, writerLevel: full.writerLevel, read: full.read,
+                write: full.write,
+                capabilities: full.capabilities.filter { !gated.contains($0) },
+                writeCapabilities: full.writeCapabilities.filter { !gated.contains($0) }))
+        XCTAssertNoThrow(try previous.canonicalFormats.require(before))
+        XCTAssertNoThrow(try f.engine.preflightPackageUpgrade(previous))
+
+        // Simulate the exact durable reader floor left by a local prepare, before any new page.
+        let fence = CanonicalReaderRequirement(
+            storeID: before.storeID, minimumReaderLevel: before.minimumReaderLevel,
+            recordFormats: before.recordFormats, capabilities: Set(before.capabilities + gated).sorted())
+        try CanonicalReaderRequirement.withWriterLock(root: store, ownerUID: getuid()) {
+            try JSONEncoder().encode(fence).write(to: store.appendingPathComponent("canonical-reader.json"))
+        }
+        let canonical = try f.canonicalBytes()
+        XCTAssertThrowsError(try f.hook(.preinst, previous)) {
+            XCTAssertEqual(($0 as? TractandaError)?.code, "incompatibleCanonicalReader")
+        }
+        XCTAssertEqual(try f.engine.readPackageState()?.phase, .failed)
+        XCTAssertEqual(try f.engine.sha256(f.manifestURL), installed.manifestSHA256)
         XCTAssertTrue(f.runner.running.isEmpty)
         XCTAssertEqual(try f.canonicalBytes(), canonical)
     }

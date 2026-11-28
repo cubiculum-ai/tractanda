@@ -1,0 +1,73 @@
+{
+  "schema": "tractanda.runtime-source-admissions.v1",
+  "entries": [
+    {
+      "arch": "arm64",
+      "component": "embeddings",
+      "executionSHA256": "fdf7855b2feb424ef4ebafe9ff298fd680af936bdb0d90a92d9ffd5a50154ee2",
+      "platform": "macos",
+      "qualificationSHA256": "a550d9d93346e01bb25f04408d82f4c99400805c80105bb2984653e4624f64b9",
+      "runtimeCodeSHA256": "41b8b2b299d50909928dea01a7b6c1b06dde4f5131334fd7d1929c2e4ca5e136"
+    },
+    {
+      "arch": "arm64",
+      "component": "documents",
+      "executionSHA256": "fdf7855b2feb424ef4ebafe9ff298fd680af936bdb0d90a92d9ffd5a50154ee2",
+      "platform": "macos",
+      "qualificationSHA256": "c47b3af786477862c44fe39aa761e7fe9dd0c7295cb66cb62ece72ce4e71aa4b",
+      "runtimeCodeSHA256": "41b8b2b299d50909928dea01a7b6c1b06dde4f5131334fd7d1929c2e4ca5e136"
+    },
+    {
+      "component": "embeddings",
+      "platform": "linux",
+      "arch": "x86_64",
+      "runtimeCodeSHA256": "41b8b2b299d50909928dea01a7b6c1b06dde4f5131334fd7d1929c2e4ca5e136",
+      "executionSHA256": "fdf7855b2feb424ef4ebafe9ff298fd680af936bdb0d90a92d9ffd5a50154ee2",
+      "qualificationSHA256": "e382c7796bf181edfd8de29f5aff187f6ccf060d333018714019dff756e980e4",
+      "retainedLinuxArtifact": {
+        "componentManifestSHA256": "0ed7406f12e7ac84e6ade5d0ab558ca62f4bde168a9d33b0acaafd97eba58376",
+        "compilerFilesSHA256": "bea6851a06822bb65a94a5bb8fdc486ddb831d4a17ffa8994ffa2561c230de89",
+        "packageFilesSHA256": "7c7216bf8289f8a586485d3911923502c2a9383643e72e43abb1b3b1badff23e"
+      }
+    },
+    {
+      "component": "documents",
+      "platform": "linux",
+      "arch": "x86_64",
+      "runtimeCodeSHA256": "41b8b2b299d50909928dea01a7b6c1b06dde4f5131334fd7d1929c2e4ca5e136",
+      "executionSHA256": "fdf7855b2feb424ef4ebafe9ff298fd680af936bdb0d90a92d9ffd5a50154ee2",
+      "qualificationSHA256": "da6105da4ac967f46a1249ec4ce5d5dc48f1bc296ac6484cf47112b7e32cc0b6",
+      "retainedLinuxArtifact": {
+        "componentManifestSHA256": "b81880d7f313ca431f13ea6b0cf22c082fe069966806e64011a9a309c134d0e6",
+        "compilerFilesSHA256": "61f6439769823c3c20b7b5553a4257f01de33dc3f206caeef223d7eea74e91fe",
+        "packageFilesSHA256": "9d4365df9589162f1bcdc788753525df9a6934e3b3637a02b1f08910076e5156"
+      }
+    },
+    {
+      "component": "embeddings",
+      "platform": "linux",
+      "arch": "arm64",
+      "runtimeCodeSHA256": "41b8b2b299d50909928dea01a7b6c1b06dde4f5131334fd7d1929c2e4ca5e136",
+      "executionSHA256": "fdf7855b2feb424ef4ebafe9ff298fd680af936bdb0d90a92d9ffd5a50154ee2",
+      "qualificationSHA256": "1f7b02e941104f1b2174e9584af3c5872171f9f860d6861ebfb7055f0ec120d3",
+      "retainedLinuxArtifact": {
+        "componentManifestSHA256": "370d38a6f7e11eadb489f9594e6e92d4bbcc7892870da6d2413af86abd9773c7",
+        "compilerFilesSHA256": "bea6851a06822bb65a94a5bb8fdc486ddb831d4a17ffa8994ffa2561c230de89",
+        "packageFilesSHA256": "7c7216bf8289f8a586485d3911923502c2a9383643e72e43abb1b3b1badff23e"
+      }
+    },
+    {
+      "component": "documents",
+      "platform": "linux",
+      "arch": "arm64",
+      "runtimeCodeSHA256": "41b8b2b299d50909928dea01a7b6c1b06dde4f5131334fd7d1929c2e4ca5e136",
+      "executionSHA256": "fdf7855b2feb424ef4ebafe9ff298fd680af936bdb0d90a92d9ffd5a50154ee2",
+      "qualificationSHA256": "641d490cdce7cd3535895c8ed8f5d8d4d2e52b0adfb0c0dc3a83827fc3f00b03",
+      "retainedLinuxArtifact": {
+        "componentManifestSHA256": "24495bda93e4811ed2ce347c7e0b3ac3f576c1f908c30d44ca4a930b9fc2950b",
+        "compilerFilesSHA256": "983db521fc29bca8b9578b785a51c1983a4dcdc2e1a5a3b65fbd593f39cd2021",
+        "packageFilesSHA256": "9d4365df9589162f1bcdc788753525df9a6934e3b3637a02b1f08910076e5156"
+      }
+    }
+  ]
+}

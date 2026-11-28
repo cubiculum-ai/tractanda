@@ -1,5 +1,5 @@
 {
-  "originHash" : "5914870f558ac0059b4e1e02ab2df0c1691f3350fc0a5a414ab4666c70b9b559",
+  "originHash" : "755e90c537fa06763306ecc5f6dffa2a1f97702cc7bdbd35bcf3da08b5c2277e",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -211,9 +211,10 @@
     {
       "identity" : "vmlx-swift",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/osaurus-ai/vmlx-swift.git",
+      "location" : "https://github.com/cubiculum-ai/vmlx-swift.git",
       "state" : {
-        "revision" : "61a4b20d4ad01b10466e8fc94c50402a9f994430"
+        "branch" : "shared",
+        "revision" : "3cb62aea3354c50f265ace90d467de29440324eb"
       }
     },
     {

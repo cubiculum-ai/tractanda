@@ -11,12 +11,17 @@ import os
 from pathlib import Path
 import signal
 import stat
+import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('linux_producer', ROOT / 'scripts/produce-linux-payload.py')
 P = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(P)
 B = P.B
+_runtime_spec = importlib.util.spec_from_file_location('selected_vmlx_source', ROOT / 'scripts/vmlx-source.py')
+V = importlib.util.module_from_spec(_runtime_spec)
+_runtime_spec.loader.exec_module(V)
 ROLES = {'documents': ('TractandaDocuments', 'tractanda-document-converter'),
          'embeddings': ('TractandaEmbeddings', 'TractandaEmbeddingsHost')}
 SOURCE_ROOTS = ('Packages/TractandaDocuments', 'Packages/TractandaEmbeddings', 'Packages/TractandaClient',
@@ -29,6 +34,16 @@ build_storage = P.build_storage
 
 def compile_child(*arguments, **keywords):
     return P.child(*arguments, storage_guard=build_storage, **keywords)
+
+
+def resolved_pins_match(actual, expected, mode):
+    if P.selected_consumer_pins(actual) != P.selected_consumer_pins(expected):
+        return False
+    if mode == 'local':
+        return True  # The local graph and recursive capture bind vmlx separately.
+    actual_runtime = [pin for pin in actual if pin['identity'] == 'vmlx-swift']
+    expected_runtime = [pin for pin in expected if pin['identity'] == 'vmlx-swift']
+    return len(expected_runtime) == 1 and actual_runtime == expected_runtime
 
 
 def compiled_artifact(bin_path_output, work, product, arch):
@@ -88,6 +103,9 @@ def main():
     parser.add_argument('--native-prefix', type=Path)
     parser.add_argument('--native-inputs', type=Path)
     parser.add_argument('--work', type=Path, required=True)
+    parser.add_argument('--runtime-source', choices=('local', 'public', 'upstream'), default='local')
+    parser.add_argument('--runtime-snapshot', type=Path,
+                        help='Exact recursive archive made under the canonical shared lock (local mode).')
     parser.add_argument('--max-work-bytes', type=int, required=True)
     args = parser.parse_args()
     baseline = B.native_baseline(args.arch, args.build_os)
@@ -104,16 +122,31 @@ def main():
         (work / name).mkdir(mode=0o700)
     build_flags = build_arguments('swift', [], args.arch, ROLES[args.component][1], args.build_os)
     P.merge_files(ROOT, work / 'source', original, args.max_work_bytes)
-    execution_source = P.execution_source(work / 'source', args.component, compiled_files=original)
     P.write_json(work / 'source-inputs.json', {'status': 'COMPILE_ONLY_UNADMITTED', 'files': original,
                  'component': args.component, 'arch': args.arch, 'toolchain': tools, 'baseline': baseline,
-                 'executionSource': execution_source,
                  'buildFlags': build_flags, 'buildTimeoutSeconds': args.build_timeout_seconds})
     package_name, product = ROLES[args.component]
     package = work / 'source/Packages' / package_name
     expected_pins = B.read_json(package / 'Package.resolved')['pins']
+    if args.runtime_source == 'local':
+        V.prepare_local_lock(package)
     P.write_json(package / '.swiftpm/configuration/mirrors.json', P.mirrored_pins(package, args.mirrors))
     environment = P.controlled_environment(work, swift.parent)
+    environment['TRACTANDA_VMLX_SOURCE'] = args.runtime_source
+    snapshot_source = None
+    if args.runtime_source == 'local':
+        if args.runtime_snapshot is None:
+            raise ValueError('Local Linux build requires snapshot-vmlx-source.py recursive capture.')
+        snapshot_source = V.load_snapshot(args.runtime_snapshot)
+        snapshot_copy = work / 'scratch/runtime-snapshot'
+        import shutil
+        shutil.copytree(args.runtime_snapshot, snapshot_copy, symlinks=True)
+        if V.load_snapshot(snapshot_copy) != snapshot_source:
+            raise ValueError('Recursive runtime snapshot changed during transfer.')
+        environment['TRACTANDA_VMLX_PATH'] = str(snapshot_copy / 'vmlx-swift')
+        environment['TRACTANDA_VMLX_SNAPSHOT'] = '1'
+    elif args.runtime_snapshot is not None:
+        raise ValueError('URL mode cannot silently consume a local runtime snapshot.')
     if args.git_config.is_symlink() or not args.git_config.is_file():
         raise ValueError('Use the frozen isolated file-only submodule Git configuration.')
     environment['GIT_CONFIG_GLOBAL'] = str(args.git_config.resolve())
@@ -130,24 +163,34 @@ def main():
         environment['TRACTANDA_DOCLING_NATIVE_PREFIX'] = str(args.native_prefix)
     common = ['--package-path', package, '--scratch-path', work / 'scratch', '--cache-path', work / 'cache',
               '--config-path', work / 'config', '--security-path', work / 'security', '--disable-sandbox']
-    # Original upstream Linux metadata prunes MLXVLM. Resolve the unchanged
-    # locked graph without that pruning, then patch only the isolated checkout.
+    # Resolve the ordinary selected URL graph; the lockfile is never invented
+    # or relabelled. A different source needs its own reviewed resolved graph.
     environment['VMLX_LINUX_PROFILE'] = '0'
-    compile_child([swift, 'package', *common, '--force-resolved-versions', '--skip-update', 'resolve'],
+    resolution = [] if args.runtime_source == 'local' else ['--force-resolved-versions']
+    compile_child([swift, 'package', *common, *resolution, '--skip-update', 'resolve'],
             work, environment, args.max_work_bytes, timeout=args.build_timeout_seconds)
-    if B.read_json(package / 'Package.resolved')['pins'] != expected_pins:
+    actual_pins = B.read_json(package / 'Package.resolved')['pins']
+    if not resolved_pins_match(actual_pins, expected_pins, args.runtime_source):
         raise ValueError('SwiftPM changed a selected source revision/version.')
-    patch_root = work / 'source/Packages/TractandaDocuments/RuntimePatches'
-    spec = importlib.util.spec_from_file_location('isolated_linux_runtime_patch', patch_root / 'apply.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    old_environment = dict(os.environ)
-    try:
-        os.environ.clear(); os.environ.update(environment)
-        patch_receipt = module.apply(work / 'scratch/checkouts/vmlx-swift')
-    finally:
-        os.environ.clear(); os.environ.update(old_environment)
-    P.write_json(work / 'runtime-patch.json', patch_receipt)
+    runtime_checkout = work / 'scratch/checkouts/vmlx-swift'
+    runtime_source = (snapshot_source['runtimeSource'] if snapshot_source else
+                      V.capture(runtime_checkout, args.runtime_source, package / 'Package.resolved'))
+    selected_checkout = snapshot_copy / 'vmlx-swift' if snapshot_source else runtime_checkout
+    graph = json.loads(compile_child([swift, 'package', *common, 'show-dependencies', '--format', 'json'],
+                       work, environment, args.max_work_bytes, timeout=args.build_timeout_seconds, capture=True))
+    selected_graph = V.verify_dependency_graph(graph, selected_checkout)
+    P.write_json(work / 'dependency-graph.json', graph)
+    expected_pins = B.read_json(package / 'Package.resolved')['pins']
+    V.stamp(package, runtime_source)
+    P.write_json(work / 'runtime-source.json', runtime_source)
+    execution_source = P.execution_source(work / 'source', args.component, compiled_files=original,
+                                          runtime_source=runtime_source)
+    source_inputs = B.read_json(work / 'source-inputs.json')
+    consumer_resolved = {'sha256': B.digest(package / 'Package.resolved'),
+                         'lock': B.read_json(package / 'Package.resolved')}
+    source_inputs.update(runtimeSource=runtime_source, executionSource=execution_source,
+                         consumerResolved=consumer_resolved)
+    P.write_json(work / 'source-inputs.json', source_inputs)
     environment['VMLX_LINUX_PROFILE'] = '1'
     command = build_arguments(swift, common, args.arch, product, args.build_os)
     compile_child(command, work, environment, args.max_work_bytes, timeout=args.build_timeout_seconds)
@@ -160,14 +203,22 @@ def main():
         raise ValueError('Compiler, native baseline or original source changed during compilation.')
     if B.read_json(package / 'Package.resolved')['pins'] != expected_pins:
         raise ValueError('Selected dependency graph changed during compilation.')
-    if P.execution_source(work / 'source', args.component, compiled_files=original) != execution_source:
+    if B.digest(package / 'Package.resolved') != consumer_resolved['sha256']:
+        raise ValueError('Concrete selected dependency lock changed during compilation.')
+    if P.execution_source(work / 'source', args.component, compiled_files=original,
+                          runtime_source=runtime_source) != execution_source:
         raise ValueError('Frozen helper execution source changed during compilation.')
+    observed = (V.load_snapshot(snapshot_copy)['runtimeSource'] if snapshot_source else
+                V.capture(runtime_checkout, args.runtime_source, package / 'Package.resolved'))
+    if observed != runtime_source:
+        raise ValueError('Selected runtime changed during compilation.')
     P.write_json(work / 'result.json', {'status': 'NATIVE_HELPER_COMPILED_NOT_RUNTIME_ADMITTED_NOT_MODEL_EXECUTED',
                  'component': args.component, 'arch': args.arch, 'toolchain': tools, 'baseline': baseline,
                  'sourceInputsSHA256': B.digest(work / 'source-inputs.json'), 'buildFlags': build_flags,
-                 'executionSource': execution_source,
+                 'executionSource': execution_source, 'consumerResolved': consumer_resolved,
+                 'selectedDependencyGraph': selected_graph,
                  'artifact': {'path': str(artifact), 'sha256': B.digest(artifact), 'size': artifact.stat().st_size},
-                 'runtimePatch': patch_receipt, 'registryUpdated': False, 'documentIdentityAdmitted': False})
+                 'runtimeSource': runtime_source, 'registryUpdated': False, 'documentIdentityAdmitted': False})
     print(json.dumps({'component': args.component, 'result': str(work / 'result.json'), 'runtimeAdmitted': False}))
 
 

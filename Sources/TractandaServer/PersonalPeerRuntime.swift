@@ -1,6 +1,7 @@
 import Foundation
 import NIOCore
 import NIOPosix
+import TractandaClient
 import TractandaCore
 import TractandaPeerTransport
 
@@ -63,7 +64,7 @@ actor PersonalPeerRuntime {
     private(set) var enrollmentErrorCode: String?
     private let configuration: PeerRuntimeConfiguration
     private let configurationPath: String
-    private let coordinator: ServiceCoordinator
+    let coordinator: ServiceCoordinator
     private let group: MultiThreadedEventLoopGroup
     private let resolver: PeerNameResolver
     private let limits: PersonalPeerLimits
@@ -136,7 +137,8 @@ actor PersonalPeerRuntime {
             },
             enrollmentHandle: { [self] binding, purpose, request in
                 try await handleEnrollment(binding, purpose: purpose, request: request)
-            }, transportValidate: { [self] binding in try await validateTransport(binding) })
+            }, transportValidate: { [self] binding in try await validateTransport(binding) },
+            protocolAllowed: { [self] _, generation, _ in try await requireFeatureProtocol(generation) })
     }
     private func validateTransport(_ binding: PeerExchangeBinding) async throws {
         do { try await coordinator.personalPeerValidate(binding, controlOnly: true) } catch {
@@ -630,6 +632,11 @@ actor PersonalPeerRuntime {
                     [String: Bool].self,
                     await connection.request(.init("personal.sync.ready")).get())
                 if remoteReadiness["ready"] == true {
+                    // A pending enrollment is allowed control traffic before either
+                    // side may ask it for member feature state or ordinary inventory.
+                    if try await connection.peerProtocol().get() == .rolling {
+                        try await reconcileFeatures(connection, binding: binding)
+                    }
                     result = .success(
                         try await PersonalSyncDriver.pull(
                             connection: connection, coordinator: coordinator, binding: binding,
@@ -771,6 +778,41 @@ actor PersonalPeerRuntime {
         retiringEnrollment = [:]
         try? await resolver.close()
     }
+    func observedFeatureProtocol(_ replicaID: String, membership: String) async throws
+        -> PersonalPeerProtocol?
+    {
+        guard let session = sessions[replicaID + "|" + membership], !session.controlOnly,
+            session.connection.isActive
+        else { return nil }
+        return try await session.connection.peerProtocol().get()
+    }
+
+    /// A connection carries one outstanding request. Let an existing finite pull finish
+    /// before using that connection for an administrator's feature operation.
+    func featureControlRequest(_ replicaID: String, membership: String, _ request: PeerExchangeRequest)
+        async throws -> Data
+    {
+        let key = replicaID + "|" + membership
+        guard !controlPending.contains(key) else {
+            throw TractandaError("serviceBusy", "Another cluster operation is using this peer.")
+        }
+        controlPending.insert(key)
+        defer { controlPending.remove(key) }
+        guard let session = sessions[key], !session.controlOnly, session.connection.isActive else {
+            throw TractandaError("membersOffline", "Required member \(replicaID) is offline.")
+        }
+        guard try await session.connection.peerProtocol().get() == .rolling else {
+            throw TractandaError(
+                "incompatiblePeer", "Member \(replicaID) needs a feature-aware installation.")
+        }
+        try await waitForPull(peer: key)
+        guard sessions[key]?.id == session.id, session.connection.isActive else {
+            throw TractandaError(
+                "membersOffline", "Member \(replicaID) disconnected during the feature check.")
+        }
+        return try await session.connection.request(request).get()
+    }
+
     private func waitForPull(peer: String) async throws {
         guard let session = sessions[peer], session.job != nil else { return }
         let waiterID = UUID()
@@ -1126,11 +1168,25 @@ actor PersonalPeerRuntime {
         )
     }
 
-    func admin(_ request: PeerExchangeRequest, forUID uid: UInt32) async throws -> Data {
+    func admin(_ request: PeerExchangeRequest, forUID uid: UInt32, budget: JMAPReplyBudget? = nil)
+        async throws -> Data
+    {
         // Authorize the actual Unix caller before asking peers or disclosing mesh state.
         let identity = try JSON.decode(
             PersonalSyncIdentity.self,
             await coordinator.personalPeerLocalRequest(.init("identity"), forUID: uid))
+        if request.operation == "features.status" {
+            guard request.fields.isEmpty else {
+                throw TractandaError("invalidArguments", "Feature status takes no fields.")
+            }
+            return try await featureReport(identity)
+        }
+        if request.operation == "features.enable" {
+            guard request.fields.count == 1, case .text(let feature) = request.fields["feature"] else {
+                throw TractandaError("invalidArguments", "Select one feature to enable.")
+            }
+            return try await enableClusterFeature(feature, identity: identity, uid: uid, budget: budget)
+        }
         if request.operation == "sync.status" {
             guard request.fields.isEmpty else {
                 throw TractandaError("invalidArguments", "Sync status takes no fields.")

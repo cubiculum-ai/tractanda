@@ -100,7 +100,10 @@ struct SetupServiceBackend {
     }
 
     private func successful(_ arguments: [String]) throws {
-        let result = try run(arguments)
+        try requireSuccess(run(arguments))
+    }
+
+    private func requireSuccess(_ result: ProcessResult) throws {
         guard result.status == 0 else {
             throw SetupError("System service command failed: " + result.output.prefix(4096))
         }
@@ -225,7 +228,10 @@ struct SetupServiceBackend {
         try before.requireOwned(fragment: definitionURL(instance, role: role))
         do {
             if enableAtBoot { try successful(["enable", name(instance, role: role)]) }
-            try successful(["start", name(instance, role: role)])
+            // Wait for the systemd job, including its package runtime guard, before checking ownership.
+            try requireSuccess(
+                runner.runStartup(
+                    "/usr/bin/systemctl", ["start", name(instance, role: role)], environment: [:]))
             let after = try systemdState(instance, role: role)
             try after.requireOwned(fragment: definitionURL(instance, role: role))
             guard after.running, after.unitFileState == (enableAtBoot ? "enabled" : "disabled") else {
@@ -386,7 +392,8 @@ struct SetupServiceBackend {
             "After=network.target", "", "[Service]", "Type=exec", "User=" + service, "UMask=0077",
             "ExecStart="
                 + (try arguments.map { try Self.quoted($0, executableArgument: true) }.joined(separator: " ")),
-            "Restart=on-failure", "RestartSec=5s", "TimeoutStopSec=45s", "KillMode=control-group",
+            "Restart=on-failure", "RestartSec=5s", "TimeoutStartSec=infinity", "TimeoutStopSec=45s",
+            "KillMode=control-group",
             "ExecStartPre=+"
                 + (try Self.quoted(
                     roots.software.appendingPathComponent("current/bin/tractanda-setup").path,

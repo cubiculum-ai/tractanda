@@ -5,6 +5,8 @@ package struct PersonalEnrollmentSourceSnapshot: Sendable {
     package let admission: PersonalEnrollmentAdmission
     package let issuer: PersonalEnrollmentIssuerStatus?
     package let job: PersonalEnrollmentSourceJob?
+    /// nil means an active/pending feature has not yet obtained its transferable decision.
+    package let featureDecisions: [PersonalFeatureDecision]?
 }
 
 extension ItemStore {
@@ -15,7 +17,8 @@ extension ItemStore {
         return try .init(
             identity: authorization.identity, admission: personalEnrollmentAdmission(forUID: uid),
             issuer: PersonalEnrollmentRegistry(root: root, ownerUID: ownerUID).runtimeStatus(),
-            job: PersonalEnrollmentJobRegistry(root: root).job())
+            job: PersonalEnrollmentJobRegistry(root: root).job(),
+            featureDecisions: personalFeatureEnrollmentDecisions(authorization.identity))
     }
     package func personalEnrollmentIssue(
         forUID uid: UInt32, endpoints: [PeerRuntimeConfiguration.Endpoint], now: Int64,

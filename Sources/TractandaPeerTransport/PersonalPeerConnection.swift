@@ -10,11 +10,43 @@ import TractandaPeerTLS
 #endif
 
 /// Personal wire operations are deliberately disjoint from the historical authority gateway.
+package enum PersonalPeerProtocol: Sendable, Equatable {
+    case rolling
+    case legacyBaseline
+    case legacyDocTags
+
+    func capability(for purpose: PersonalEnrollmentTransportPurpose) -> String {
+        switch (self, purpose == .memberControl) {
+        case (.rolling, true): "tractanda.personal-sync.v5"
+        case (.rolling, false): "tractanda.personal-enrollment.v3"
+        case (.legacyBaseline, true): "tractanda.personal-sync.v3"
+        case (.legacyBaseline, false): "tractanda.personal-enrollment.v1"
+        case (.legacyDocTags, true): PersonalPeerJMAP.helloCapability
+        case (.legacyDocTags, false): PersonalEnrollmentJMAP.helloCapability
+        }
+    }
+}
+
+extension PersonalEnrollmentTransportPurpose {
+    init(_ tlsPurpose: PeerTLSProfile.Purpose) {
+        switch tlsPurpose {
+        case .peer: self = .memberControl
+        case .enrollmentInvitation: self = .invitation
+        case .enrollmentContinuation: self = .continuation
+        }
+    }
+}
+
 package struct PersonalPeerOperations: Sendable {
     package let validate: @Sendable (PeerExchangeBinding) async throws -> Void
     package let handle: @Sendable (PeerExchangeBinding, PeerExchangeRequest) async throws -> Data
     package let beforeReady: @Sendable (PeerExchangeBinding) async throws -> Void
     package let transportValidate: (@Sendable (PeerExchangeBinding) async throws -> Void)?
+    package let protocolAllowed:
+        (
+            @Sendable (PeerExchangeBinding, PersonalPeerProtocol, PersonalEnrollmentTransportPurpose)
+                async throws -> Void
+        )?
     package let enrollmentValidate:
         (@Sendable (PeerExchangeBinding, PersonalEnrollmentTransportPurpose) async throws -> Void)?
     package let enrollmentHandle:
@@ -33,7 +65,11 @@ package struct PersonalPeerOperations: Sendable {
             @Sendable (PeerExchangeBinding, PersonalEnrollmentTransportPurpose, PeerExchangeRequest)
                 async throws -> Data
         )? = nil,
-        transportValidate: (@Sendable (PeerExchangeBinding) async throws -> Void)? = nil
+        transportValidate: (@Sendable (PeerExchangeBinding) async throws -> Void)? = nil,
+        protocolAllowed: (
+            @Sendable (PeerExchangeBinding, PersonalPeerProtocol, PersonalEnrollmentTransportPurpose)
+                async throws -> Void
+        )? = nil
     ) {
         self.validate = validate
         self.handle = handle
@@ -41,7 +77,23 @@ package struct PersonalPeerOperations: Sendable {
         self.enrollmentValidate = enrollmentValidate
         self.enrollmentHandle = enrollmentHandle
         self.transportValidate = transportValidate
+        self.protocolAllowed = protocolAllowed
     }
+    func supportedProtocols(for purpose: PersonalEnrollmentTransportPurpose) -> [PersonalPeerProtocol] {
+        guard protocolAllowed != nil else { return [.legacyDocTags] }
+        return purpose == .memberControl
+            ? [.rolling, .legacyBaseline, .legacyDocTags] : [.rolling, .legacyBaseline]
+    }
+    func permitsMembershipControl(_ generation: PersonalPeerProtocol) -> Bool {
+        // The .22 transport can read/write DocTags but cannot carry inherited decisions.
+        protocolAllowed == nil || generation != .legacyDocTags
+    }
+}
+
+/// Only an authenticated initiator that actually offered a hello can try a different generation.
+enum PersonalPeerNegotiationError: Error {
+    case helloDeclined
+    case localPolicy(TractandaError)
 }
 
 package struct PersonalPeerLimits: Sendable {
@@ -93,7 +145,7 @@ package final class PersonalPeerConnection: Sendable {
     }
     package static func install(
         on channel: any Channel, pairing: PeerPairing, operations: PersonalPeerOperations,
-        limits: PersonalPeerLimits = .init()
+        limits: PersonalPeerLimits = .init(), offering offered: PersonalPeerProtocol? = nil
     ) -> EventLoopFuture<PersonalPeerConnection> {
         do { try limits.validate() } catch { return channel.eventLoop.makeFailedFuture(error) }
         return configureKeepalive(on: channel).flatMap {
@@ -102,7 +154,7 @@ package final class PersonalPeerConnection: Sendable {
             channel.eventLoop.submit {
                 let handler = PersonalPeerHandler(
                     pairings: [pairing.tls.profile.pairingID: pairing], operations: operations,
-                    limits: limits, loop: channel.eventLoop)
+                    limits: limits, loop: channel.eventLoop, offered: offered)
                 try channel.pipeline.syncOperations.addHandler(handler)
                 return PersonalPeerConnection(channel: channel, handler: handler)
             }
@@ -170,6 +222,15 @@ package final class PersonalPeerConnection: Sendable {
             }
         }
     }
+    package func peerProtocol() -> EventLoopFuture<PersonalPeerProtocol> {
+        let handler = handler
+        return ready.flatMapThrowing { _ in
+            guard let negotiated = handler.value.negotiated else {
+                throw TractandaError("incompatiblePeer", "Personal peer protocol is unavailable.")
+            }
+            return negotiated
+        }
+    }
     /// Withdraw this authenticated context without discarding an already accepted reply.
     /// A real disconnect or explicit close still cancels immediately.
     package func closeAfterReplyFlush() -> EventLoopFuture<Void> {
@@ -180,7 +241,7 @@ package final class PersonalPeerConnection: Sendable {
     package func close() -> EventLoopFuture<Void> { channel.close() }
 }
 
-private struct PersonalPeerHello: Codable, Equatable {
+struct PersonalPeerHello: Codable, Equatable {
     let capability: String
     let storeID: String
     let senderReplicaID: String
@@ -189,16 +250,34 @@ private struct PersonalPeerHello: Codable, Equatable {
     let configurationDigest: String
     init(
         _ binding: PeerExchangeBinding, purpose: PersonalEnrollmentTransportPurpose = .memberControl,
+        generation: PersonalPeerProtocol = .legacyDocTags,
         remote: Bool = false
     ) {
-        capability =
-            purpose == .memberControl
-            ? PersonalPeerJMAP.helloCapability : PersonalEnrollmentJMAP.helloCapability
+        capability = generation.capability(for: purpose)
         storeID = binding.storeID
         senderReplicaID = remote ? binding.remoteReplicaID : binding.localReplicaID
         receiverReplicaID = remote ? binding.localReplicaID : binding.remoteReplicaID
         pairingID = binding.pairingID
         configurationDigest = binding.configurationDigest
+    }
+
+    static func accepts(
+        _ data: Data, binding: PeerExchangeBinding, purpose: PersonalEnrollmentTransportPurpose
+    )
+        throws -> Bool
+    {
+        try generation(data, binding: binding, purpose: purpose, permitted: [.legacyDocTags]) != nil
+    }
+    static func generation(
+        _ data: Data, binding: PeerExchangeBinding, purpose: PersonalEnrollmentTransportPurpose,
+        permitted: [PersonalPeerProtocol]
+    ) throws -> PersonalPeerProtocol? {
+        guard data.count <= 4096 else { return nil }
+        let decoded = try JSON.decode(Self.self, data)
+        guard try JSON.encode(decoded) == data else { return nil }
+        return permitted.first { generation in
+            decoded == Self(binding, purpose: purpose, generation: generation, remote: true)
+        }
     }
 }
 
@@ -215,6 +294,8 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
     private let pairings: [String: PeerPairing]
     private let operations: PersonalPeerOperations
     private let limits: PersonalPeerLimits
+    private let offered: PersonalPeerProtocol?
+    private(set) var negotiated: PersonalPeerProtocol?
     private var context: ChannelHandlerContext?
     private var input: ByteBuffer?
     private var binding: PeerExchangeBinding?
@@ -239,11 +320,12 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
 
     init(
         pairings: [String: PeerPairing], operations: PersonalPeerOperations,
-        limits: PersonalPeerLimits, loop: any EventLoop
+        limits: PersonalPeerLimits, loop: any EventLoop, offered: PersonalPeerProtocol? = nil
     ) {
         self.pairings = pairings
         self.operations = operations
         self.limits = limits
+        self.offered = offered
         ready = loop.makePromise()
     }
     func handlerAdded(context: ChannelHandlerContext) {
@@ -268,12 +350,7 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
         }
         do {
             let binding = try pairing.resolve(session, expectedPurpose: pairing.tls.profile.purpose)
-            let purpose: PersonalEnrollmentTransportPurpose
-            switch pairing.tls.profile.purpose {
-            case .peer: purpose = .memberControl
-            case .enrollmentInvitation: purpose = .invitation
-            case .enrollmentContinuation: purpose = .continuation
-            }
+            let purpose = PersonalEnrollmentTransportPurpose(pairing.tls.profile.purpose)
             if purpose != .memberControl {
                 guard operations.enrollmentValidate != nil, operations.enrollmentHandle != nil else {
                     throw TractandaError("untrustedPeer", "Private enrollment handlers are unavailable.")
@@ -284,6 +361,12 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
             let operations = operations
             let bound = NIOLoopBound(self, eventLoop: context.eventLoop)
             let loop = context.eventLoop
+            let offered = offer
+            guard !binding.localIsInitiator || operations.supportedProtocols(for: purpose).contains(offered)
+            else {
+                throw TractandaError(
+                    "incompatiblePeer", "Personal protocol is unavailable for this TLS purpose.")
+            }
             attachTask = Task {
                 let result: Result<Void, Error>
                 do {
@@ -291,6 +374,13 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
                         try await (operations.transportValidate ?? operations.validate)(binding)
                     } else {
                         try await operations.enrollmentValidate!(binding, purpose)
+                    }
+                    if binding.localIsInitiator {
+                        do { try await operations.protocolAllowed?(binding, offered, purpose) } catch let
+                            error as TractandaError where error.code == "incompatiblePeer"
+                        {
+                            throw PersonalPeerNegotiationError.localPolicy(error)
+                        }
                     }
                     try Task.checkCancellation()
                     result = .success(())
@@ -304,7 +394,7 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
                         owner.authenticated = true
                         // Initiators always send first. A responder sends its existing hello
                         // only after validated remote hello and runtime channel reservation.
-                        if binding.localIsInitiator { try owner.sendHello(binding) }
+                        if binding.localIsInitiator { try owner.sendHello(binding, generation: offered) }
                         try owner.finishHello()
                     } catch { owner.fail(error) }
                 }
@@ -359,25 +449,28 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
             }
         } catch { fail(error) }
     }
-    private func sendHello(_ binding: PeerExchangeBinding) throws {
+    private func sendHello(_ binding: PeerExchangeBinding, generation: PersonalPeerProtocol) throws {
         try write(
             .init(
                 version: PersonalPeerJMAP.wireVersion, requestID: 0, kind: .declaration,
-                body: JSON.encode(PersonalPeerHello(binding, purpose: purpose))))
+                body: JSON.encode(PersonalPeerHello(binding, purpose: purpose, generation: generation))))
         helloSent = true
+    }
+    private var offer: PersonalPeerProtocol {
+        offered ?? operations.supportedProtocols(for: purpose)[0]
     }
     private func finishHello() throws {
         guard authenticated, let binding, let remoteHello, !established else { return }
-        guard remoteHello.count <= 4096,
-            try JSON.decode(PersonalPeerHello.self, remoteHello)
-                == PersonalPeerHello(binding, purpose: purpose, remote: true),
-            try JSON.encode(JSON.decode(PersonalPeerHello.self, remoteHello)) == remoteHello
+        let permitted = binding.localIsInitiator ? [offer] : operations.supportedProtocols(for: purpose)
+        guard
+            let generation = try PersonalPeerHello.generation(
+                remoteHello, binding: binding, purpose: purpose, permitted: permitted)
         else {
             throw TractandaError("incompatiblePeer", "Personal capability or authenticated identity differs.")
         }
         if binding.localIsInitiator {
             guard helloSent else { return }
-            establish(binding)
+            establish(binding, generation: generation)
         } else if readinessTask == nil, !helloSent, let context {
             let operations = operations
             let purpose = purpose
@@ -386,6 +479,7 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
             readinessTask = Task {
                 let result: Result<Void, Error>
                 do {
+                    try await operations.protocolAllowed?(binding, generation, purpose)
                     if purpose == .memberControl {
                         try await operations.beforeReady(binding)
                     } else {
@@ -400,14 +494,15 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
                     guard !owner.failed else { return }
                     do {
                         try result.get()
-                        try owner.sendHello(binding)
-                        owner.establish(binding)
+                        try owner.sendHello(binding, generation: generation)
+                        owner.establish(binding, generation: generation)
                     } catch { owner.fail(error) }
                 }
             }
         }
     }
-    private func establish(_ binding: PeerExchangeBinding) {
+    private func establish(_ binding: PeerExchangeBinding, generation: PersonalPeerProtocol) {
+        negotiated = generation
         established = true
         handshakeTimer?.cancel()
         handshakeTimer = nil
@@ -430,7 +525,7 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
             // cannot extend the drain, acquire authority or preempt a committed reply.
             guard !retiring else { return }
             guard inboundID < UInt64.max, frame.requestID == inboundID + 1, inboundTask == nil, let binding,
-                let context
+                let context, let negotiated
             else {
                 throw TractandaError(
                     "invalidPeerFrame", "Personal request is out of order or already active.")
@@ -440,6 +535,7 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
             let enrollmentRequest =
                 purpose != .memberControl || PersonalEnrollmentJMAP.usesEnrollmentCapability(frame.body)
             let operations = operations
+            let permitsMembershipControl = operations.permitsMembershipControl(negotiated)
             let bound = NIOLoopBound(self, eventLoop: context.eventLoop)
             let loop = context.eventLoop
             inboundTimer = timer(context)
@@ -448,24 +544,42 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
                 do {
                     let response: PersonalPeerJMAP.Reply
                     if enrollmentRequest {
+                        guard permitsMembershipControl else {
+                            throw TractandaError(
+                                "unsupportedPeerOperation", "Enrollment requires a compatible peer.")
+                        }
                         // Actual TLS purpose selects the allowlist. JSON can request a surface,
                         // but can never change this host-selected authentication binding.
                         let validator:
                             @Sendable (PeerExchangeBinding, PersonalEnrollmentTransportPurpose) async throws
                                 -> Void
                         if let configured = operations.enrollmentValidate {
-                            validator = configured
+                            validator = { binding, purpose in
+                                try await configured(binding, purpose)
+                                try await operations.protocolAllowed?(binding, negotiated, purpose)
+                            }
                         } else {
-                            validator = { binding, _ in try await operations.validate(binding) }
+                            validator = { binding, purpose in
+                                try await operations.validate(binding)
+                                try await operations.protocolAllowed?(binding, negotiated, purpose)
+                            }
                         }
                         response = try await PersonalEnrollmentJMAP.execute(
                             frame.body, binding: binding, purpose: purpose,
-                            validate: validator, perform: operations.enrollmentHandle)
+                            validate: validator,
+                            validateProtocol: {
+                                try await operations.protocolAllowed?(binding, negotiated, purpose)
+                            }, perform: operations.enrollmentHandle)
                     } else {
                         response = try await PersonalPeerJMAP.execute(
                             frame.body, binding: binding,
                             maximumBodyBytes: PeerExchangeCodec.maximumPersonalBodyBytes(),
-                            validate: operations.validate, perform: operations.handle)
+                            featureControl: negotiated == .rolling,
+                            membershipControl: permitsMembershipControl,
+                            validate: { binding in
+                                try await operations.validate(binding)
+                                try await operations.protocolAllowed?(binding, negotiated, purpose)
+                            }, perform: operations.handle)
                     }
                     result = .success(response)
                 } catch { result = .failure(error) }
@@ -539,15 +653,33 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
         }
     }
     func request(_ request: PeerExchangeRequest) throws -> EventLoopFuture<Data> {
+        guard let validator = operations.protocolAllowed, let context, let binding, let negotiated
+        else { return try sendRequest(request) }
+        let purpose = purpose
+        let loop = context.eventLoop
+        let bound = NIOLoopBound(self, eventLoop: loop)
+        return loop.makeFutureWithTask {
+            try await validator(binding, negotiated, purpose)
+        }.flatMap {
+            do { return try bound.value.sendRequest(request) } catch {
+                return loop.makeFailedFuture(error)
+            }
+        }
+    }
+    private func sendRequest(_ request: PeerExchangeRequest) throws -> EventLoopFuture<Data> {
         guard established, !failed, !retiring, pending == nil, let context, let binding,
             request.operation.utf8.count <= 128,
-            outboundID < UInt64.max
+            outboundID < UInt64.max, let negotiated
         else {
             throw TractandaError(
                 "serviceBusy", "Personal session is unavailable or has an outstanding request.")
         }
         let body: Data
+        let permitsMembershipControl = operations.permitsMembershipControl(negotiated)
         if request.operation.hasPrefix("enrollment.") {
+            guard permitsMembershipControl else {
+                throw TractandaError("unsupportedPeerOperation", "Enrollment requires a compatible peer.")
+            }
             body = try PersonalEnrollmentJMAP.request(request, binding: binding, purpose: purpose)
         } else {
             guard purpose == .memberControl else {
@@ -555,7 +687,8 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
                     "unsupportedPeerOperation", "This private pairing permits only enrollment operations.")
             }
             body = try PersonalPeerJMAP.request(
-                request, binding: binding, maximumBodyBytes: PeerExchangeCodec.maximumPersonalBodyBytes())
+                request, binding: binding, maximumBodyBytes: PeerExchangeCodec.maximumPersonalBodyBytes(),
+                featureControl: negotiated == .rolling, membershipControl: permitsMembershipControl)
         }
         outboundID += 1
         let promise = context.eventLoop.makePromise(of: Data.self)
@@ -604,10 +737,24 @@ private final class PersonalPeerHandler: ChannelDuplexHandler {
         if retiring, inboundTask == nil, pending == nil, replyFlushes == 0 { context?.close(promise: nil) }
     }
     func channelInactive(context: ChannelHandlerContext) {
-        fail(TractandaError("connectionClosed", "Personal peer disconnected."))
+        if authenticated, helloSent, !established, binding?.localIsInitiator == true, remoteHello == nil {
+            fail(PersonalPeerNegotiationError.helloDeclined)
+        } else {
+            fail(TractandaError("connectionClosed", "Personal peer disconnected."))
+        }
         context.fireChannelInactive()
     }
-    func errorCaught(context: ChannelHandlerContext, error: any Error) { fail(error) }
+    func errorCaught(context: ChannelHandlerContext, error: any Error) {
+        // The TLS link gate also reports an unclean remote close as handshakeRejected.
+        // Authentication is already complete here, and no remote declaration was accepted.
+        if authenticated, helloSent, !established, binding?.localIsInitiator == true, remoteHello == nil,
+            case PeerTLSError.handshakeRejected = error
+        {
+            fail(PersonalPeerNegotiationError.helloDeclined)
+        } else {
+            fail(error)
+        }
+    }
     private func fail(_ error: any Error) {
         guard !failed else { return }
         failed = true

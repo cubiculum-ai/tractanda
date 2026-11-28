@@ -64,7 +64,8 @@ final class PeerDocumentTransferTests: XCTestCase {
     }
     private func tree(
         opaquePage: Data? = nil, source suppliedSource: AttachmentDocumentSource? = nil,
-        preservedWhitespace: Bool = false, identity: DocumentConverterIdentity = .init()
+        preservedWhitespace: Bool = false, identity: DocumentConverterIdentity = .init(),
+        firstPageDocTags: String? = nil
     ) throws
         -> Tree
     {
@@ -85,6 +86,19 @@ final class PeerDocumentTransferTests: XCTestCase {
                     DocumentStoredPage(
                         pageNumber: Int64(number), sourceSHA256: source.sha256,
                         status: number == 1 ? "failed" : "timeout", failureCode: "fixture"))
+            if number == 1, let raw = firstPageDocTags {
+                let geometry = try DocumentPageGeometry(
+                    sourceWidth: 640, sourceHeight: 320,
+                    sourceUnit: source.mediaType == "application/pdf" ? "pdfPoint" : "pixel",
+                    displayWidth: 640,
+                    displayHeight: 320, canvasWidth: 2048, canvasHeight: 1024,
+                    contentLeft: 0, contentTop: 0, contentWidth: 2048, contentHeight: 1024)
+                let output = try AttachmentDocumentPage(
+                    pageNumber: number, geometry: geometry, rasterSHA256: String(repeating: "b", count: 64),
+                    parsed: DoclingDocTagsParser.parse(raw), generatedTokens: 54, stopReason: "stop")
+                page = try JSON.encode(
+                    DocumentStoredPage(pageNumber: Int64(number), sourceSHA256: source.sha256, page: output))
+            }
             if preservedWhitespace { page.append(Data(" \n\t".utf8)) }
             let descriptor = PeerPackage.Object(
                 kind: .document, id: content, length: page.count, sha256: hash(page),
@@ -113,7 +127,8 @@ final class PeerDocumentTransferTests: XCTestCase {
         let rootObject = PeerPackage.Object(
             kind: .document, id: content, length: root.count, sha256: hash(root),
             part: .init(role: .node, level: 1, ordinal: 0))
-        let coverage = try DocumentCoverage(converted: 0, timedOut: 1, failed: 1)
+        let coverage = try DocumentCoverage(
+            converted: firstPageDocTags == nil ? 0 : 1, timedOut: 1, failed: firstPageDocTags == nil ? 1 : 0)
         let total = pages.reduce(Int64(0)) { $0 + Int64($1.1.count) }
         var raw = try JSON.encode(
             DocumentManifest(
@@ -449,6 +464,77 @@ final class PeerDocumentTransferTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: canonical.appendingPathComponent("manifest.json")), tree.raw)
         XCTAssertGreaterThanOrEqual(f.quota.usedBytes, tree.reference.totalEncodedBytes)
     }
+    func testBoundedPeerCodePagePersistsCompatibilityFenceAcrossSteps() throws {
+        let f = try fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let raw =
+            "<doctag><code><loc_0><loc_0><loc_500><loc_500><_SQL_>first\n\nANCHORRIGHT 29\n</code>\n</doctag>"
+        let expectedText = "first\n\nANCHORRIGHT 29\n"
+        let tree = try tree(firstPageDocTags: raw)
+        let package = try id()
+        try sendTree(tree, package: package, fixture: f)
+        let document = try document(tree)
+        let index = try verificationIndex(f)
+        let verifier = try PeerDocumentVerification(contents: f.contents, originals: f.originals)
+        let scope = "test:" + package
+        var sawPersistedFlag = false
+        for _ in 0..<100 where !sawPersistedFlag {
+            _ = try verifier.step(
+                scope: scope, document: document,
+                source: .incoming(packageID: package, transfer: f.transfer),
+                index: index, budget: .init(bytes: 128 * 1024, maximumSteps: 128), maximumUnits: 1)
+            if let bytes = try index.peerDocumentState(scope: scope, content: tree.manifest.id) {
+                let state = try PeerPackage.decode(PeerDocumentVerification.State.self, bytes)
+                sawPersistedFlag = state.requiresExtendedDocTags == true
+            }
+        }
+        XCTAssertTrue(sawPersistedFlag, "The page requirement must survive a bounded work step")
+        _ = try finishVerification(
+            verifier, index: index, document: document, package: package, transfer: f.transfer,
+            publish: true)
+        let page = try XCTUnwrap(f.contents.readPage(tree.reference, pageNumber: 1).page)
+        XCTAssertEqual(Data(page.parsed.rawDocTags.utf8), Data(raw.utf8))
+        XCTAssertEqual(Data(page.parsed.text.utf8), Data(expectedText.utf8))
+        let pagePart = try XCTUnwrap(tree.parts.first { $0.0.part?.role == .page && $0.0.part?.ordinal == 1 })
+        let pagePath =
+            try f.contents.directory(tree.reference.contentID) + XCTUnwrap(pagePart.0.part).relativePath
+        XCTAssertEqual(
+            try Data(contentsOf: pagePath.reduce(f.root) { $0.appendingPathComponent($1) }), pagePart.1)
+
+        let original = try AttachmentDescriptor(
+            attachmentID: document.attachmentID, filename: "fixture.pdf",
+            mediaType: document.source.mediaType,
+            byteCount: document.source.byteCount, sha256: document.source.sha256)
+        let revision = try Revision(fields: [
+            "itemID": .text(document.source.itemID), "revisionID": .text(id()), "classID": .text("Item"),
+            "schemaVersion": .integer(1), "createdAt": .date(Timestamp.now()),
+            "modifiedAt": .date(Timestamp.now()), "actor": .text("fixture"),
+            "operationID": .text("fixture"), "requestIdentity": .text("fixture"),
+            "attachments": .list([original.itemValue]), "attachmentDocument": .list([document.itemValue]),
+        ])
+        var exported = ""
+        _ = try PageCorpusEmitter.emit(
+            PageCorpusInput(storeID: id(), revision: revision),
+            provider: StoredPageCorpusProvider(contents: f.contents, incoming: nil)
+        ) { exported += $0.text }
+        XCTAssertEqual(Data(exported.utf8), Data(expectedText.utf8))
+
+        let requirement = try XCTUnwrap(CanonicalReaderRequirement.load(root: f.root, ownerUID: getuid()))
+        XCTAssertTrue(requirement.capabilities.contains(CanonicalFormatSupport.extendedDocTags))
+        let current = CanonicalFormatSupport.current
+        let prior = CanonicalFormatSupport(
+            readerLevel: current.readerLevel, writerLevel: current.writerLevel, read: current.read,
+            write: current.write,
+            capabilities: current.capabilities.filter { $0 != CanonicalFormatSupport.extendedDocTags },
+            writeCapabilities: current.writeCapabilities.filter {
+                $0 != CanonicalFormatSupport.extendedDocTags
+            })
+        XCTAssertThrowsError(try prior.require(requirement)) {
+            XCTAssertEqual(($0 as? TractandaError)?.code, "incompatibleCanonicalReader")
+        }
+        XCTAssertNoThrow(try current.require(requirement))
+    }
+
     func testVerificationRestartRetainsTransferredBytesAndUndersizedWindowIsActionable() throws {
         let f = try fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }

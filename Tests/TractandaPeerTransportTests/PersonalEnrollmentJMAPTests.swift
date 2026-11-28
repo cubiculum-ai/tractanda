@@ -484,9 +484,16 @@ final class PersonalEnrollmentJMAPTests: XCTestCase {
     func testPurposeTLSMemberSupportsEnrollmentAlongsideUnchangedOrdinaryWire() async throws {
         try await purposeSocket(.peer, expected: .memberControl)
     }
+    func testRollingPeerKeepsLegacyDocTagsMemberDataAndRefusesLegacyMembershipControl() async throws {
+        try await purposeSocket(.peer, expected: .memberControl, rollingServer: true)
+    }
+    func testRollingPeerRefusesLegacyDocTagsPrivateHellos() async throws {
+        try await purposeSocket(.enrollmentInvitation, expected: .invitation, rollingServer: true)
+        try await purposeSocket(.enrollmentContinuation, expected: .continuation, rollingServer: true)
+    }
     private func purposeSocket(
         _ tlsPurpose: PeerTLSProfile.Purpose,
-        expected: PersonalEnrollmentTransportPurpose
+        expected: PersonalEnrollmentTransportPurpose, rollingServer: Bool = false
     ) async throws {
         // Private Unix socket only; payloads are in memory, no stores or live listeners.
         let bound = try binding()
@@ -503,20 +510,31 @@ final class PersonalEnrollmentJMAPTests: XCTestCase {
             secret: .init(bytes: Array(repeating: 0x67, count: 32)))
         let normalCalls = Mutex(0)
         let enrollmentCalls = Mutex(0)
-        let operations = PersonalPeerOperations(
-            validate: { _ in
-                XCTAssertEqual(expected, .memberControl)
-            },
-            handle: { _, _ in
-                normalCalls.withLock { $0 += 1 }
-                return Data("{\"ready\":true}".utf8)
-            },
-            enrollmentValidate: { _, purpose in XCTAssertEqual(purpose, expected) },
-            enrollmentHandle: { _, purpose, _ in
-                XCTAssertEqual(purpose, expected)
-                enrollmentCalls.withLock { $0 += 1 }
-                return Data("{\"accepted\":true}".utf8)
-            })
+        func operations(rolling: Bool) -> PersonalPeerOperations {
+            let policy:
+                (
+                    @Sendable (PeerExchangeBinding, PersonalPeerProtocol, PersonalEnrollmentTransportPurpose)
+                        async throws -> Void
+                )?
+            if rolling { policy = { _, _, _ in } } else { policy = nil }
+            return PersonalPeerOperations(
+                validate: { _ in
+                    XCTAssertEqual(expected, .memberControl)
+                },
+                handle: { _, _ in
+                    normalCalls.withLock { $0 += 1 }
+                    return Data("{\"ready\":true}".utf8)
+                },
+                enrollmentValidate: { _, purpose in XCTAssertEqual(purpose, expected) },
+                enrollmentHandle: { _, purpose, _ in
+                    XCTAssertEqual(purpose, expected)
+                    enrollmentCalls.withLock { $0 += 1 }
+                    return Data("{\"accepted\":true}".utf8)
+                },
+                protocolAllowed: policy)
+        }
+        let serverOperations = operations(rolling: rollingServer)
+        let clientOperations = operations(rolling: false)
         let directory = URL(fileURLWithPath: "/tmp/trac121-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -525,6 +543,7 @@ final class PersonalEnrollmentJMAPTests: XCTestCase {
         defer { try? await group.shutdownGracefully() }
         let accepted = EnrollmentTestConnections()
         let installed = EnrollmentTestConnections()
+        let responderInstalled = expectation(description: "Responder channel is initialized")
         // One explicitly installed responder holds mixed contexts. The authenticated TLS
         // selection, rather than request fields, selects the actual dispatch purpose.
         let extraProfile = try PeerTLSProfile(
@@ -537,28 +556,79 @@ final class PersonalEnrollmentJMAPTests: XCTestCase {
             secret: .init(bytes: Array(repeating: 0x78, count: 32)))
         let responder = try PeerExchangeResponder(pairings: [server, extra])
         let listener = try await ServerBootstrap(group: group).childChannelInitializer { channel in
-            PersonalPeerConnection.install(on: channel, responder: responder, operations: operations).map {
-                accepted.add($0)
-            }
+            PersonalPeerConnection.install(on: channel, responder: responder, operations: serverOperations)
+                .map {
+                    accepted.add($0)
+                    responderInstalled.fulfill()
+                }
         }.bind(unixDomainSocketPath: socket).get()
         defer {
             try? await listener.close().get()
             for connection in installed.snapshot + accepted.snapshot { try? await connection.close().get() }
         }
         _ = try await ClientBootstrap(group: group).channelInitializer { channel in
-            PersonalPeerConnection.install(on: channel, pairing: client, operations: operations).map {
+            PersonalPeerConnection.install(on: channel, pairing: client, operations: clientOperations).map {
                 installed.add($0)
             }
         }.connect(unixDomainSocketPath: socket).get()
         let left = try XCTUnwrap(installed.snapshot.first)
-        _ = try await left.ready.get()
+        // ClientBootstrap can complete before the accepted child runs its initializer.
+        await fulfillment(of: [responderInstalled], timeout: 5)
         let right = try XCTUnwrap(accepted.snapshot.first)
+        if rollingServer && expected != .memberControl {
+            do {
+                _ = try await left.ready.get()
+                XCTFail("Legacy DocTags private initiator acquired a reply hello.")
+            } catch {}
+            do {
+                _ = try await right.ready.get()
+                XCTFail("Legacy DocTags private hello acquired server readiness.")
+            } catch { XCTAssertEqual((error as? TractandaError)?.code, "incompatiblePeer") }
+            XCTAssertEqual(enrollmentCalls.withLock { $0 }, 0)
+            return
+        }
+        _ = try await left.ready.get()
         _ = try await right.ready.get()
         let request: PeerExchangeRequest
         switch expected {
         case .invitation: request = try claimRequest()
         case .continuation: request = .init("enrollment.target.status", ["operationID": .text(try id())])
         case .memberControl: request = .init("enrollment.member.inspect", ["operationID": .text(try id())])
+        }
+        if rollingServer {
+            let generation = try await right.peerProtocol().get()
+            XCTAssertEqual(generation, .legacyDocTags)
+            do {
+                _ = try await left.request(request).get()
+                XCTFail("Legacy DocTags enrollment entered the rolling server.")
+            } catch { XCTAssertEqual((error as? TractandaError)?.code, "enrollmentOperationFailed") }
+            do {
+                _ = try await right.request(request).get()
+                XCTFail("A rolling peer issued enrollment through the legacy DocTags channel.")
+            } catch { XCTAssertEqual((error as? TractandaError)?.code, "unsupportedPeerOperation") }
+            let preparation = try PersonalMembershipPreparation(
+                configuration: .init(
+                    storeID: bound.storeID, configurationID: id(),
+                    members: [
+                        .init(replicaID: bound.localReplicaID, hostname: "local.invalid"),
+                        .init(replicaID: bound.remoteReplicaID, hostname: "remote.invalid"),
+                    ]), expectedDigest: nil, nonce: id(), administrator: "test",
+                requiredOnlineReplicaIDs: [bound.localReplicaID, bound.remoteReplicaID].sorted(),
+                readmission: false)
+            let membership = PeerExchangeRequest(
+                "personal.membership.ready", ["preparation": .bytes(try JSON.encode(preparation))])
+            do {
+                _ = try await left.request(membership).get()
+                XCTFail("Legacy DocTags membership preparation entered the rolling server.")
+            } catch { XCTAssertEqual((error as? TractandaError)?.code, "unknownMethod") }
+            do {
+                _ = try await right.request(membership).get()
+                XCTFail("A rolling peer issued membership preparation through the legacy DocTags channel.")
+            } catch { XCTAssertEqual((error as? TractandaError)?.code, "unsupportedPeerOperation") }
+            _ = try await left.request(.init("personal.sync.ready")).get()
+            XCTAssertEqual(normalCalls.withLock { $0 }, 1)
+            XCTAssertEqual(enrollmentCalls.withLock { $0 }, 0)
+            return
         }
         async let one = left.request(request).get()
         async let two = right.request(request).get()

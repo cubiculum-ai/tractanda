@@ -156,6 +156,15 @@ package struct PersonalEnrollmentMembershipAuthorization: Sendable {
         try result.revalidate(store: store)
         return result
     }
+
+    func requireTargetForFeatureInheritance(store: ItemStore) throws {
+        guard case .target = source else { throw PersonalFeatureState.admissionRequired() }
+        try revalidate(store: store)
+        let identity = try store.personalSyncIdentity()
+        guard let previous = plan.previousMembership,
+            !previous.members.contains(where: { $0.replicaID == identity.replicaID })
+        else { throw PersonalFeatureState.admissionRequired() }
+    }
     package func revalidate(store: ItemStore) throws {
         try plan.validate()
         let identity = try store.personalSyncIdentity()

@@ -25,6 +25,7 @@ final class PeerDocumentVerification {
         var pages: Int64 = 0
         var encodedBytes: Int64 = 0
         var coverage = [Int64](repeating: 0, count: 5)
+        var requiresExtendedDocTags: Bool? = nil
         // Scalar bounds for one hydrated proof/semantic step, retained after DFS frames empty.
         // Inspection must not spin forever if the caller lowers its window after freezing.
         var minimumReadBytes: UInt64? = nil
@@ -316,6 +317,7 @@ final class PeerDocumentVerification {
                     current.pages = 0
                     current.encodedBytes = 0
                     current.coverage = [Int64](repeating: 0, count: 5)
+                    current.requiresExtendedDocTags = nil
                     current.corpusUnits = 0
                     current.corpusBytes = 0
                     let node = PeerPackage.Object(
@@ -377,6 +379,9 @@ final class PeerDocumentVerification {
                         current.pages = pages.partialValue
                         current.encodedBytes = total.partialValue
                         current.coverage[status] += 1
+                        if page.page?.parsed.requiresExtendedDocTags == true {
+                            current.requiresExtendedDocTags = true
+                        }
                         if let token = current.corpus, corpusOwner != nil, !token.reusable,
                             let unit = try PageCorpusEmitter.documentUnit(
                                 page,
@@ -485,6 +490,7 @@ final class PeerDocumentVerification {
                     complete = try contents.stepFrozenPeerPublication(
                         stage: tree.stage, reference: reference,
                         manifestBytes: manifestBytes, inspection: inspection, expectedParts: current.parts,
+                        requiresExtendedDocTags: current.requiresExtendedDocTags == true,
                         budget: budget,
                         inspect: inspect, beforePublication: beforePublication)
                 } else {

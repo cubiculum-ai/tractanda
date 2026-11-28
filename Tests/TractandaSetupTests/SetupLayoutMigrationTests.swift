@@ -485,7 +485,9 @@ final class SetupLayoutMigrationTests: XCTestCase {
         if platform == .linux {
             let descriptor = SetupPackageCompatibility(
                 manifestSHA256: receipt.manifestSHA256, version: manifest.version,
-                arch: architecture, canonicalFormats: .current)
+                arch: architecture,
+                canonicalFormats: try SetupCanonicalPublishing.initialPackageSupport(
+                    .current, version: manifest.version))
             var state = try SetupPackageState(
                 original: descriptor,
                 instances: [

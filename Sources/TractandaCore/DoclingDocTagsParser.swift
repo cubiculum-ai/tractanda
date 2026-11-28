@@ -2,10 +2,27 @@ import Foundation
 
 /// Parses the deliberately small, non-executable DocTags subset used by document output.
 public enum DoclingDocTagsParser {
+    public enum Profile: Sendable {
+        case legacy
+        case codeBlocks
+    }
+
     private static let maximumRawBytes = DoclingParsedPage.maximumRawBytes
     private static let maximumTextBytes = DoclingParsedPage.maximumTextBytes
     private static let maximumBlocks = DoclingParsedPage.maximumBlocks
     private static let maximumGridDimension = 32
+
+    // The Docling DocumentToken code-language vocabulary, before adding < and >.
+    // https://github.com/docling-project/docling-core/blob/main/docling_core/types/doc/tokens.py
+    private static let codeLanguageMarkers: Set<String> = Set(
+        [
+            "Ada", "Awk", "Bash", "bc", "C", "C#", "C++", "CMake", "COBOL", "CSS", "Ceylon",
+            "Clojure", "Crystal", "Cuda", "Cython", "D", "Dart", "dc", "Dockerfile", "Elixir",
+            "Erlang", "FORTRAN", "Forth", "Go", "HTML", "Haskell", "Haxe", "Java", "JavaScript",
+            "Julia", "Kotlin", "Lisp", "Lua", "Matlab", "MoonScript", "Nim", "OCaml", "ObjectiveC",
+            "Octave", "PHP", "Pascal", "Perl", "Prolog", "Python", "Racket", "Ruby", "Rust", "SML",
+            "SQL", "Scala", "Scheme", "Swift", "TypeScript", "unknown", "VisualBasic", "XML", "YAML",
+        ].map { "_\($0)_" })
 
     private struct Marker {
         let name: String
@@ -23,7 +40,28 @@ public enum DoclingDocTagsParser {
 
         var isAtEnd: Bool { index == source.endIndex }
 
-        mutating func readMarker() throws -> Marker? {
+        var startsLiteralCodeLessThan: Bool {
+            guard !isAtEnd, source[index] == "<" else { return false }
+            let start = source.index(after: index)
+            guard start < source.endIndex else { return false }
+            let next = source[start]
+            if next.isWhitespace || next == "=" || next == "<" { return true }
+            guard next.isASCII else { return false }
+            if !next.isNumber {
+                guard next.isLetter, index > source.startIndex else { return false }
+                let left = source[source.index(before: index)]
+                guard left.isLetter || left.isNumber || "_)]".contains(left) else { return false }
+            }
+
+            // Comparisons may be compact (i<10, x<limit). A complete marker-shaped
+            // sequence such as <text> or <2> still goes through structural validation.
+            let end = source[start...].firstIndex { character in
+                !(character.isASCII && (character.isLetter || character.isNumber || character == "_"))
+            }
+            return end.map { source[$0] != ">" } ?? true
+        }
+
+        mutating func readMarker(allowCodeLanguage: Bool = false) throws -> Marker? {
             guard index < source.endIndex, source[index] == "<" else { return nil }
             let start = source.index(after: index)
             guard let end = source[start...].firstIndex(of: ">") else {
@@ -39,7 +77,7 @@ public enum DoclingDocTagsParser {
                 name.utf8.allSatisfy({
                     (48...57).contains($0) || (65...90).contains($0)
                         || (97...122).contains($0) || $0 == 95
-                })
+                }) || (allowCodeLanguage && !isClosing && (name == "_C#_" || name == "_C++_"))
             else {
                 throw failure("Unsupported DocTags marker syntax.")
             }
@@ -47,10 +85,13 @@ public enum DoclingDocTagsParser {
             return Marker(name: name, closing: isClosing)
         }
 
-        mutating func takeText(untilMarker predicate: (Marker) -> Bool) throws -> String {
+        mutating func takeText(allowCodeComparisons: Bool = false, untilMarker predicate: (Marker) -> Bool)
+            throws
+            -> String
+        {
             let start = index
             while index < source.endIndex {
-                guard source[index] == "<" else {
+                guard source[index] == "<", !(allowCodeComparisons && startsLiteralCodeLessThan) else {
                     index = source.index(after: index)
                     continue
                 }
@@ -69,7 +110,7 @@ public enum DoclingDocTagsParser {
     }
 
     /// Parses one page that has already been decoded as UTF-8 text.
-    public static func parse(_ raw: String) throws -> DoclingParsedPage {
+    public static func parse(_ raw: String, profile: Profile = .codeBlocks) throws -> DoclingParsedPage {
         let rawBytes = raw.utf8.count
         guard rawBytes <= maximumRawBytes else {
             throw TractandaError("resourceLimit", "DocTags page exceeds its raw byte limit.")
@@ -99,7 +140,7 @@ public enum DoclingDocTagsParser {
                 guard blocks.count < maximumBlocks else {
                     throw TractandaError("resourceLimit", "DocTags page exceeds its block limit.")
                 }
-                let block = try parseBlock(marker.name, cursor: &cursor)
+                let block = try parseBlock(marker.name, profile: profile, cursor: &cursor)
                 let addition = block.text.utf8.count + (blocks.isEmpty ? 0 : 1)
                 guard pageText.utf8.count <= maximumTextBytes - addition else {
                     throw TractandaError("resourceLimit", "DocTags page exceeds its plain-text limit.")
@@ -133,7 +174,7 @@ public enum DoclingDocTagsParser {
     }
 
     /// Strict UTF-8 admission; invalid byte sequences are rejected without replacement decoding.
-    public static func parse(_ data: Data) throws -> DoclingParsedPage {
+    public static func parse(_ data: Data, profile: Profile = .codeBlocks) throws -> DoclingParsedPage {
         guard data.count <= maximumRawBytes else {
             throw TractandaError("resourceLimit", "DocTags page exceeds its raw byte limit.")
         }
@@ -141,7 +182,7 @@ public enum DoclingDocTagsParser {
         guard Data(raw.utf8) == data else {
             throw TractandaError("invalidDocumentOutput", "DocTags page is not valid UTF-8.")
         }
-        return try parse(raw)
+        return try parse(raw, profile: profile)
     }
 
     private struct ParsedBlock {
@@ -152,7 +193,9 @@ public enum DoclingDocTagsParser {
         let table: [[DoclingTableCell]]?
     }
 
-    private static func parseBlock(_ name: String, cursor: inout Cursor) throws -> ParsedBlock {
+    private static func parseBlock(_ name: String, profile: Profile, cursor: inout Cursor) throws
+        -> ParsedBlock
+    {
         let kind: DoclingBlockKind
         let headingLevel: Int?
         if name.hasPrefix("section_header_level_") {
@@ -162,7 +205,9 @@ public enum DoclingDocTagsParser {
             }
             kind = .sectionHeader
             headingLevel = level
-        } else if let supported = DoclingBlockKind(rawValue: name), supported != .table {
+        } else if let supported = DoclingBlockKind(rawValue: name), supported != .table,
+            supported != .code || profile == .codeBlocks
+        {
             kind = supported
             headingLevel = nil
         } else if name == "otsl" {
@@ -173,18 +218,22 @@ public enum DoclingDocTagsParser {
         }
 
         var locationValues: [Int] = []
+        let maximumLocation = DoclingBoundingBox.denominator - (profile == .legacy ? 1 : 0)
         while true {
             let saved = cursor.index
-            guard let next = try cursor.readMarker() else { break }
+            if kind == .code, cursor.startsLiteralCodeLessThan { break }
+            guard let next = try cursor.readMarker(allowCodeLanguage: kind == .code) else { break }
             if !next.closing, next.name.hasPrefix("loc_") {
                 guard locationValues.count < 4,
                     let value = Int(next.name.dropFirst(4)),
                     String(value) == next.name.dropFirst(4),
-                    (0..<DoclingBoundingBox.denominator).contains(value)
+                    (0...maximumLocation).contains(value)
                 else { throw cursor.failure("Malformed or out-of-range location token.") }
                 locationValues.append(value)
             } else {
-                cursor.index = saved
+                if kind != .code || next.closing || !codeLanguageMarkers.contains(next.name) {
+                    cursor.index = saved
+                }
                 break
             }
         }
@@ -207,7 +256,9 @@ public enum DoclingDocTagsParser {
                 text: parsed.text, table: parsed.cells)
         }
 
-        let content = try cursor.takeText { $0.closing }
+        // Code payloads are literal. Tag-shaped sequences such as <text> remain ambiguous
+        // on the wire and are rejected by the same structural checks as other flat blocks.
+        let content = try cursor.takeText(allowCodeComparisons: kind == .code) { $0.closing }
         guard let close = try cursor.readMarker(), close.closing, close.name == name else {
             throw cursor.failure("Mismatched or missing DocTags closing marker for <\(name)>.")
         }

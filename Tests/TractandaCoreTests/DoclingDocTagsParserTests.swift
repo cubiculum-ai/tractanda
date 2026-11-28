@@ -49,6 +49,78 @@ final class DoclingDocTagsParserTests: XCTestCase {
         XCTAssertEqual(page.blocks[1].textByteEnd, page.text.utf8.count)
     }
 
+    func testReplaysCapturedLinuxPNGCodeBlocks() throws {
+        let captures = [
+            "SYNTHETIC ALPHA PAGE\n\nANCHOR LEFT 17\n\nPARAGRAPH SCALE CHECK\n\nANCHORRIGHT 29\n",
+            "\n\nSYNTHETIC ALPHA PAGE\n\nANCHOR LEFT 17\n\nPARAGRAPH SCALE CHECK\n\nANCHOR RIGHT 29\n",
+        ]
+        for expectedText in captures {
+            let raw = "<doctag><code><loc_0><loc_0><loc_500><loc_500><_SQL_>\(expectedText)</code>\n</doctag>"
+            let page = try DoclingDocTagsParser.parse(Data(raw.utf8), profile: .codeBlocks)
+            XCTAssertEqual(Data(page.rawDocTags.utf8), Data(raw.utf8))
+            XCTAssertEqual(Data(page.text.utf8), Data(expectedText.utf8))
+            XCTAssertEqual(page.blocks.count, 1)
+            let block = try XCTUnwrap(page.blocks.first)
+            XCTAssertEqual(block.kind, .code)
+            XCTAssertEqual(block.location, try DoclingBoundingBox(left: 0, top: 0, right: 500, bottom: 500))
+            XCTAssertEqual(block.textByteStart, 0)
+            XCTAssertEqual(block.textByteEnd, expectedText.utf8.count)
+            XCTAssertThrowsError(try DoclingDocTagsParser.parse(raw, profile: .legacy))
+        }
+    }
+
+    func testCodePreservesLiteralWhitespaceAndEntitiesWithUTF8Ranges() throws {
+        let expectedCode = "\r\n\t  e\u{301}🙂 &lt;_SQL_&gt; &amp; >  \r\n\r\n\t"
+        for marker in ["", "<_C#_>", "<_C++_>", "<_Python_>", "<_unknown_>"] {
+            let raw =
+                "<doctag><text>head</text><code>\(marker)\(expectedCode)</code><caption>end</caption></doctag>"
+            let page = try DoclingDocTagsParser.parse(raw, profile: .codeBlocks)
+            XCTAssertEqual(Data(page.text.utf8), Data("head\n\(expectedCode)\nend".utf8))
+            XCTAssertEqual(Data(page.blocks[1].text.utf8), Data(expectedCode.utf8))
+            XCTAssertEqual(page.blocks.map(\.textByteStart), [0, 5, 6 + expectedCode.utf8.count])
+            XCTAssertEqual(
+                page.blocks.map(\.textByteEnd), [4, 5 + expectedCode.utf8.count, page.text.utf8.count])
+            XCTAssertNil(page.blocks[1].location)
+            XCTAssertNil(page.blocks[1].table)
+            let roundTrip = try JSONDecoder().decode(DoclingParsedPage.self, from: JSONEncoder().encode(page))
+            try roundTrip.validate()
+            XCTAssertEqual(roundTrip, page)
+        }
+    }
+
+    func testCodePreservesUnambiguousLessThanComparisons() throws {
+        let code = "<= 2\r\nx < 2 && n<=m && i<10 && j<2.5 && left<right && other>0\n1 << 2"
+        for prefix in ["", "<_Python_>"] {
+            let page = try DoclingDocTagsParser.parse(
+                "<doctag><code>\(prefix)\(code)</code></doctag>", profile: .codeBlocks)
+            XCTAssertEqual(Data(page.text.utf8), Data(code.utf8))
+        }
+        XCTAssertThrowsError(
+            try DoclingDocTagsParser.parse("<doctag><text>x < 2</text></doctag>", profile: .codeBlocks))
+    }
+
+    func testCodeRejectsMisplacedOrUnknownClassifierAndOtherMarkup() {
+        let bodies = [
+            "<code><_MadeUp_>x</code>",
+            "<code><_Kotlin_>x</code>",
+            "<code><_sql_>x</code>",
+            "<code><_SQL_><_Python_>x</code>",
+            "<code><_SQL_><loc_0><loc_0><loc_1><loc_1>x</code>",
+            "<code><loc_0><loc_0><_SQL_>x</code>",
+            "<code>\n<_SQL_>x</code>",
+            "<code><_SQL_>x<text>nested</text></code>",
+            "<code><_SQL_>x<2>y</code>",
+            "<code>x < 2<text>nested</text></code>",
+            "<code><_SQL_>x</text>",
+            "<code><_SQL_>x",
+            "<text><_SQL_>x</text>",
+        ]
+        for body in bodies {
+            let raw = "<doctag>\(body)</doctag>"
+            XCTAssertThrowsError(try DoclingDocTagsParser.parse(raw, profile: .codeBlocks), raw)
+        }
+    }
+
     func testAcceptsEmptyRootNoLocationAndValidUTF8Data() throws {
         let empty = try DoclingDocTagsParser.parse(Data("<doctag></doctag>".utf8))
         XCTAssertTrue(empty.blocks.isEmpty)
@@ -91,9 +163,16 @@ final class DoclingDocTagsParserTests: XCTestCase {
         let valid = try DoclingDocTagsParser.parse(
             "<doctag><text><loc_0><loc_0><loc_499><loc_499>x</text></doctag>")
         XCTAssertEqual(valid.blocks[0].location?.right, 499)
+        let atBoundary = "<doctag><text><loc_0><loc_0><loc_500><loc_500>x</text></doctag>"
+        XCTAssertEqual(
+            try DoclingDocTagsParser.parse(atBoundary, profile: .codeBlocks).blocks[0].location?.right, 500)
+        XCTAssertThrowsError(try DoclingDocTagsParser.parse(atBoundary, profile: .legacy))
+        XCTAssertThrowsError(try DoclingBoundingBox(left: 0, top: 0, right: 501, bottom: 500))
         for raw in [
             "<doctag><text><loc_0><loc_0><loc_499>x</text></doctag>",
-            "<doctag><text><loc_0><loc_0><loc_500><loc_499>x</text></doctag>",
+            "<doctag><text><loc_0><loc_0><loc_501><loc_500>x</text></doctag>",
+            "<doctag><text><loc_00><loc_0><loc_1><loc_1>x</text></doctag>",
+            "<doctag><text><loc_0><loc_0><loc_1><loc_1><loc_2>x</text></doctag>",
             "<doctag><text><loc_-1><loc_0><loc_1><loc_1>x</text></doctag>",
             "<doctag><text><loc_2><loc_0><loc_1><loc_1>x</text></doctag>",
             "<doctag><text><loc_0></text></doctag>",
@@ -132,6 +211,9 @@ final class DoclingDocTagsParserTests: XCTestCase {
         XCTAssertThrowsError(try DoclingDocTagsParser.parse(manyBlocks))
         let tooMuchText = "<doctag><text>\(String(repeating: "x", count: 64 * 1024 + 1))</text></doctag>"
         XCTAssertThrowsError(try DoclingDocTagsParser.parse(tooMuchText))
+        let oversizedCode =
+            "<doctag><code><_SQL_>\(String(repeating: "x", count: 64 * 1024 + 1))</code></doctag>"
+        XCTAssertThrowsError(try DoclingDocTagsParser.parse(oversizedCode, profile: .codeBlocks))
         let tooManyRows =
             "<doctag><otsl>" + String(repeating: "<fcel>x<nl>", count: 33)
             + "</otsl></doctag>"

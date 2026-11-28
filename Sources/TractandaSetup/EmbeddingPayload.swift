@@ -7,6 +7,7 @@ public struct EmbeddingPayload: Codable, Equatable, Sendable {
     public let model: String
     public let modelRevision: String
     public let dimensions: Int
+    public var runtimeSource: RuntimeSourcePayload? = nil
 
     /// Retained solely to recognize the installer-owned pilot configuration during upgrade.
     /// New bundles must use `granite`.
@@ -25,8 +26,23 @@ public struct EmbeddingPayload: Codable, Equatable, Sendable {
             "44399559930365213510b1ee2eb15ded83374f0e:weights-bf16:compute-f32:dcb6431bfa6e817fe100a2b0521360cec3383963b03fa966b685de18ca310d31:vmlx-61a4b20d4ad01b10466e8fc94c50402a9f994430",
         dimensions: 768)
 
+    static func sameModelRecipe(_ lhs: Self?, _ rhs: Self?) -> Bool {
+        guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+        return lhs.backend == rhs.backend && lhs.modelDirectory == rhs.modelDirectory
+            && lhs.model == rhs.model && lhs.modelRevision == rhs.modelRevision
+            && lhs.dimensions == rhs.dimensions
+    }
+
     func validate(files: [BundleManifest.File], provisioned: Bool = false) throws {
-        guard self == Self.granite else {
+        if let source = runtimeSource {
+            try source.validate(files: files)
+            try source.requireAdmission(component: "embeddings")
+            let prefix = Self.granite.modelRevision.components(separatedBy: ":vmlx-")[0]
+            guard backend == Self.granite.backend, modelDirectory == Self.granite.modelDirectory,
+                model == Self.granite.model, dimensions == Self.granite.dimensions,
+                modelRevision == prefix + ":runtime-code-" + source.runtimeCodeSHA256
+            else { throw SetupError("Unsupported selected-source embedding model recipe.") }
+        } else if self != Self.granite {
             throw SetupError("This preview does not support the bundled embedding descriptor.")
         }
         let names = Set(files.map(\.path))

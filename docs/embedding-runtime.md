@@ -13,12 +13,13 @@ requests to its loopback `/v1/embeddings` endpoint. The server keeps the Vec1 in
 separate from its metadata/FTS index; model work does not change canonical item
 files or block keyword/category access.
 
-The model is pinned to `44399559930365213510b1ee2eb15ded83374f0e`. The runtime is
-pinned directly to upstream `osaurus-ai/vmlx-swift` commit
-`61a4b20d4ad01b10466e8fc94c50402a9f994430`, which includes the merged tokenizer
-fixes [#487](https://github.com/osaurus-ai/vmlx-swift/pull/487) and
-[#514](https://github.com/osaurus-ai/vmlx-swift/pull/514). No fork or separate
-patch application is required for this pin.
+The model is pinned to `44399559930365213510b1ee2eb15ded83374f0e`.
+Helper builds select the shared local vmlx tree, the public patched
+`cubiculum-ai/vmlx-swift` branch, or upstream explicitly. See
+[runtime source selection](runtime-sources.md) for configuration, shared locking,
+exact dependency capture and qualification. Published poc.20 helpers used upstream
+`61a4b20d4ad01b10466e8fc94c50402a9f994430`; that historical identity is not reused
+for a newly compiled shared-runtime helper.
 
 The checked-in `config/model-artifacts.json` pins every embedding and Docling model file by
 repository, immutable revision, relative path, size and SHA-256; each release carries the same
@@ -65,9 +66,9 @@ From the repository root, choose a new local model directory:
 
 ```sh
 sh scripts/download-granite-runtime-assets.sh /path/to/granite-model
-swift build -c release --package-path Packages/TractandaEmbeddings
+python3 scripts/build-vmlx-helper.py --component embeddings --source local
 sh scripts/validate-granite-runtime.sh \
-    Packages/TractandaEmbeddings/.build/release/TractandaEmbeddingsHost \
+    /path/from/build-result/TractandaEmbeddingsHost \
     /path/to/granite-model
 ```
 
@@ -137,11 +138,23 @@ without this manual staging. To select one artifact, add
 `--artifact granite-docling-258m-mlx`. The `--include-model-weights` packaging option builds a
 full/offline bundle containing both complete pinned artifacts.
 
-The daemon also exposes the read-only, locally authenticated native method
-`TractandaModel/status` with empty arguments. It returns artifact phase, transferred bytes,
-current file, error code and observation time. This method is not a remote peer operation or a
-standalone MCP tool; use the CLI command above when the connected adapter does not expose local
-native methods. Older installed releases may not implement it.
+The `models status` command above inspects the selected model storage. To ask a running
+daemon for its status, use the read-only, locally authenticated native method
+`TractandaModel/status`. First read the session using the intended connection profile:
+
+```sh
+tractanda --no-start --profile production call TractandaSession/get '{}'
+```
+
+Copy the value of `primaryAccounts["https://tractanda.ai/ns/jmap/1"]` into the `accountId`
+argument for the same profile:
+
+```sh
+tractanda --no-start --profile production call TractandaModel/status '{"accountId":"YOUR_ACCOUNT_ID"}'
+```
+
+The result reports each artifact's phase, transferred bytes, current file, error code and
+observation time. Use the CLI on hosts where the connected adapter lacks this local method.
 
 Artifact readiness and semantic-vector coverage are separate. `tractanda_semantic_status` reports
 `indexableItems`, `indexedItems`, `pendingItems` and `coverage`; when semantic indexing is
@@ -154,7 +167,42 @@ silently accepted as new queued work. Previously accepted jobs retain their stat
 startup recovery resumes after model activation. Job inspection, cancellation and discard remain
 available while the model is missing.
 
+Temporary SQLite lock, I/O and resource errors do not by themselves justify
+rebuilding the semantic index. Maintenance preserves the existing index for
+retry. Coverage may remain partial until an in-flight indexing job settles and
+maintenance can safely reopen it. Confirmed corruption or a known index-profile
+mismatch still triggers derived-index recovery. Canonical item files are separate
+from this recovery process. Use the normal status API for a running server;
+offline diagnostic reads must not be mistaken for a supported live export API.
+Index metadata is checked before version-specific schema setup, and fresh setup
+is atomic. A failed document publication does not consume an unrelated completed
+query result. Expired queries release their scheduler slot; a late completion
+from the canceled worker cannot overwrite a newer result.
+
 ## Verification for this integration
+
+The private poc.21 deployment uses the reviewed shared-runtime code identity
+`41b8b2b299d50909928dea01a7b6c1b06dde4f5131334fd7d1929c2e4ca5e136`.
+Native Linux AMD64 and ARM64 passed the focused recovery tests, Granite inference,
+Docling PDF worker tests and worker-pool comparisons. A supplemental non-square
+PNG produced four expected phrases in raw AMD64 DocTags and three in raw ARM64
+DocTags. ARM64 emitted `ANCHORRIGHT 29`. These are recognition scores on the
+converter output. Both native outputs wrap the transcribed words in a `<code>` block with
+a predicted SQL language and a box extending to coordinate 500. The deployed
+poc.21 parser rejected both blocks. The updated parser accepts both, preserves
+their distinct UTF-8 transcriptions, and excludes the layout and language
+markers from searchable text. The four phrases are Tractanda's own synthetic
+recognition check. The saved-page regression separately checks publication,
+readback, byte ranges and full-text retrieval.
+
+An isolated ARM64 test changed just one generated token immediately after
+`<_SQL_>` to a newline. The decoder then generated the later space on its
+own and matched the saved AMD64 output. The native AMD64 trace found a tie
+between newline and `SY` (16.75 each), while ARM64 scored `SY` 0.125 higher. The
+ordinary ARM64 recognition result remains 3/4. A document's saved processing
+status describes structural acceptance.
+For a tool argument that must reproduce original text exactly, use the pinned
+original bytes or an independently verified transcription.
 
 For poc.11, this model passed real HTTP inference on macOS/Metal and in a Debian
 aarch64 CPU container using Swift 6.4.2-dev, with the then-unmerged fixes pinned

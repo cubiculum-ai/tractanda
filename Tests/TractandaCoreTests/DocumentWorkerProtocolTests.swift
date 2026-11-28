@@ -12,13 +12,16 @@ final class DocumentWorkerProtocolTests: XCTestCase {
         let frozen = try Data(contentsOf: fixtures.appendingPathComponent(name))
         guard activeIdentity else { return frozen }
         // The frozen vectors describe the common wire schema with the Mac identity.
-        // Change only that identity literal so active-worker tests reach the wire guards
-        // on Linux too; malformed fields and all other frozen bytes stay unchanged.
+        // Change only exact converter/runtime provenance literals so active-worker tests
+        // reach the wire guards; malformed fields and all other bytes stay unchanged.
         let text = try XCTUnwrap(String(data: frozen, encoding: .utf8))
         return Data(
             text.replacingOccurrences(
                 of: "\"converter\":\"tractanda.docling-native.v2-idefics3-gelu-f32\"",
                 with: "\"converter\":\"\(DocumentConverterIdentity().converter)\""
+            ).replacingOccurrences(
+                of: "\"runtimeRevision\":\"61a4b20d4ad01b10466e8fc94c50402a9f994430\"",
+                with: "\"runtimeRevision\":\"\(DocumentConverterIdentity().runtimeRevision)\""
             ).utf8)
     }
 
@@ -26,13 +29,9 @@ final class DocumentWorkerProtocolTests: XCTestCase {
         let frozen = try bytes("binding.json", activeIdentity: false)
         let retained = try JSONDecoder().decode(NativeDocumentBinding.self, from: frozen)
         XCTAssertNoThrow(try retained.identity.validate(), "The frozen Mac identity remains readable")
-        #if os(Linux)
-            XCTAssertThrowsError(try NativeWorkerProtocol.binding(frozen)) {
-                XCTAssertEqual(($0 as? TractandaError)?.code, "unsupportedDocumentConverter")
-            }
-        #else
-            XCTAssertNoThrow(try NativeWorkerProtocol.binding(frozen))
-        #endif
+        XCTAssertThrowsError(try NativeWorkerProtocol.binding(frozen)) {
+            XCTAssertEqual(($0 as? TractandaError)?.code, "unsupportedDocumentConverter")
+        }
         let active = try NativeWorkerProtocol.binding(bytes("binding.json"))
         XCTAssertEqual(active.identity, DocumentConverterIdentity())
     }

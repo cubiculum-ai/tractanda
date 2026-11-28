@@ -65,7 +65,16 @@ final class SetupLayout17IntegrationTests: XCTestCase {
             try Self.privateWrite(oldBytes, store.appendingPathComponent("canonical-reader.json"))
             try FileManager.default.removeItem(at: store.appendingPathComponent("canonical-layout.json"))
             let prior = try JSON.decode(BundleManifest.self, Data(contentsOf: base.manifestURL))
-            let currentSupport = CanonicalFormatSupport.current
+            let compiled = CanonicalFormatSupport.current
+            let currentSupport = CanonicalFormatSupport(
+                readerLevel: compiled.readerLevel, writerLevel: compiled.writerLevel,
+                read: compiled.read, write: compiled.write,
+                capabilities: compiled.capabilities.filter {
+                    $0 != SetupCanonicalPublishing.readerFence && $0 != CanonicalFormatSupport.extendedDocTags
+                },
+                writeCapabilities: compiled.writeCapabilities.filter {
+                    $0 != CanonicalFormatSupport.extendedDocTags
+                })
             let oldSupport = CanonicalFormatSupport(
                 readerLevel: 18, writerLevel: 18, read: currentSupport.read,
                 write: currentSupport.write,
@@ -105,12 +114,12 @@ final class SetupLayout17IntegrationTests: XCTestCase {
                         path: "bin/tractanda-layout17", sha256: Self.digest(helper),
                         size: UInt64(helper.count), mode: 0o755)
                 ],
-                canonicalFormats: .current)
+                canonicalFormats: currentSupport)
             let bytes = try JSON.encode(manifest)
             try bytes.write(to: candidate.appendingPathComponent("bundle-manifest.json"))
             incoming = .init(
                 manifestSHA256: Self.digest(bytes), version: manifest.version, arch: manifest.arch,
-                canonicalFormats: .current,
+                canonicalFormats: currentSupport,
                 upgrade: try XCTUnwrap(SetupLayout17Release.upgrade(for: incomingVersion)))
             base.runner.layout17Call = { [unowned self] args in
                 if args.first == "inspect" { return try self.inspect() }
@@ -241,7 +250,7 @@ final class SetupLayout17IntegrationTests: XCTestCase {
         try bytes.write(to: f.candidate.appendingPathComponent("bundle-manifest.json"))
         let incoming = SetupPackageCompatibility(
             manifestSHA256: Fixture.digest(bytes), version: manifest.version,
-            arch: manifest.arch, canonicalFormats: .current)
+            arch: manifest.arch, canonicalFormats: try XCTUnwrap(manifest.canonicalFormats))
         let hold = try f.base.engine.readLayout17Intent("a")
         let before = try f.base.engine.readPackageState()
         XCTAssertThrowsError(try f.base.hook(.preinst, incoming))
@@ -329,15 +338,18 @@ final class SetupLayout17IntegrationTests: XCTestCase {
 
             let otherArtifact = SetupPackageCompatibility(
                 manifestSHA256: String(repeating: "a", count: 64),
-                version: f.incoming.version, arch: f.incoming.arch, canonicalFormats: .current,
+                version: f.incoming.version, arch: f.incoming.arch,
+                canonicalFormats: f.incoming.canonicalFormats,
                 upgrade: .coordinatedMaintenance)
             let otherSemantics = SetupPackageCompatibility(
                 manifestSHA256: f.incoming.manifestSHA256,
-                version: f.incoming.version, arch: f.incoming.arch, canonicalFormats: .current,
+                version: f.incoming.version, arch: f.incoming.arch,
+                canonicalFormats: f.incoming.canonicalFormats,
                 semanticProfile: "different-semantic-profile", upgrade: .coordinatedMaintenance)
             let relabeledArtifact = SetupPackageCompatibility(
-                manifestSHA256: otherArtifact.manifestSHA256,
-                version: f.incoming.version, arch: f.incoming.arch, canonicalFormats: .current)
+                manifestSHA256: f.incoming.manifestSHA256,
+                version: f.incoming.version, arch: f.incoming.arch,
+                canonicalFormats: f.incoming.canonicalFormats)
             for declaration in [otherArtifact, otherSemantics, relabeledArtifact] {
                 XCTAssertThrowsError(try f.base.hook(.preinst, declaration))
                 XCTAssertEqual(try f.base.engine.readPackageState()?.phase, .committed)

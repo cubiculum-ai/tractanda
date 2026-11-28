@@ -109,6 +109,26 @@ Node-local ordered DNS alternatives may change routing without changing shared m
 
 Compatible software updates may proceed through the normal managed macOS upgrade or standard Debian `dpkg` package upgrade. They keep canonical data in place and require no whole-store copy or reconversion. A breaking canonical-format or authorization/merge-semantics update requires coordinated maintenance: all active members, including roaming members, must be reachable and upgraded before writes resume. Package installation alone does not enroll a peer or establish readiness. Never use ordinary file synchronization to copy a live store as a substitute for the peer protocol.
 
+### Rolling feature activation
+
+A server can install a reader for a new format and continue writing the format its peers already understand. Run `tractanda --profile production cluster status` for the local installed readers and enabled writes. This command also shows the observed peers.
+
+```sh
+tractanda --no-start --profile production cluster features
+```
+
+For example, a new server can exchange ordinary items with a poc.21 laptop while the cluster uses the original saved-page format. The laptop can edit offline and catch up when it returns. A document extraction that needs the extended code-block format cannot publish that result while the feature is disabled. The original attachment remains available.
+
+After upgrading the members, an administrator can request activation on any member.
+
+```sh
+tractanda --no-start --profile production cluster enable-feature tractanda.document-doctags-code.v1
+```
+
+The command checks the current membership. An older or unreachable member defers activation. Each member must durably prepare its reader before the cluster can authorize new writes. A prepared reader can continue handling existing data. If a connection drops during activation, repeat the same command after reconnection. Members that missed a completed decision also learn it during synchronization. An active feature is permanent for the store. Downgrades must honor its durable reader requirements. A standalone store can raise its reader requirement at first use.
+
+Use coordinated maintenance for incompatible permissions, merge behavior or data changes that lack a common operating mode. The previously packaged poc.21 and poc.22 combination still requires its coordinated upgrade.
+
 ## Related references
 
 - [Recovery model](personal-workgroup-recovery.md)

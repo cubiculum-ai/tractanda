@@ -26,6 +26,45 @@ The reserved `attachmentDocument` list contains at most 128 bounded descriptors.
 
 Counts are checked nonnegative signed 64-bit integers. `totalEncodedBytes` sums exact page JSON bytes, excluding proof/manifest metadata. Coverage counts all terminal page outcomes; `complete` means every page passed structural conversion validation, while `partial` explicitly retains failed/unsupported outcomes. Neither state asserts that recognized text or table semantics are accurate. The reference describes immutable identity independently of future replica materialization availability.
 
+For exact text such as a script or identifier, pin the item revision and
+attachment ID. For example, export a pinned script as data with the native client:
+
+```sh
+tractanda --no-start --profile production export-attachment "$item_id" "$attachment_id" "$destination" "$revision_id"
+```
+
+The client verifies the original byte count and SHA-256 before publishing the
+destination file. A tool that needs the script can read those bytes directly. For an image, the original hash verifies the image
+file. A saved page hash verifies the stored transcription. Neither check can
+confirm a word boundary in the pictured text. Use an independently verified
+transcription when that distinction affects an action.
+
+## Code blocks and searchable text
+
+A DocTags `<code>` block carries transcribed page text. Four optional leading
+location tokens describe its box, and an optional language token such as
+`<_SQL_>` records the model's classification. Tractanda keeps those tokens in
+`rawDocTags`. The searchable block contains the transcription, preserving its
+UTF-8 spelling, indentation, line endings and blank lines. Citation offsets
+refer to those derived UTF-8 bytes. The parser accepts the edge value 500
+emitted by the model as the page boundary on its 500-unit grid, and rejects
+out-of-range or reversed boxes. Common literal comparisons such as `i<limit`
+are preserved. Ambiguous tag-shaped literals and nested markup are outside
+the supported flat code grammar.
+
+Peers transfer the saved extraction along with its item revision. Reading the
+same saved representation on another peer reproduces the same text. A fresh
+OCR run can recognize words differently. In the synthetic PNG smoke test,
+one missing space changes literal search for `ANCHOR RIGHT 29`.
+
+The server advertises `tractanda.document-doctags-code.v1`. Before publishing
+a saved page with a code block or coordinate 500, it records the required
+reader capability in the store. Earlier pages retain their original grammar.
+Use a coordinated upgrade for clusters that adopt this extension and update
+clients that decode the block-kind enum. To replace an earlier unsupported
+page outcome, start a new extraction after upgrading. The original attachment and worker
+model identity retain their usual meanings.
+
 ## Canonical files and proofs
 
 The UUIDv1 content identity is assigned after preparing the extraction, during publication. Its UTC timestamp determines:

@@ -226,6 +226,44 @@ final class PersonalPeerConnectionTests: XCTestCase {
         }
     }
 
+    func testAuthenticatedHelloRejectsPreviousStoredDocumentInterpretationForEveryPurpose() throws {
+        let binding = try PeerExchangeBinding(
+            peerID: "remote", storeID: UUID.makeVersion1().uuidString.lowercased(),
+            localReplicaID: UUID.makeVersion1().uuidString.lowercased(),
+            remoteReplicaID: UUID.makeVersion1().uuidString.lowercased(),
+            pairingID: UUID.makeVersion1().uuidString.lowercased(), localIsInitiator: true,
+            configurationDigest: String(repeating: "a", count: 64))
+        for (purpose, oldCapability, newCapability) in [
+            (
+                PersonalEnrollmentTransportPurpose.memberControl, "tractanda.personal-sync.v3",
+                "tractanda.personal-sync.v4"
+            ),
+            (.invitation, "tractanda.personal-enrollment.v1", "tractanda.personal-enrollment.v2"),
+            (.continuation, "tractanda.personal-enrollment.v1", "tractanda.personal-enrollment.v2"),
+        ] {
+            let current = PersonalPeerHello(binding, purpose: purpose, remote: true)
+            let currentBytes = try JSON.encode(current)
+            XCTAssertEqual(current.capability, newCapability)
+            XCTAssertTrue(try PersonalPeerHello.accepts(currentBytes, binding: binding, purpose: purpose))
+            var old = try JSON.decode([String: String].self, currentBytes)
+            old["capability"] = oldCapability
+            let oldBytes = try JSON.encode(old)
+            XCTAssertFalse(
+                try PersonalPeerHello.accepts(oldBytes, binding: binding, purpose: purpose))
+            XCTAssertEqual(
+                try PersonalPeerHello.generation(
+                    oldBytes, binding: binding, purpose: purpose,
+                    permitted: [.rolling, .legacyBaseline, .legacyDocTags]), .legacyBaseline)
+            old["senderReplicaID"] = binding.localReplicaID
+            XCTAssertNil(
+                try PersonalPeerHello.generation(
+                    JSON.encode(old), binding: binding, purpose: purpose,
+                    permitted: [.rolling, .legacyBaseline, .legacyDocTags]))
+            // The previous binary compares the entire hello against its old capability.
+            XCTAssertNotEqual(current.capability, oldCapability)
+        }
+    }
+
     func testPersonalWireRejectsHistoricalVersionAndOversizedFrames() throws {
         let frame = PeerExchangeCodec.Frame(version: 2, requestID: 0, kind: .declaration, body: Data())
         XCTAssertThrowsError(

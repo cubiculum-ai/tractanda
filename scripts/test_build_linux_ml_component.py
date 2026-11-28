@@ -3,6 +3,7 @@
 import importlib.util
 import contextlib
 import io
+import json
 import os
 import sys
 from pathlib import Path
@@ -100,6 +101,83 @@ class BuildArgumentTests(unittest.TestCase):
     def test_unknown_architecture_fails_closed(self):
         with self.assertRaises(KeyError):
             C.build_arguments(Path('/usr/bin/swift'), [], 'unknown', 'helper')
+
+
+class SelectedConsumerPinTests(unittest.TestCase):
+    def pin(self, identity, location):
+        return {'identity': identity, 'kind': 'remoteSourceControl', 'location': location,
+                'state': {'revision': 'a' * 40, 'version': '1.8.1'}}
+
+    def lock(self, pins):
+        return C.P.runtime_lock_bytes(json.dumps({'pins': pins, 'version': 3}).encode())
+
+    def test_direct_github_https_alias_preserves_source_commitment(self):
+        for owner, identity in (('apple', 'swift-system'), ('example-org', 'other.repo_1')):
+            with self.subTest(identity=identity):
+                base = f'https://github.com/{owner}/{identity}'
+                original = [self.pin(identity, base + '.git'), {'identity': 'vmlx-swift'}]
+                resolved = [self.pin(identity, base)]
+                self.assertEqual(C.P.selected_consumer_pins(original), C.P.selected_consumer_pins(resolved))
+                self.assertEqual(self.lock(original), self.lock(resolved))
+                self.assertEqual(original[0]['location'], base + '.git')
+
+    def test_unsupported_url_spellings_do_not_normalize(self):
+        variants = (
+            'ssh://git@github.com/owner/repo', 'git@github.com:owner/repo',
+            'http://github.com/owner/repo', 'https://git.example.com/owner/repo',
+            'https://github.com.other-host.test/owner/repo',
+            'https://user@github.com/owner/repo', 'https://github.com:443/owner/repo',
+            'https://github.com/owner/nested/repo', 'https://github.com/owner//repo',
+            'https://github.com/owner/../repo', 'https://github.com/owner/%72epo',
+            'https://github.com/owner/.', 'https://github.com/owner/..',
+        )
+        pairs = [(url, url + '.git') for url in variants]
+        base = 'https://github.com/owner/repo'
+        pairs += [(base + suffix, base + '.git' + suffix) for suffix in ('?trace=true', '#branch', '/')]
+        pairs.append((base + '.git', base + '.git.git'))
+        for original, modified in pairs:
+            with self.subTest(url=modified):
+                first = [self.pin('repo', original)]
+                second = [self.pin('repo', modified)]
+                self.assertNotEqual(C.P.selected_consumer_pins(first), C.P.selected_consumer_pins(second))
+                self.assertNotEqual(self.lock(first), self.lock(second))
+
+    def test_other_dependency_changes_do_not_normalize(self):
+        original = [self.pin('swift-system', 'https://github.com/apple/swift-system.git')]
+        resolved = self.pin('swift-system', 'https://github.com/apple/swift-system')
+        for change in ({'location': 'https://github.com/different-owner/swift-system.git'},
+                       {'location': 'https://github.com/apple/different-repo.git'},
+                       {'identity': 'different-identity'},
+                       {'kind': 'localSourceControl'},
+                       {'state': {**resolved['state'], 'revision': 'b' * 40}},
+                       {'state': {**resolved['state'], 'version': '1.8.2'}}):
+            with self.subTest(change=change):
+                changed = [{**resolved, **change}]
+                self.assertNotEqual(C.P.selected_consumer_pins(original), C.P.selected_consumer_pins(changed))
+                self.assertNotEqual(self.lock(original), self.lock(changed))
+
+    def test_url_modes_normalize_transitive_locations_and_preserve_exact_runtime_pin(self):
+        system_url = 'https://github.com/apple/swift-system'
+        expected_system = self.pin('swift-system', system_url + '.git')
+        actual_system = self.pin('swift-system', system_url)
+        for mode, owner, branch in (('public', 'cubiculum-ai', 'shared'), ('upstream', 'osaurus-ai', 'main')):
+            with self.subTest(mode=mode):
+                runtime = self.pin('vmlx-swift', f'https://github.com/{owner}/vmlx-swift.git')
+                runtime['state'] = {'revision': 'c' * 40, 'branch': branch}
+                expected = [expected_system, runtime]
+                self.assertTrue(C.resolved_pins_match([actual_system, runtime], expected, mode))
+                self.assertFalse(C.resolved_pins_match([actual_system], expected, mode))
+                self.assertFalse(C.resolved_pins_match([actual_system, runtime, runtime], expected, mode))
+                self.assertFalse(C.resolved_pins_match([actual_system], [expected_system], mode))
+                self.assertTrue(C.resolved_pins_match([actual_system], expected, 'local'))
+                for change in ({'location': 'https://github.com/another-owner/vmlx-swift.git'},
+                               {'location': runtime['location'].removesuffix('.git')},
+                               {'state': {**runtime['state'], 'revision': 'd' * 40}},
+                               {'state': {**runtime['state'], 'branch': 'other'}}):
+                    with self.subTest(change=change):
+                        self.assertFalse(C.resolved_pins_match([actual_system, {**runtime, **change}], expected, mode))
+                system_other_version = {**actual_system, 'state': {**actual_system['state'], 'version': '1.8.2'}}
+                self.assertFalse(C.resolved_pins_match([system_other_version, runtime], expected, mode))
 
 
 if __name__ == '__main__': unittest.main()

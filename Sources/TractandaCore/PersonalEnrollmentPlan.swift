@@ -11,10 +11,12 @@ package struct PersonalEnrollmentPlan: Codable, Equatable, Sendable {
     package let configuration: PersonalMembershipConfiguration
     package let admission: PersonalEnrollmentAdmission
     package let endpoints: [String: [PeerRuntimeConfiguration.Endpoint]]
+    package let featureDecisions: [PersonalFeatureDecision]?
     package init(
         operationID: String, issuerReplicaID: String, administrator: String, nonce: String,
         previousMembership: PersonalMembershipConfiguration?, configuration: PersonalMembershipConfiguration,
-        admission: PersonalEnrollmentAdmission, endpoints: [String: [PeerRuntimeConfiguration.Endpoint]]
+        admission: PersonalEnrollmentAdmission, endpoints: [String: [PeerRuntimeConfiguration.Endpoint]],
+        featureDecisions: [PersonalFeatureDecision] = []
     ) {
         self.operationID = operationID
         self.issuerReplicaID = issuerReplicaID
@@ -24,6 +26,7 @@ package struct PersonalEnrollmentPlan: Codable, Equatable, Sendable {
         self.configuration = configuration
         self.admission = admission
         self.endpoints = endpoints
+        self.featureDecisions = featureDecisions.isEmpty ? nil : featureDecisions
     }
     package func validate() throws {
         try PersonalSyncValidation.identifier(operationID)
@@ -34,6 +37,14 @@ package struct PersonalEnrollmentPlan: Codable, Equatable, Sendable {
         try configuration.validate()
         try admission.validate()
         let members = Set(configuration.members.map(\.replicaID))
+        if let featureDecisions {
+            let features = featureDecisions.map { $0.proposal.feature }
+            guard let previousMembership, !features.isEmpty,
+                features.count <= PersonalFeatureState.registry.count,
+                features == Array(Set(features)).sorted(),
+                featureDecisions.allSatisfy({ $0.proposal.storeID == previousMembership.storeID })
+            else { throw PersonalEnrollmentError.invalid() }
+        }
         guard members.contains(issuerReplicaID), Set(endpoints.keys) == members,
             previousMembership == nil || previousMembership?.storeID == configuration.storeID,
             try JSON.encode(self).count <= 320 * 1024
@@ -81,7 +92,7 @@ package struct PersonalEnrollmentPlan: Codable, Equatable, Sendable {
         guard let fields = object as? [String: Any],
             Set(fields.keys).isSubset(of: [
                 "operationID", "issuerReplicaID", "administrator", "nonce", "previousMembership",
-                "configuration", "admission", "endpoints",
+                "configuration", "admission", "endpoints", "featureDecisions",
             ])
         else { throw PersonalEnrollmentError.invalid() }
         let value = try JSON.decode(Self.self, bytes)

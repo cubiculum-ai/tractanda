@@ -76,7 +76,7 @@ let package = Package(
             dependencies: [
                 "CTractandaPlatform", "CTractandaSetupMetadata", "TractandaCore",
                 .product(name: "Crypto", package: "swift-crypto"),
-            ]),
+            ], resources: [.copy("Resources/runtime-source-admissions.json")]),
         .target(name: "CTractandaTerminal"),
         .target(name: "TractandaLearning"),
         .target(

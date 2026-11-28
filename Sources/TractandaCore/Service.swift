@@ -2243,6 +2243,7 @@ public final class ItemService {
                     ServerFeature.attachmentText.rawValue,
                     ServerFeature.attachmentDocument.rawValue,
                     ServerFeature.attachmentDocumentContent.rawValue,
+                    ServerFeature.documentCodeBlocks.rawValue,
                     ServerFeature.documentJobs.rawValue,
                 ].filter {
                     if $0 == ServerFeature.itemChanges.rawValue { return store.supportsItemChanges }

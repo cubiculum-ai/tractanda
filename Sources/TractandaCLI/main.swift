@@ -19,6 +19,8 @@ let usage = """
       tractanda [--profile NAME | --socket PATH] cluster join --hostname TARGET_DNS [--replace-expired] [--code-file PRIVATE_FILE] [--no-wait] [--json]
       tractanda [--profile NAME | --socket PATH] cluster join-status|resume [--operation-id UUID] [--json]
       tractanda [--profile NAME | --socket PATH] cluster status [--json]
+      tractanda [--profile NAME | --socket PATH] cluster features
+      tractanda [--profile NAME | --socket PATH] cluster enable-feature FEATURE
       tractanda [--profile NAME | --socket PATH] document-runtime status|unload [--json]
       tractanda [--profile NAME | --socket PATH] memory recall --binding FILE [--limit N] [--json]
       tractanda [--profile NAME | --socket PATH] memory remember --binding FILE --fields FILE --journal NEWDIR [--json]

@@ -2,12 +2,17 @@
 """Private package-choice and hook tests; no Installer or system paths are changed."""
 import importlib.util
 import hashlib
+import json
 import os
 from pathlib import Path
+import plistlib
 import shlex
+import stat
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('tractanda_pkg', ROOT / 'scripts/build-macos-pkg.py')
@@ -15,6 +20,41 @@ builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
 
 class PackageSelectionTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'darwin', 'native Installer archive tools are macOS-only')
+    def test_private_umask_keeps_package_directories_traversable(self):
+        with tempfile.TemporaryDirectory(prefix='tractanda-pkg-directory-modes-') as temp:
+            root = Path(temp)
+            bundle, payload, scripts = (root / name for name in ('bundle', 'payload', 'scripts'))
+            bundle.mkdir()
+            scripts.mkdir()
+            (scripts / 'postinstall').write_text('#!/bin/sh\nexit 0\n')
+            (scripts / 'postinstall').chmod(0o755)
+            file = bundle / 'bin/nested/resource'
+            file.parent.mkdir(parents=True)
+            file.write_text('test resource\n')
+            (bundle / 'bundle-manifest.json').write_text('{}\n')
+            manifest = {'files': [{'path': 'bin/nested/resource', 'mode': 0o644}]}
+            previous = os.umask(0o077)
+            try:
+                with mock.patch.object(builder, 'run'):
+                    builder.stage_payload(bundle, payload, manifest)
+                component = root / 'Tractanda.pkg'
+                builder.run('/usr/bin/pkgbuild', '--root', payload, '--scripts', scripts,
+                            '--identifier', 'ai.tractanda.fixture', '--version', '1', component)
+                builder.remove_component_metadata(component, root, payload, scripts)
+            finally:
+                os.umask(previous)
+            expected = {'.', './bin', './bin/nested'}
+            listing = subprocess.check_output(['/usr/bin/lsbom', str(root / 'expanded-Tractanda/Bom')], text=True)
+            actual = {fields[0]: int(fields[1], 8) for line in listing.splitlines()
+                      if (fields := line.split('\t'))[0] in expected}
+            self.assertEqual(actual, dict.fromkeys(expected, stat.S_IFDIR | 0o755))
+            expanded = root / 'extracted'
+            builder.run('/usr/sbin/pkgutil', '--expand-full', component, expanded)
+            for name in expected:
+                self.assertEqual(stat.S_IMODE((expanded / 'Payload' / name).stat().st_mode), 0o755)
+            self.assertEqual((expanded / 'Payload/bin/nested/resource').read_text(), 'test resource\n')
+
     def test_distribution_requires_payload_and_defaults_sample_with_customization(self):
         manifest = {'version': '0.1.0', 'files': [{'size': 1024}]}
         root = builder.make_distribution(manifest, 'base.id', 'Tractanda.pkg', 'sample.id', 'Sample.pkg')
@@ -93,6 +133,87 @@ class PackageSelectionTests(unittest.TestCase):
             intent.unlink()
             subprocess.run(['/bin/sh', script, '', '', '/'], env=environment, capture_output=True, check=True)
             self.assertEqual(log.read_text().splitlines()[-1], 'start --name peer')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'native plutil is macOS-only')
+    def test_doctags_cluster_upgrade_requires_hold_and_does_not_activate(self):
+        with tempfile.TemporaryDirectory(prefix='tractanda-pkg-coordinated-') as temp:
+            root = Path(temp)
+            installation, config, base, scripts, store = (root / name for name in (
+                'Installation', 'Configuration', 'Software', 'scripts', 'store'))
+            previous, candidate = (base / 'releases' / name for name in ('previous', 'candidate'))
+            for directory in (previous, candidate / 'bin', installation / 'receipts', config, scripts, store):
+                directory.mkdir(parents=True)
+            setup = candidate / 'bin/tractanda-setup'
+            setup.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALL_LOG"\n')
+            setup.chmod(0o755)
+            manifest = previous / 'bundle-manifest.json'
+            manifest.write_text(json.dumps({'canonicalFormats': {'capabilities': ['existing']}}))
+            next_manifest = candidate / 'bundle-manifest.json'
+            next_manifest.write_text('{}')
+            digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+            (config / 'connections.json').write_text('{"defaultProfile":"production"}')
+            (store / 'canonical-reader.json').write_text('{"storeID":"test-store"}')
+            receipt = installation / 'receipts/production.json'
+            details = {'instance': 'production', 'state': 'active', 'store': str(store), 'release': str(previous),
+                       'manifestSHA256': digest(manifest), 'peerRuntimeConfiguration': {'path': '/fixture'}}
+            receipt.write_text(json.dumps(details))
+            for name, value in {'release-path': str(candidate), 'setup-sha256': digest(setup),
+                                'coordinated-capability': 'tractanda.document-doctags-code.v1',
+                                'manifest-sha256': digest(next_manifest)}.items():
+                (scripts / name).write_text(value + '\n')
+            stat_tool = root / 'stat'
+            stat_tool.write_text('#!/bin/sh\ncase "$2" in %Op) echo 755;; %u:%Lp) echo 0:700;; *) echo 0;; esac\n')
+            stat_tool.chmod(0o755)
+            launchctl = root / 'launchctl'
+            launchctl.write_text('''#!/bin/sh
+if [ "$1" = print-disabled ]; then
+    for role in server embeddings; do printf '\t"ai.tractanda.%s.production" => %s\n' "$role" "$BOOT_STATE"; done
+    exit 0
+fi
+[ "$LOADED" = 0 ] || exit 0
+printf 'Could not find service "%s" in domain for system\n' "${2#system/}" >&2
+exit 113
+''')
+            launchctl.chmod(0o755)
+            for name in ('preinstall', 'postinstall', 'coordinated-upgrade.sh'):
+                hook = (ROOT / 'scripts/macos-package' / name).read_text()
+                for variable, target in {'base': base, 'installation': installation, 'configuration': config}.items():
+                    hook = hook.replace(f"{variable}='/Library/Tractanda/{target.name}'",
+                                        f'{variable}={shlex.quote(str(target))}')
+                hook = hook.replace('/Library /Library/Tractanda "$base"', shlex.quote(str(root)) + ' "$base"')
+                hook = hook.replace('/usr/bin/stat', shlex.quote(str(stat_tool)))
+                hook = hook.replace('/bin/launchctl', shlex.quote(str(launchctl)))
+                (scripts / name).write_text(hook)
+            calls = root / 'setup.log'
+
+            def run(name, boot='disabled', loaded='0'):
+                return subprocess.run(['/bin/sh', str(scripts / name), '', '', '/'], capture_output=True, text=True,
+                                      env=dict(os.environ, BOOT_STATE=boot, LOADED=loaded, CALL_LOG=str(calls)))
+
+            for hook in ('preinstall', 'postinstall'):
+                self.assertIn('protected coordinated maintenance hold', run(hook).stderr)
+            self.assertFalse(calls.exists())
+            directory = installation / 'coordinated-upgrades'
+            directory.mkdir(mode=0o700)
+            hold = directory / 'production.plist'
+            data = {'profile': 'tractanda.macos-coordinated-upgrade.v1', 'phase': 'quiesced',
+                    'instance': 'production', 'store': str(store), 'storeID': 'test-store',
+                    'predecessorReceiptSHA256': digest(receipt), 'predecessorManifestSHA256': digest(manifest),
+                    'candidateManifestSHA256': 'different'}
+            hold.write_bytes(plistlib.dumps(data))
+            self.assertIn('does not match this upgrade', run('preinstall').stderr)
+            data['candidateManifestSHA256'] = digest(next_manifest)
+            hold.write_bytes(plistlib.dumps(data))
+            self.assertIn('not held disabled', run('preinstall', boot='enabled').stderr)
+            self.assertIn('still loaded', run('postinstall', loaded='1').stderr)
+            self.assertEqual(run('preinstall').returncode, 0)
+            success = run('postinstall')
+            self.assertEqual(success.returncode, 0, success.stderr)
+            self.assertEqual(calls.read_text().splitlines(), [f'plan --bundle {candidate} --name production'])
+            details.pop('peerRuntimeConfiguration')
+            receipt.write_text(json.dumps(details))
+            self.assertEqual(run('postinstall').returncode, 0)
+            self.assertEqual(calls.read_text().splitlines()[-1], f'upgrade --bundle {candidate} --name production')
 
     def test_fresh_software_only_sample_and_existing_upgrade(self):
         with tempfile.TemporaryDirectory(prefix='tractanda-pkg-hook-') as temp:

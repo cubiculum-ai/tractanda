@@ -10,10 +10,22 @@ final class SetupServiceBackendTests: XCTestCase {
         var needsReload = false
         var pid: Int32 = 0
         var fragment: String
+        var startupCommands: [[String]] = []
+        var startupWait: ((Runner) throws -> Void)?
+        var afterStart: ((Runner) -> Void)?
+        var managerUnavailable = false
         var failStart = false, failDisable = false, failEnableAfterMutation = false, staysRunning = false
         init(fragment: String = "/etc/systemd/system/tractanda-server-production.service") {
             self.fragment = fragment
         }
+        func runStartup(_ executable: String, _ arguments: [String], environment: [String: String]) throws
+            -> ProcessResult
+        {
+            startupCommands.append([executable] + arguments)
+            try startupWait?(self)
+            return try run(executable, arguments, environment: environment)
+        }
+
         func run(_ executable: String, _ arguments: [String], environment: [String: String]) throws
             -> ProcessResult
         {
@@ -21,6 +33,7 @@ final class SetupServiceBackendTests: XCTestCase {
             guard executable == "/usr/bin/systemctl" else { return ProcessResult(status: 1) }
             switch arguments.first {
             case "show":
+                if managerUnavailable { return ProcessResult(status: 1, output: "Manager unavailable") }
                 return ProcessResult(
                     status: loadState == "not-found" ? 1 : 0,
                     output:
@@ -35,6 +48,7 @@ final class SetupServiceBackendTests: XCTestCase {
                 if failStart { return ProcessResult(status: 1, output: "fixture execution failure") }
                 activeState = "active"
                 pid = 4242
+                afterStart?(self)
             case "stop":
                 if !staysRunning {
                     activeState = "inactive"
@@ -73,6 +87,8 @@ final class SetupServiceBackendTests: XCTestCase {
         let text = String(decoding: bytes, as: UTF8.self)
         XCTAssertTrue(text.contains("User=daemon\n"))
         XCTAssertTrue(text.contains("Type=exec\n"))
+        XCTAssertTrue(text.contains("TimeoutStartSec=infinity\n"))
+        XCTAssertTrue(text.contains("TimeoutStopSec=45s\n"))
         XCTAssertTrue(text.contains("\"/var/lib/a b/\\\"q\\\"\\\\x%%t$$HOME\""))
         XCTAssertTrue(text.contains("Environment=\"VALUE=$HOME%%t\""))
         XCTAssertTrue(text.contains("RuntimeDirectory=tractanda/production\nRuntimeDirectoryMode=0711"))
@@ -111,6 +127,7 @@ final class SetupServiceBackendTests: XCTestCase {
         let broker = String(
             decoding: try manager.authenticationDefinition(instance: "production"), as: UTF8.self)
         XCTAssertTrue(broker.contains("User=root\n"))
+        XCTAssertTrue(broker.contains("TimeoutStartSec=infinity\n"))
         XCTAssertTrue(
             broker.contains(
                 "\"/opt/tractanda/current/bin/tractanda-auth-helper\" \"--socket\" \"/run/tractanda-auth-production/auth.sock\" \"--allowed-user\" \"daemon\""
@@ -126,13 +143,21 @@ final class SetupServiceBackendTests: XCTestCase {
                     "/opt/tractanda/current/models/pinned",
                 ]), as: UTF8.self)
         XCTAssertTrue(embedding.contains("User=daemon\n"))
+        XCTAssertTrue(embedding.contains("TimeoutStartSec=infinity\n"))
         XCTAssertFalse(embedding.contains("RuntimeDirectory="))
     }
 
     func testStartReloadsChecksEnablesAndVerifiesActualManagerState() throws {
         let runner = Runner()
+        runner.startupWait = { _ in
+            let child = FoundationProcessRunner(timeout: 0.001)
+            let result = try child.runStartup("/bin/sleep", ["0.1"], environment: [:])
+            XCTAssertEqual(result.status, 0)
+        }
         let service = backend(runner)
         try service.load("production")
+        XCTAssertEqual(
+            runner.startupCommands, [["/usr/bin/systemctl", "start", "tractanda-server-production.service"]])
         XCTAssertEqual(
             runner.calls.map { $0.1.first! }, ["daemon-reload", "show", "enable", "start", "show"])
         XCTAssertTrue(runner.calls.allSatisfy { $0.0 == "/usr/bin/systemctl" && !$0.1.contains("--user") })
@@ -160,12 +185,49 @@ final class SetupServiceBackendTests: XCTestCase {
     func testFailedStartDisablesBootAndLeavesStoppedWithoutOldProgramRestart() throws {
         let runner = Runner()
         runner.failStart = true
-        XCTAssertThrowsError(try backend(runner).load("production"))
+        XCTAssertThrowsError(try backend(runner).load("production")) { error in
+            XCTAssertTrue(error.localizedDescription.contains("fixture execution failure"))
+        }
         XCTAssertEqual(runner.enabled, "disabled")
         XCTAssertEqual(runner.activeState, "inactive")
         XCTAssertEqual(runner.calls.filter { $0.1.first == "start" }.count, 1)
         XCTAssertTrue(
             runner.calls.contains { $0.1 == ["disable", "--now", "tractanda-server-production.service"] })
+    }
+
+    func testCancelledStartupStopsTheOwnedJobAndPreservesCancellation() {
+        let runner = Runner()
+        runner.startupWait = { fixture in
+            fixture.activeState = "activating"
+            throw SetupError("Startup helper cancelled by the operator.")
+        }
+        XCTAssertThrowsError(try backend(runner).load("production")) { error in
+            XCTAssertEqual(error.localizedDescription, "Startup helper cancelled by the operator.")
+        }
+        XCTAssertEqual(
+            runner.calls.map { $0.1.first! }, ["daemon-reload", "show", "enable", "show", "disable", "show"])
+        XCTAssertEqual(runner.enabled, "disabled")
+        XCTAssertEqual(runner.activeState, "inactive")
+    }
+
+    func testManagerFailureOrLostOwnershipAfterStartRefusesReadinessAndMutation() {
+        for managerUnavailable in [false, true] {
+            let runner = Runner()
+            runner.afterStart = { fixture in
+                if managerUnavailable {
+                    fixture.managerUnavailable = true
+                } else {
+                    fixture.loadState = "not-found"
+                    fixture.fragment = ""
+                    fixture.activeState = "inactive"
+                    fixture.pid = 0
+                }
+            }
+            XCTAssertThrowsError(try backend(runner).load("production")) { error in
+                XCTAssertTrue(error.localizedDescription.contains("boot disablement could not be verified"))
+            }
+            XCTAssertFalse(runner.calls.contains { $0.1.first == "disable" })
+        }
     }
 
     func testPartialEnableFailureDisablesBootAndReportsFailedCleanup() throws {

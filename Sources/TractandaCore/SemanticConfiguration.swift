@@ -144,7 +144,10 @@ final class SemanticConfigurationStore {
     }
 
     /// Reusing an operation ID with the already-effective configuration is an idempotent retry.
-    func configure(_ candidate: SemanticConfiguration, expectedConfigurationID: String?) throws
+    func configure(
+        _ candidate: SemanticConfiguration, expectedConfigurationID: String?,
+        expectedConfiguration: SemanticConfiguration? = nil
+    ) throws
         -> SemanticConfiguration
     {
         let candidate = try candidate.normalized()
@@ -157,7 +160,9 @@ final class SemanticConfigurationStore {
                 }
                 return current
             }
-            guard current?.configurationID == expectedConfigurationID else {
+            guard current?.configurationID == expectedConfigurationID,
+                expectedConfiguration == nil || current == expectedConfiguration
+            else {
                 throw TractandaError(
                     "configurationConflict", "Semantic configuration changed; read status and retry.")
             }
@@ -217,6 +222,45 @@ final class SemanticConfigurationStore {
                 try JSON.encode(ledger),
                 to: maintenanceURL)
             return true
+        }
+    }
+}
+
+/// The installer runs this as the existing service custodian with the store
+/// stopped. The normal configuration CAS and canonical writer lock remain in use.
+package enum StoppedBundledEmbeddingUpgrade {
+    package static func apply(
+        root: URL, ownerUID: UInt32, expected: Data, candidate: Data
+    ) throws {
+        guard expected.count <= 65_536, candidate.count <= 65_536 else {
+            throw TractandaError("semanticConfiguration", "Bundled runtime transition exceeds its bound.")
+        }
+        let original = try JSON.decode(SemanticConfiguration.self, expected).normalized()
+        let revised = try JSON.decode(SemanticConfiguration.self, candidate).normalized()
+        let historicalSuffix = ":vmlx-61a4b20d4ad01b10466e8fc94c50402a9f994430"
+        let revisedPrefix = original.modelRevision.dropLast(historicalSuffix.count) + ":runtime-code-"
+        let runtimeCode = revised.modelRevision.dropFirst(revisedPrefix.count)
+        var sameRecipe = original
+        sameRecipe.modelRevision = revised.modelRevision
+        sameRecipe.configurationID = revised.configurationID
+        sameRecipe.operationID = revised.operationID
+        guard original.model == "tractanda-granite-embedding-311m-multilingual-r2-vmlx-fp32-44399559",
+            original.modelRevision.hasSuffix(historicalSuffix),
+            revised.modelRevision.hasPrefix(revisedPrefix),
+            runtimeCode.utf8.count == 64,
+            runtimeCode.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+            revised.configurationID != original.configurationID, revised.operationID != original.operationID,
+            revised == sameRecipe
+        else {
+            throw TractandaError("semanticConfiguration", "The stopped bundled model recipe changed.")
+        }
+        try CanonicalReaderRequirement.withWriterLock(root: root, ownerUID: ownerUID) {
+            let store = SemanticConfigurationStore(storeRoot: root)
+            _ = try store.configure(
+                revised, expectedConfigurationID: original.configurationID, expectedConfiguration: original)
+            guard try store.load() == revised else {
+                throw TractandaError("semanticConfiguration", "Cannot verify the configured bundled runtime.")
+            }
         }
     }
 }

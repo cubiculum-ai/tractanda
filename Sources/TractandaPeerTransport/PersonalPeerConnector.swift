@@ -135,6 +135,7 @@ package enum PersonalPeerConnector {
         guard pairing.tls.role == .initiator else {
             throw TractandaError("invalidPeerRole", "Only the configured initiator can connect.")
         }
+        let purpose = PersonalEnrollmentTransportPurpose(pairing.tls.profile.purpose)
         let owner = PersonalPeerConnectOwner()
         let end =
             NIODeadline.now()
@@ -152,46 +153,58 @@ package enum PersonalPeerConnector {
             try Task.checkCancellation()
             var failure: any Error = TractandaError("connectionFailed", "No peer address connected.")
             for (index, address) in addresses.enumerated() {
-                try Task.checkCancellation()
-                let budget = try remaining()
-                let state = PersonalPeerConnectState()
-                guard owner.begin(state) else { throw CancellationError() }
-                do {
-                    // A dead first address cannot consume every remaining address's opportunity.
-                    let share = max(
-                        1,
-                        min(
-                            Int64(connectSeconds * 1_000_000_000),
-                            budget / Int64(addresses.count - index)))
-                    let channel = try await ClientBootstrap(group: group)
-                        .connectTimeout(.nanoseconds(share))
-                        .channelInitializer { channel in
-                            guard state.attach(channel) else {
-                                channel.close(promise: nil)
-                                return channel.eventLoop.makeFailedFuture(
-                                    TractandaError("cancelled", "Peer connection cancelled."))
-                            }
-                            return PersonalPeerConnection.install(
-                                on: channel, pairing: pairing,
-                                operations: operations, limits: limits
-                            ).map { state.installed($0) }
-                        }.connect(to: address).get()
-                    let handshake = min(try remaining(), Int64(limits.handshakeSeconds * 1_000_000_000))
-                    let deadline = channel.eventLoop.scheduleTask(in: .nanoseconds(handshake)) {
-                        state.cancel(code: "deadlineExceeded")
+                offers: for generation in operations.supportedProtocols(for: purpose) {
+                    try Task.checkCancellation()
+                    let budget = try remaining()
+                    let state = PersonalPeerConnectState()
+                    guard owner.begin(state) else { throw CancellationError() }
+                    do {
+                        // A dead first address cannot consume every remaining address's opportunity.
+                        let share = max(
+                            1,
+                            min(
+                                Int64(connectSeconds * 1_000_000_000),
+                                budget / Int64(addresses.count - index)))
+                        let channel = try await ClientBootstrap(group: group)
+                            .connectTimeout(.nanoseconds(share))
+                            .channelInitializer { channel in
+                                guard state.attach(channel) else {
+                                    channel.close(promise: nil)
+                                    return channel.eventLoop.makeFailedFuture(
+                                        TractandaError("cancelled", "Peer connection cancelled."))
+                                }
+                                return PersonalPeerConnection.install(
+                                    on: channel, pairing: pairing,
+                                    operations: operations, limits: limits, offering: generation
+                                ).map { state.installed($0) }
+                            }.connect(to: address).get()
+                        let handshake = min(try remaining(), Int64(limits.handshakeSeconds * 1_000_000_000))
+                        let deadline = channel.eventLoop.scheduleTask(in: .nanoseconds(handshake)) {
+                            state.cancel(code: "deadlineExceeded")
+                        }
+                        defer { deadline.cancel() }
+                        let connection = try state.connection(for: channel)
+                        _ = try await connection.ready.get()
+                        try Task.checkCancellation()
+                        _ = try remaining()
+                        _ = try state.connection(for: channel)
+                        return connection
+                    } catch {
+                        let error = state.error(error)
+                        // No next candidate begins before this one's close has actually completed.
+                        await state.close()
+                        try Task.checkCancellation()
+                        switch error {
+                        case PersonalPeerNegotiationError.helloDeclined:
+                            failure = TractandaError(
+                                "incompatiblePeer", "Authenticated peer declined the personal protocol.")
+                        case PersonalPeerNegotiationError.localPolicy(let reason):
+                            failure = reason
+                        default:
+                            failure = error
+                            break offers
+                        }
                     }
-                    defer { deadline.cancel() }
-                    let connection = try state.connection(for: channel)
-                    _ = try await connection.ready.get()
-                    try Task.checkCancellation()
-                    _ = try remaining()
-                    _ = try state.connection(for: channel)
-                    return connection
-                } catch {
-                    failure = state.error(error)
-                    // No next candidate begins before this one's close has actually completed.
-                    await state.close()
-                    try Task.checkCancellation()
                 }
             }
             throw failure

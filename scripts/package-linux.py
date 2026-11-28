@@ -489,7 +489,7 @@ def public_assets(root):
             raise ValueError('Missing/changed reviewed macOS-parity public asset: ' + relative)
 
 
-def full_components(root, spec, rows, embedding_runner=None):
+def full_components(root, spec, rows, embedding_runner=None, arch=None):
     names = {v['path'] for v in rows}
     if not any(v.startswith('bin/Tractanda_TractandaWeb.resources/') or v.startswith('bin/Tractanda_TractandaWeb.bundle/') for v in names):
         raise ValueError('The web resource bundle is mandatory.')
@@ -509,14 +509,18 @@ def full_components(root, spec, rows, embedding_runner=None):
                          and name != 'models/manifest.json' and name not in allowed_model_paths}
     if unexpected_models:
         raise ValueError('Payload contains unpinned model files: ' + ', '.join(sorted(unexpected_models)[:3]))
+    embedding_receipt_path = root / 'licenses/RuntimeSources/embeddings.json'
+    embedding_receipt = MAC.selected_runtime_receipt(embedding_receipt_path) if embedding_receipt_path.exists() else None
     embedding = MAC.embedding_descriptor(root / 'bin/tractanda-embeddings', embedding_dir if has_embedding else None,
-                                         runner=embedding_runner)
+                                         runner=embedding_runner, runtime_source=embedding_receipt,
+                                         platform='linux', arch=ARCH[arch][0] if arch else None)
     document = spec['documentExtraction']
     if (not isinstance(document, dict) or document.get('converterPath') != 'bin/tractanda-document-converter'
             or document.get('modelDirectory') != 'models/granite-docling-258m-mlx'
             or document.get('workerPoolProtocol') != 'tractanda.native-document-pool.v1'
             or document.get('modelManifestSHA256') != MAC.MODEL_MANIFEST_SHA
-            or document.get('runtimePatchManifestSHA256') != MAC.PATCH_MANIFEST_SHA):
+            or (document.get('runtimeSource') is None
+                and document.get('runtimePatchManifestSHA256') != MAC.PATCH_MANIFEST_SHA)):
         raise ValueError('Complete pinned local document descriptor is mandatory.')
     if digest(ROOT / MAC.MODEL_MANIFEST) != MAC.MODEL_MANIFEST_SHA:
         raise ValueError('Pinned Docling source model manifest changed.')
@@ -526,8 +530,17 @@ def full_components(root, spec, rows, embedding_runner=None):
         MAC.validate_docling_model(document_dir)
     required = list(spec['runtimeNotices']) + list(document.get('noticePaths', [])) + [
         'licenses/Granite/' + v for v in ('LICENSE', 'README.md', 'NOTICE', 'Gemma-Terms.html', 'Gemma-Prohibited-Use-Policy.html')]
-    for key, expected in [('modelManifestPath', MAC.MODEL_MANIFEST_SHA), ('runtimePatchManifestPath', MAC.PATCH_MANIFEST_SHA),
-                          ('runtimePatchPath', document.get('runtimePatchSHA256'))]:
+    provenance_files = [('modelManifestPath', MAC.MODEL_MANIFEST_SHA)]
+    if document.get('runtimeSource') is not None:
+        summary = document['runtimeSource']
+        receipt = MAC.selected_runtime_receipt(root / safe_path(summary['sourceManifestPath']))
+        if summary != MAC.runtime_source_payload(receipt, 'documents', 'linux', ARCH[arch][0]):
+            raise ValueError('Document selected runtime source/admission differs.')
+        MAC.verify_selected_runtime_candidate(root / 'bin/tractanda-document-converter', receipt, embedding_runner)
+    else:
+        provenance_files += [('runtimePatchManifestPath', MAC.PATCH_MANIFEST_SHA),
+                             ('runtimePatchPath', document.get('runtimePatchSHA256'))]
+    for key, expected in provenance_files:
         path = safe_path(document[key])
         if path not in names or not re.fullmatch(r'[0-9a-f]{64}', expected or '') or digest(root / path) != expected:
             raise ValueError('Document model/runtime provenance bytes differ: ' + path)
@@ -596,7 +609,7 @@ def assemble(payload, spec_path, output, arch, maximum, embedding_runner=None, i
             raise ValueError('The .17 one-time migration executable is required.')
         elf(payload / bridge['path'], arch, build_os)
     closure = runtime_closure(payload, rows, arch, spec['dynamicLoads'], build_os)
-    embedding, document = full_components(payload, spec, rows, embedding_runner=embedding_runner)
+    embedding, document = full_components(payload, spec, rows, embedding_runner=embedding_runner, arch=arch)
     if build_os == PRIMARY_BUILD_OS and run([payload / 'bin/tractanda-setup', '--linux-build-os']).strip() != build_os:
         raise ValueError('Actual Setup was compiled for a different Linux execution baseline.')
     formats = json.loads(run([payload / 'bin/tractanda-setup', '--canonical-format-support']), object_pairs_hook=unique)

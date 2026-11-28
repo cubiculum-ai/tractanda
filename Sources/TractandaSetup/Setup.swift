@@ -150,6 +150,11 @@ public struct BundleManifest: Codable, Equatable, Sendable {
             throw SetupError("Bundle is missing the Tractanda web resource bundle.")
         }
         try canonicalFormats?.validate()
+        if let canonicalFormats {
+            _ = try SetupCanonicalPublishing.initialPackageSupport(canonicalFormats, version: version)
+        } else if version == SetupDocTagsPackageTransition.target {
+            throw SetupError("The frozen .22 package requires explicit DocTags compatibility metadata.")
+        }
         guard (modelProvisioningManifestPath == nil) == (modelProvisioningManifestSHA256 == nil) else {
             throw SetupError("Model provisioning descriptor is incomplete.")
         }
@@ -159,6 +164,10 @@ public struct BundleManifest: Codable, Equatable, Sendable {
             else {
                 throw SetupError("Model provisioning manifest must be digest-bound release data.")
             }
+        }
+        if validation == .current {
+            try embedding?.runtimeSource?.requireAdmission(
+                component: "embeddings", platform: platform, arch: arch)
         }
         try embedding?.validate(files: files, provisioned: modelProvisioningManifestPath != nil)
         if let documentExtraction {
@@ -171,8 +180,9 @@ public struct BundleManifest: Codable, Equatable, Sendable {
                     [
                         documentExtraction.converterPath, documentExtraction.modelManifestPath,
                         documentExtraction.runtimePatchManifestPath, documentExtraction.runtimePatchPath,
-                    ]
+                    ].compactMap { $0 }
                     + documentExtraction.noticePaths
+                    + [documentExtraction.runtimeSource?.sourceManifestPath].compactMap { $0 }
                 for path in paths { try Self.validateRelativePath(path) }
                 guard !documentExtraction.workerProtocol.isEmpty,
                     documentExtraction.workerProtocol.utf8.count <= 128,
@@ -180,13 +190,15 @@ public struct BundleManifest: Codable, Equatable, Sendable {
                         ?? true,
                     !documentExtraction.runtimeRepository.isEmpty,
                     documentExtraction.runtimeRepository.utf8.count <= 256,
-                    !documentExtraction.runtimePatchIdentifier.isEmpty,
-                    documentExtraction.runtimePatchIdentifier.utf8.count <= 128,
+                    documentExtraction.runtimeSource != nil
+                        || (documentExtraction.runtimePatchIdentifier.map {
+                            !$0.isEmpty && $0.utf8.count <= 128
+                        } ?? false),
                     documentExtraction.noticePaths.count <= 128,
                     [
                         documentExtraction.modelManifestSHA256, documentExtraction.runtimePatchManifestSHA256,
                         documentExtraction.runtimePatchSHA256,
-                    ].allSatisfy({
+                    ].compactMap { $0 }.allSatisfy({
                         $0.utf8.count == 64 && $0.utf8.allSatisfy(asciiHex)
                     }),
                     paths.allSatisfy({ path in files.contains(where: { $0.path == path }) }),
@@ -465,16 +477,73 @@ public struct DocumentExtractionPayload: Codable, Equatable, Sendable {
     public let modelManifestPath: String
     public let modelManifestSHA256: String
     public let runtimeRepository: String
-    public let runtimePatchManifestPath: String
-    public let runtimePatchManifestSHA256: String
-    public let runtimePatchIdentifier: String
-    public let runtimePatchPath: String
-    public let runtimePatchSHA256: String
+    public let runtimePatchManifestPath: String?
+    public let runtimePatchManifestSHA256: String?
+    public let runtimePatchIdentifier: String?
+    public let runtimePatchPath: String?
+    public let runtimePatchSHA256: String?
     public let noticePaths: [String]
+    public var runtimeSource: RuntimeSourcePayload? = nil
 
-    public static let pinned = descriptor(identity: DocumentConverterIdentity())
-    static let legacyPinned = descriptor(identity: DocumentConverterIdentity(), workerPoolProtocol: nil)
-    var supportedReceipt: Bool { self == .pinned || self == .legacyPinned }
+    private enum HistoricalLinuxArchitecture: String {
+        case amd64 = "x86_64"
+        case arm64
+    }
+
+    /// This published poc.20 wire identity is independent of current SDK defaults.
+    private static func historicalIdentity(converterSuffix: String = "") -> DocumentConverterIdentity {
+        let json = """
+            {
+              "converter": "tractanda.docling-native.v2-idefics3-gelu-f32\(converterSuffix)",
+              "model": "ibm-granite/granite-docling-258M-mlx",
+              "modelRevision": "a8b999991fe8c521a0cec749973414eaaf823731",
+              "runtimeRevision": "61a4b20d4ad01b10466e8fc94c50402a9f994430",
+              "preprocessing": "opaque-rgb-content-crop-hf4561-pillow123-grid-v2",
+              "parser": "doctags-strict-v1"
+            }
+            """
+        // The document and every possible suffix are compiled literals.
+        return try! JSONDecoder().decode(DocumentConverterIdentity.self, from: Data(json.utf8))
+    }
+
+    private static func historicalLinuxIdentity(
+        arch: HistoricalLinuxArchitecture, linuxBuildOS: LinuxBuildBaseline
+    ) -> DocumentConverterIdentity {
+        let digest: String
+        switch (linuxBuildOS, arch) {
+        case (.debian13, .amd64):
+            digest = "4d5b73350265f8c8d00fd14c84bb52865a218113ecf4407d500c021e55cc5f44"
+        case (.debian13, .arm64):
+            digest = "fc12ebc137327bb8a9cecabde2a8334cbadc8ab132f2af59eaad53e73a6ed814"
+        case (.kaliRolling, .amd64):
+            digest = "40a8cdf0183c964537ab76eeaecdc859c7f05803671adf7d81257b559f338a31"
+        case (.kaliRolling, .arm64):
+            digest = "f192ea147689436fa83fbdf51f48b132c60a38b41c699e8ca5ef9fe2b92bfca2"
+        }
+        return historicalIdentity(converterSuffix: "+linux-raster." + digest)
+    }
+
+    private static let hostHistoricalIdentity: DocumentConverterIdentity = {
+        #if os(Linux) && arch(x86_64)
+            historicalLinuxIdentity(arch: .amd64, linuxBuildOS: .compiled)
+        #elseif os(Linux) && arch(arm64)
+            historicalLinuxIdentity(arch: .arm64, linuxBuildOS: .compiled)
+        #else
+            historicalIdentity()
+        #endif
+    }()
+    public static let pinned = descriptor(identity: hostHistoricalIdentity)
+    static let legacyPinned = descriptor(identity: hostHistoricalIdentity, workerPoolProtocol: nil)
+    var supportedReceipt: Bool {
+        if let source = runtimeSource {
+            do {
+                try source.requireAdmission(component: "documents")
+                try validateSourceIdentity()
+                return true
+            } catch { return false }
+        }
+        return self == .pinned || self == .legacyPinned
+    }
 
     private static func descriptor(
         identity: DocumentConverterIdentity,
@@ -503,24 +572,47 @@ public struct DocumentExtractionPayload: Codable, Equatable, Sendable {
     func validatePlatform(
         platform: String, arch: String, linuxBuildOS: LinuxBuildBaseline = .debian13
     ) throws {
-        let expected: String?
+        if let source = runtimeSource {
+            try source.requireAdmission(component: "documents", platform: platform, arch: arch)
+            try validateSourceIdentity()
+            return
+        }
+        let expected: DocumentConverterIdentity?
         if platform == "macos", arch == "arm64" {
-            expected = "tractanda.docling-native.v2-idefics3-gelu-f32"
-        } else if platform == "linux" {
-            expected = DocumentConverterIdentity.approvedLinuxConverter(
-                architecture: arch, baseline: linuxBuildOS)
+            expected = Self.historicalIdentity()
+        } else if platform == "linux", let arch = HistoricalLinuxArchitecture(rawValue: arch) {
+            expected = Self.historicalLinuxIdentity(arch: arch, linuxBuildOS: linuxBuildOS)
         } else {
             expected = nil
         }
-        let current = DocumentConverterIdentity()
-        guard let expected, identity.converter == expected,
-            identity.model == current.model, identity.modelRevision == current.modelRevision,
-            identity.runtimeRevision == current.runtimeRevision,
-            identity.preprocessing == current.preprocessing, identity.parser == current.parser
-        else {
+        guard identity == expected else {
             throw SetupError(
-                "Document payload is not the finite current profile for its platform/architecture.")
+                "Document payload is not the finite legacy profile for its platform/architecture/baseline.")
         }
+        try identity.validate()
+    }
+
+    private func validateSourceIdentity() throws {
+        let current = DocumentConverterIdentity()
+        guard let source = runtimeSource, runtimePatchManifestPath == nil,
+            runtimePatchManifestSHA256 == nil, runtimePatchIdentifier == nil,
+            runtimePatchPath == nil, runtimePatchSHA256 == nil,
+            identity.runtimeRevision == source.runtimeCodeSHA256,
+            identity.converter == "tractanda.docling-native.v3-shared-source",
+            identity.model == current.model, identity.modelRevision == current.modelRevision,
+            identity.preprocessing == current.preprocessing, identity.parser == current.parser,
+            converterPath == "bin/tractanda-document-converter",
+            workerProtocol == "tractanda.native-document-worker.v1",
+            workerPoolProtocol == "tractanda.native-document-pool.v1",
+            modelDirectory == "models/granite-docling-258m-mlx",
+            modelManifestPath == "licenses/Docling/ModelAssets.json",
+            modelManifestSHA256 == Self.pinned.modelManifestSHA256,
+            [
+                "local-shared", "https://github.com/cubiculum-ai/vmlx-swift.git",
+                "https://github.com/osaurus-ai/vmlx-swift.git",
+            ].contains(runtimeRepository),
+            noticePaths == Self.pinned.noticePaths
+        else { throw SetupError("Unsupported selected-source document model or provenance descriptor.") }
         try identity.validate()
     }
 
@@ -533,7 +625,11 @@ public struct DocumentExtractionPayload: Codable, Equatable, Sendable {
 
     func validate(files: [BundleManifest.File], provisioned: Bool = false) throws {
         try identity.validate()
-        guard self == Self.descriptor(identity: identity) else {
+        if let source = runtimeSource {
+            try source.validate(files: files)
+            try source.requireAdmission(component: "documents")
+            try validateSourceIdentity()
+        } else if self != Self.descriptor(identity: identity) {
             throw SetupError("Unsupported document payload descriptor.")
         }
         guard Set(files.map(\.path)).count == files.count else {
@@ -553,8 +649,9 @@ public struct DocumentExtractionPayload: Codable, Equatable, Sendable {
         }
         guard let converter = entries[converterPath], converter.mode & 0o111 != 0,
             entries[modelManifestPath]?.sha256 == modelManifestSHA256,
-            entries[runtimePatchManifestPath]?.sha256 == runtimePatchManifestSHA256,
-            entries[runtimePatchPath]?.sha256 == runtimePatchSHA256,
+            runtimeSource != nil
+                || (runtimePatchManifestPath.flatMap { entries[$0]?.sha256 } == runtimePatchManifestSHA256
+                    && runtimePatchPath.flatMap { entries[$0]?.sha256 } == runtimePatchSHA256),
             noticePaths.allSatisfy({ entries[$0] != nil }),
             files.contains(where: {
                 ($0.path.hasPrefix("bin/TractandaDocuments_TractandaDocumentConverter.bundle/")

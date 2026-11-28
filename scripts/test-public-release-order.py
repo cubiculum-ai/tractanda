@@ -22,7 +22,9 @@ class PublicReleaseTests(unittest.TestCase):
 
     def test_publication_and_source_pages_verification_precede_install(self):
         with tempfile.TemporaryDirectory() as temporary:
-            state = {'directory': temporary, 'configuration': {}, 'version': '0.1.0-poc.16',
+            # macOS may spell the temporary directory through /var -> /private/var.
+            # Managed release state records the physical directory used by its storage checks.
+            state = {'directory': str(Path(temporary).resolve()), 'configuration': {}, 'version': '0.1.0-poc.16',
                      'commit': 'a' * 40, 'tree': 'b' * 40, 'status': 'ready', 'steps': {},
                      'delivery': R.delivery.public_fresh()}
             p = R.Pipeline(state); observed = []
@@ -49,6 +51,29 @@ class PublicReleaseTests(unittest.TestCase):
             self.assertLess(observed.index('saved-complete'), observed.index('retention'))
             self.assertNotIn('install-authorization', state['steps'])
             self.assertEqual(state['status'], 'complete')
+
+    def test_publication_only_completes_after_pages_without_updating_the_host(self):
+        settings = {'installAfterPublication': False}
+        plan = [name for name in R.PUBLIC_STEPS if name not in ('install', 'health')]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = {'directory': str(Path(temporary).resolve()), 'configuration': settings,
+                     'version': '0.1.0-poc.24', 'commit': 'a' * 40, 'tree': 'b' * 40,
+                     'status': 'ready', 'steps': {name: {} for name in plan if name != 'cleanup'},
+                     'delivery': R.delivery.public_fresh()}
+            pipeline = R.Pipeline(state)
+            with patch.object(R, 'git', side_effect=['a' * 40, '']), patch.object(R, 'record_release_retention'), \
+                    patch.object(pipeline, 'prepare_disposable'), patch.object(pipeline, 'verify_promoted_bundle'), \
+                    patch.object(pipeline, 'verify_artifacts'), patch.object(pipeline, 'save'), \
+                    patch.object(pipeline, 'cleanup', return_value={}), patch.object(pipeline, 'install') as install, \
+                    patch.object(pipeline, 'health') as health:
+                pipeline.run()
+            install.assert_not_called()
+            health.assert_not_called()
+            self.assertEqual(state['status'], 'complete')
+            self.assertEqual(state['plannedSteps'], plan)
+            self.assertEqual(list(state['steps']), plan)
+        with self.assertRaisesRegex(ValueError, 'boolean'):
+            R.public_steps({'installAfterPublication': 'false'})
 
     def test_install_refuses_missing_published_source_or_pages(self):
         with tempfile.TemporaryDirectory() as temporary:

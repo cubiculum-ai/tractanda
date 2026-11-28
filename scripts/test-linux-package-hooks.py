@@ -209,15 +209,34 @@ class PackageHookTests(unittest.TestCase):
             post = self.harness.run("tractanda.postinst.in", *args)
             self.assertEqual(post.returncode, 0, (args, post.stderr))
             records = self.harness.records()
-            self.assertEqual(records[0]["args"], ["-I", "-", "configure-helper", str(self.harness.helper)])
+            self.assertEqual(records[0]["args"][:4], ["-I", "-", "configure-helper", str(self.harness.helper)])
+            self.assertEqual(len(records[0]["args"]), 5)
             self.assertEqual(records[1]["args"][:2], ["--package-lifecycle", "configure"])
+            self.assertEqual(records[1]["args"][3], records[0]["args"][4])
             self.assertEqual(records[1]["descriptor"], DESCRIPTOR + "\n")
 
     def test_uuidd_configuration_failure_prevents_setup_restart(self):
         self.harness.env["MOCK_PYTHON_EXIT"] = "42"
         result = self.harness.run("tractanda.postinst.in", "configure")
         self.assertEqual(result.returncode, 42)
-        self.assertEqual(self.harness.records(), [{"program": "python-hook", "args": ["-I", "-", "configure-helper", str(self.harness.helper)]}])
+        [record] = self.harness.records()
+        self.assertEqual(record["program"], "python-hook")
+        self.assertEqual(record["args"][:4], ["-I", "-", "configure-helper", str(self.harness.helper)])
+        self.assertEqual(len(record["args"]), 5)
+
+    def test_selected_source_maintainer_revision_two_uses_same_exact_predecessor_bridge(self):
+        result = self.harness.run("tractanda.preinst.in", "upgrade", "0.1.0~poc.20-1", "0.1.0~poc.21-2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [record] = self.harness.records()
+        self.assertEqual(record["args"][2], "legacy-preinst-helper")
+        self.assertEqual(record["args"][5], "0.1.0~poc.20-1")
+
+    def test_doctags_upgrade_never_invokes_old_setup_with_new_compatibility_descriptor(self):
+        result = self.harness.run("tractanda.preinst.in", "upgrade", "0.1.0~poc.21-2", "0.1.0~poc.22-1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [record] = self.harness.records()
+        self.assertEqual(record["args"][2], "doctags-preinst")
+        self.assertEqual(record["args"][-1], "0.1.0~poc.21-2")
 
     def test_prerm_and_abort_events_route_finitely(self):
         for hook, args, expected in (
@@ -381,6 +400,281 @@ class SystemctlInventoryTests(unittest.TestCase):
                     mock.patch.object(fallback.subprocess, "run", return_value=subprocess.CompletedProcess([], code, out, err)), \
                     self.assertRaises(SystemExit):
                 fallback.run_systemctl(query)
+
+
+class SelectedSourceRuntimeUpgradeTests(unittest.TestCase):
+    def fixtures(self):
+        model_revision = ("44399559930365213510b1ee2eb15ded83374f0e:weights-bf16:compute-f32:"
+                          + "a" * 64)
+        old_embedding = {
+            "backend": "vmlx-granite-embedding-f32-v1", "modelDirectory": "models/granite",
+            "model": "granite", "dimensions": 768,
+            "modelRevision": model_revision + ":vmlx-61a4b20d4ad01b10466e8fc94c50402a9f994430",
+        }
+        old_document = {
+            "converterPath": "bin/tractanda-document-converter",
+            "modelDirectory": "models/granite-docling", "modelManifestPath": "licenses/model.json",
+            "modelManifestSHA256": "b" * 64, "runtimeRepository": "osaurus-ai/vmlx-swift",
+            "runtimePatchManifestPath": "licenses/patches.json", "runtimePatchPath": "licenses/runtime.patch",
+            "runtimePatchManifestSHA256": "c" * 64, "runtimePatchSHA256": "d" * 64,
+            "runtimePatchIdentifier": "patch", "noticePaths": ["licenses/NOTICE"],
+            "workerProtocol": "tractanda.native-document-worker.v1",
+            "identity": {
+                "converter": "historical", "model": "granite-docling", "modelRevision": "e" * 40,
+                "runtimeRevision": "f" * 40, "parser": "doctags-strict-v1",
+                "preprocessing": "opaque-rgb-content-crop-hf4561-pillow123-grid-v2",
+            },
+        }
+        original = {
+            **json.loads(DESCRIPTOR), "version": "0.1.0-poc.20", "embedding": old_embedding,
+            "documentExtraction": old_document,
+        }
+        manifest = {key: original[key] for key in ("version", "arch", "canonicalFormats", "embedding")}
+        manifest["documentExtraction"] = {**old_document, "workerPoolProtocol": "tractanda.native-document-pool.v1"}
+        raw = json.dumps(manifest).encode()
+        original["manifestSHA256"] = hashlib.sha256(raw).hexdigest()
+        source = {
+            "schema": "tractanda.runtime-source-payload.v1", "vmlxRevision": "a" * 40, "mlxRevision": "b" * 40,
+            "runtimeCodeSHA256": "c" * 64, "executionSHA256": "d" * 64, "sourceReceiptSHA256": "e" * 64,
+            "sourceManifestSHA256": "f" * 64, "qualificationSHA256": "1" * 64,
+        }
+        selected_document = {key: value for key, value in old_document.items() if not key.startswith("runtimePatch")}
+        selected_document["runtimeRepository"] = "local-shared"
+        selected_document["runtimeSource"] = {**source, "sourceManifestPath": "licenses/RuntimeSources/documents.json"}
+        selected_document["identity"] = {
+            **old_document["identity"], "converter": "tractanda.docling-native.v3-shared-source",
+            "runtimeRevision": "c" * 64,
+        }
+        selected_embedding = {
+            **old_embedding, "modelRevision": model_revision + ":runtime-code-" + "c" * 64,
+            "runtimeSource": {**source, "sourceManifestPath": "licenses/RuntimeSources/embeddings.json"},
+        }
+        incoming = {
+            **original, "version": "0.1.0-poc.21", "manifestSHA256": "2" * 64,
+            "documentExtraction": selected_document, "embedding": selected_embedding,
+        }
+        state = {
+            "profile": "tractanda.package-transaction.v1", "operationID": "test",
+            "phase": "committed", "instances": [], "startupPermitted": [], "incoming": original,
+        }
+        return raw, incoming, state
+
+    def test_stopped_old_journal_keeps_exact_commitment_and_retry_never_repeats_stop(self):
+        m = module_from_template()
+        raw, incoming, state = self.fixtures()
+        original = state["incoming"]
+        stopped = {**state, "phase": "quiesced", "original": original, "incoming": None}
+
+        def read(path, *_args, **_kwargs):
+            return json.dumps(state).encode() if path == m.STATE else raw
+
+        def run(command, **kwargs):
+            if command[0] == "/usr/bin/dpkg-query":
+                return subprocess.CompletedProcess(command, 0, "install reinstreq half-installed\n0.1.0~poc.20-1\n", "")
+            self.assertEqual(command[1:], ["--package-lifecycle", "prerm-upgrade"])
+            state.update(stopped)
+            return subprocess.CompletedProcess(command, 0)
+
+        args = ["legacy-preinst-helper", "/setup", "/descriptor", "0.1.0~poc.20-1"]
+        with (mock.patch.object(m, "read_private_regular", side_effect=read),
+              mock.patch.object(m, "verify_helper"),
+              mock.patch.object(m, "validate_descriptor", return_value=incoming),
+              mock.patch.object(m.subprocess, "run", side_effect=run) as process,
+              mock.patch.object(m, "safe_state", side_effect=lambda: state),
+              mock.patch.object(m, "read_receipts", return_value={}),
+              mock.patch.object(m, "write_state") as persist):
+            self.assertEqual(m.legacy_preinst_helper(args), 0)
+            marker = state["recoveryReason"]
+            self.assertRegex(marker, r"^selected-source-runtime-pre-unpack:[0-9a-f]{64}$")
+            self.assertEqual(state["phase"], "quiesced")
+            self.assertIsNone(state["incoming"])
+            self.assertEqual(state["original"], original)
+            self.assertEqual(m.legacy_preinst_helper(args), 0)
+            self.assertEqual(process.call_count, 3)  # dpkg query twice, old stop once
+            self.assertEqual(persist.call_count, 2)
+            incoming["manifestSHA256"] = "3" * 64
+            with self.assertRaisesRegex(SystemExit, "exact quiesced transaction"):
+                m.legacy_preinst_helper(args)
+            self.assertEqual(process.call_count, 3)
+
+    def test_blocks_unreviewed_predecessor_format_model_and_preparation_before_stop(self):
+        m = module_from_template()
+        raw, incoming, state = self.fixtures()
+        previous = json.loads(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        with mock.patch.object(m, "read_private_regular", return_value=json.dumps(state).encode()):
+            for change in ("canonicalFormats", "embedding", "documentExtraction", "qualification"):
+                changed = copy.deepcopy(incoming)
+                if change == "canonicalFormats":
+                    changed[change] = {"profile": "different"}
+                elif change == "embedding":
+                    changed[change]["dimensions"] = 1024
+                elif change == "documentExtraction":
+                    changed[change]["identity"]["preprocessing"] = "opaque-rgb2048-17tiles-v1"
+                else:
+                    changed["embedding"]["runtimeSource"]["qualificationSHA256"] = "0" * 64
+                with self.subTest(change=change), self.assertRaises(SystemExit):
+                    m.source_runtime_pre_stop(previous, digest, changed)
+            with self.assertRaisesRegex(SystemExit, "exact predecessor"):
+                m.source_runtime_pre_stop(previous, "0" * 64, incoming)
+
+    def test_configure_helper_admits_only_the_exact_quiesced_selected_source_target(self):
+        m = module_from_template()
+        _old_manifest, incoming, predecessor = self.fixtures()
+        original = predecessor["incoming"]
+        helper = m.ACTIVE + "/bin/tractanda-setup"
+        descriptor = "/private-descriptor"
+        manifest = {
+            "profile": "tractanda.bundle.v1", "platform": "linux", "arch": incoming["arch"],
+            "version": incoming["version"], "canonicalFormats": incoming["canonicalFormats"],
+            "embedding": incoming["embedding"],
+            "documentExtraction": {**incoming["documentExtraction"],
+                                   "workerPoolProtocol": "tractanda.native-document-pool.v1"},
+            "files": [{"path": "bin/tractanda-setup", "mode": 0o755, "size": 16, "sha256": "a" * 64}],
+        }
+        manifest_raw = json.dumps(manifest).encode()
+        incoming["manifestSHA256"] = hashlib.sha256(manifest_raw).hexdigest()
+        serialized = json.dumps(incoming, sort_keys=True, separators=(",", ":")).encode()
+        marker = "selected-source-runtime-pre-unpack:" + hashlib.sha256(serialized).hexdigest()
+        state = {**predecessor, "phase": "quiesced", "original": original, "observed": original, "incoming": None,
+                 "operationID": "e6131d8e-d240-11f1-8766-d011e521a1ff", "recoveryReason": marker}
+        provided = copy.deepcopy(incoming)
+
+        def read(path, *_args, **_kwargs):
+            if path == m.STATE:
+                return json.dumps(state).encode()
+            if path == descriptor:
+                return json.dumps(provided).encode()
+            self.assertEqual(path, m.ACTIVE + "/bundle-manifest.json")
+            return manifest_raw
+
+        def lstat(path):
+            self.assertIn(path, (m.STATE, m.RECEIPTS))
+            if path == m.RECEIPTS:
+                raise FileNotFoundError(path)
+
+        with (mock.patch.object(m.os, "geteuid", return_value=0),
+              mock.patch.object(m.os, "lstat", side_effect=lstat),
+              mock.patch.object(m.platform, "machine", return_value="x86_64"),
+              mock.patch.object(m, "root_directory_chain"),
+              mock.patch.object(m, "hash_payload_file", return_value="a" * 64),
+              mock.patch.object(m, "read_private_regular", side_effect=read),
+              mock.patch.object(m, "safe_state", side_effect=lambda: state) as quiescence,
+              mock.patch.object(m, "write_state") as write,
+              mock.patch.object(m, "ensure_layout_aliases") as aliases,
+              mock.patch.object(m, "uuidd_configure", return_value=0)):
+            with self.assertRaisesRegex(SystemExit, "no package-state or receipt commitment"):
+                m.verify_helper(["verify-helper", helper])
+            quiescence.assert_not_called()
+            self.assertEqual(m.fallback(["configure-helper", helper, descriptor]), 0)
+            quiescence.assert_called_once()
+            aliases.assert_called_once()
+            write.assert_not_called()
+            for defect in ("marker", "descriptor", "manifest", "owner", "phase", "changed_state"):
+                with self.subTest(defect=defect):
+                    state["recoveryReason"] = marker if defect != "marker" else marker + "0"
+                    state["owner"] = None if defect != "owner" else {"pid": 121}
+                    state["phase"] = "quiesced" if defect != "phase" else "failed"
+                    provided["upgrade"] = incoming["upgrade"] if defect != "descriptor" else "coordinated-maintenance"
+                    provided["manifestSHA256"] = incoming["manifestSHA256"] if defect != "manifest" else "9" * 64
+                    quiescence.side_effect = lambda: state if defect != "changed_state" else {**state, "recoveryReason": None}
+                    with self.assertRaisesRegex(SystemExit, "no package-state or receipt commitment"):
+                        m.fallback(["configure-helper", helper, descriptor])
+            aliases.assert_called_once()
+            write.assert_not_called()
+
+
+class DocTagsCohortUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        self.module = m = module_from_template()
+        self.manifest = b'protected original manifest'
+        digest = hashlib.sha256(self.manifest).hexdigest()
+        self.original = {**json.loads(DESCRIPTOR), "version": m.DOCTAGS_SOURCE, "manifestSHA256": digest,
+                         "canonicalFormats": {"profile": "tractanda.canonical-formats.v1", "readerLevel": 20,
+                                              "writerLevel": 20, "read": [1, 2], "write": [2],
+                                              "capabilities": [], "writeCapabilities": []}}
+        self.incoming = {**self.original, "version": m.DOCTAGS_TARGET, "manifestSHA256": "b" * 64,
+                         "upgrade": "coordinated-maintenance", "canonicalFormats": {
+                             **self.original["canonicalFormats"], "capabilities": [m.DOCTAGS_CAPABILITY],
+                             "writeCapabilities": [m.DOCTAGS_CAPABILITY]}}
+        self.state = {"original": self.original, "observed": self.original, "incoming": None,
+                      "phase": "quiesced", "operationID": "aa0dad56-d249-11f1-b3e9-3805253210ca",
+                      "instances": [{"name": "production", "originalManifestSHA256": digest}]}
+        self.replicas = ["c92f9828-d050-11f1-8000-3805253210ca", "e0ca4ca2-cfed-11f1-b1b1-842f575e6ac5"]
+        store = "e0ca4be4-cfed-11f1-b1b1-842f575e6ac5"
+        self.membership = {"profile": "tractanda.personal-membership.v1", "storeID": store,
+                           "members": [{"replicaID": value} for value in self.replicas]}
+        self.profile = {"profile": "tractanda.personal-workgroup.v1", "storeID": store,
+                        "replicaID": self.replicas[0]}
+        self.preparation = {
+            "profile": "tractanda.doctags-package-preparation.v1", "storeID": store,
+            "instance": "production", "replicaID": self.replicas[0],
+            "cohortID": "5dc27900-275d-463a-bb47-93b6ddcff4ce", "transactionID": self.state["operationID"],
+            "membershipSHA256": hashlib.sha256(json.dumps(self.membership).encode()).hexdigest(),
+            "participants": [{"replicaID": replica, "oldManifestSHA256": digest, "newManifestSHA256": "b" * 64,
+                              "artifactSHA256": "c" * 64, "stoppedProofSHA256": "d" * 64} for replica in self.replicas],
+        }
+    def run_preinst(self):
+        m = self.module
+
+        def read(path, *_args, **_kwargs):
+            return json.dumps(self.preparation).encode() if path.endswith(m.DOCTAGS_PREPARATION) else self.manifest
+
+        def store(_path, name, _uid):
+            return json.dumps(self.membership if name.endswith("membership.json") else self.profile).encode()
+
+        capture = subprocess.CompletedProcess([], 0, "install reinstreq half-installed\n" + m.DOCTAGS_PREDECESSOR + "\n", "")
+        with mock.patch.object(m, "verify_helper"), mock.patch.object(m, "validate_descriptor", return_value=self.incoming), \
+                mock.patch.object(m, "safe_state", return_value=self.state), mock.patch.object(m, "write_state") as write, \
+                mock.patch.object(m.subprocess, "run", return_value=capture) as query, \
+                mock.patch.object(m.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=1)), \
+                mock.patch.object(m, "read_receipts", return_value={"production": {
+                    "initialized": True, "state": "active", "store": "/private-store"}}), \
+                mock.patch.object(m, "layout17_store_file", side_effect=store), \
+                mock.patch.object(m, "read_private_regular", side_effect=read):
+            self.assertEqual(m.doctags_preinst(["doctags-preinst", "fixed-setup", "descriptor", m.DOCTAGS_PREDECESSOR]), 0)
+            write.assert_called_once_with(self.state)
+            self.assertEqual(query.call_args[0][0][0], "/usr/bin/dpkg-query")
+
+    def test_exact_held_cohort_binds_incoming_descriptor_without_old_setup_activity(self):
+        self.run_preinst()
+        self.assertEqual(self.state["phase"], "awaitingUnpack")
+        self.assertEqual(self.state["incoming"], self.incoming)
+        self.assertTrue(self.state["recoveryReason"].startswith(self.module.DOCTAGS_PREUNPACK))
+        self.run_preinst()
+
+    def test_membership_digest_change_refuses_before_journal_boundaries(self):
+        self.preparation["membershipSHA256"] = "0" * 64
+        with self.assertRaisesRegex(SystemExit, "membership differs"):
+            self.run_preinst()
+        self.assertIsNone(self.state["incoming"])
+
+    def test_stopped_installed_evidence_must_match_every_planned_member(self):
+        m = self.module
+        self.run_preinst()
+        preparation_sha = self.state["recoveryReason"].removeprefix(m.DOCTAGS_PREUNPACK)
+        release = {"profile": "tractanda.doctags-package-release.v1", "cohortID": self.preparation["cohortID"],
+                   "preparationSHA256": preparation_sha, "participants": [{"replicaID": replica,
+                       "manifestSHA256": "b" * 64, "installedStoppedProofSHA256": "e" * 64}
+                       for replica in self.replicas]}
+
+        def read(path, *_args, **_kwargs):
+            if path == m.STATE:
+                return json.dumps({"profile": "tractanda.package-transaction.v1", "startupPermitted": [],
+                                   **self.state}).encode()
+            return json.dumps(release).encode()
+
+        with mock.patch.object(m, "read_private_regular", side_effect=read), \
+                mock.patch.object(m, "validate_descriptor", return_value=self.incoming), \
+                mock.patch.object(m, "safe_state", return_value=self.state), \
+                mock.patch.object(m, "doctags_preparation", return_value=(self.preparation, preparation_sha)):
+            m.require_doctags_release("descriptor")
+            release["participants"][1]["manifestSHA256"] = "f" * 64
+            with self.assertRaisesRegex(SystemExit, "exact stopped installed"):
+                m.require_doctags_release("descriptor")
+            release["participants"].pop()
+            with self.assertRaisesRegex(SystemExit, "missing release evidence"):
+                m.require_doctags_release("descriptor")
 
 
 class Layout17ControlInspectorTests(unittest.TestCase):

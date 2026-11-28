@@ -33,14 +33,28 @@ System PAM/UUID libraries are dynamically supplied by the platform and have thei
 
 ## Optional embedding host
 
-`Packages/TractandaEmbeddings` pins upstream `osaurus-ai/vmlx-swift` at `61a4b20d4ad01b10466e8fc94c50402a9f994430`, which includes the merged tokenizer fixes [#487](https://github.com/osaurus-ai/vmlx-swift/pull/487) and [#514](https://github.com/osaurus-ai/vmlx-swift/pull/514); its resolved dependency graph is recorded separately. License/notice copies collected for that pin are retained under [LICENSES/optional-embedding-host](LICENSES/optional-embedding-host/), including vmlx, MLX-related native components and additional Swift dependencies.
+The optional embedding and document helpers select the shared local vmlx tree,
+public patched `cubiculum-ai/vmlx-swift`, or explicit upstream
+`osaurus-ai/vmlx-swift`. URL builds record the selected revision in their normal
+`Package.resolved`; all helpers record exact vmlx and recursive MLX source
+provenance. See [runtime sources](docs/runtime-sources.md). Runtime license/notice
+copies are retained under [LICENSES/optional-embedding-host](LICENSES/optional-embedding-host/).
+Those copies must be reconciled with the selected dependency graph before a new
+binary is packaged; a historical lockfile or notice set is not proof of new inputs.
 
 Model weights must be obtained separately under the selected model's terms. Do not assume the runtime's license covers a model, tokenizer dataset or unrelated application material. Recheck the applicable notice set when updating a dependency or packaging a binary.
 
 
 ## Native Docling converter and model
 
-The native converter uses `osaurus-ai/vmlx-swift` revision `61a4b20d4ad01b10466e8fc94c50402a9f994430`; its MIT license and collected MLX/runtime dependency notices are retained under [LICENSES/optional-embedding-host](LICENSES/optional-embedding-host/). The converter applies Tractanda's separately identified Idefics3 vision GELU precision patch (`idefics3-vision-gelu-f32-v1`) to that pinned runtime. The before/after source digests and patch digest are in [the runtime patch manifest](Packages/TractandaDocuments/RuntimePatches/manifest.json). This first-party patch remains subject to this repository's PolyForm Noncommercial License; that license does not replace the model or runtime notices.
+New native converter builds use the selected vmlx source directly, including its
+SafeGELU implementation, without applying a Tractanda-private runtime patch. vmlx
+is MIT licensed; the collected MLX/runtime dependency notices are retained under
+[LICENSES/optional-embedding-host](LICENSES/optional-embedding-host/).
+Historical poc.20 binaries used upstream `61a4b20d4ad01b10466e8fc94c50402a9f994430`
+plus the first-party `idefics3-vision-gelu-f32-v1` patch. That historical patch's
+manifest remains in Git; it does not describe a newly compiled shared-runtime
+binary. Its PolyForm Noncommercial terms do not replace upstream/model licenses.
 
 Model assets are IBM Granite Docling 258M MLX, `ibm-granite/granite-docling-258M-mlx` revision `a8b999991fe8c521a0cec749973414eaaf823731`. The pinned Hugging Face revision declares Apache 2.0; IBM's [model card](https://huggingface.co/ibm-granite/granite-docling-258M) identifies IBM Research as developer and also states Apache 2.0. The pinned model revision, attribution, later conversion-provenance note and license copy are described in [the model notice](Packages/TractandaDocuments/ThirdPartyNotices/Granite-Docling-MODEL-NOTICE.md) and [Granite-Docling-LICENSE](Packages/TractandaDocuments/ThirdPartyNotices/Granite-Docling-LICENSE). No upstream `NOTICE` file was present in the pinned model snapshot. Its 14-file size/SHA-256 manifest is `Packages/TractandaDocuments/Sources/TractandaDocumentConverter/Resources/ModelAssets.json`.
 

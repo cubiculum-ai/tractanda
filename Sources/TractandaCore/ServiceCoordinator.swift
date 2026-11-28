@@ -2041,6 +2041,49 @@ public actor ServiceCoordinator {
         return result
     }
 
+    package func personalFeatureStatus() async throws -> PersonalFeatureStatus {
+        try await personalEnrollmentSubmit { try $0.personalFeatureStatus() }
+    }
+
+    package func committedPersonalFeature(_ feature: String) async throws -> PersonalFeatureDecision? {
+        try await personalEnrollmentSubmit { try $0.personalFeatureDecision(feature) }
+    }
+
+    /// Native administrator actions are checked again when the store owner handles each
+    /// phase. These calls are internal and cannot be invoked as arbitrary native methods.
+    package func personalFeatureProposal(_ feature: String, forUID uid: UInt32) async throws
+        -> PersonalFeatureProposal
+    {
+        try await personalEnrollmentSubmit { store in
+            try store.withAccess(forUID: uid) {
+                try store.requireAdministrator()
+                return try store.proposalForPersonalFeature(feature)
+            }
+        }
+    }
+
+    package func personalFeatureVote(_ proposal: PersonalFeatureProposal, forUID uid: UInt32) async throws
+        -> PersonalFeatureVote
+    {
+        try await personalEnrollmentSubmit { store in
+            try store.withAccess(forUID: uid) {
+                try store.requireAdministrator()
+                return try store.preparePersonalFeature(proposal)
+            }
+        }
+    }
+
+    package func personalFeatureCommit(_ decision: PersonalFeatureDecision, forUID uid: UInt32) async throws
+        -> PersonalFeatureStatus
+    {
+        try await personalEnrollmentSubmit { store in
+            try store.withAccess(forUID: uid) {
+                try store.requireAdministrator()
+                return try store.commitPersonalFeature(decision)
+            }
+        }
+    }
+
     private func personalEnrollmentSubmit<T: Sendable>(
         principal: NativePrincipalPin? = nil,
         _ operation: @escaping @Sendable (ItemStore) throws -> T
