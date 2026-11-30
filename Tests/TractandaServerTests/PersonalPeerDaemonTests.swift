@@ -1031,17 +1031,42 @@ final class PersonalPeerDaemonTests: XCTestCase, @unchecked Sendable {
                     "A completed job's late callback cannot overwrite an idle or newer pull")
                 await rightNetwork.setChunkObserverForTesting(nil)
             }
-            // An extra opposite-direction dial must not tear down the shared chosen
-            // socket or livelock. Then let the other endpoint be the only dialer.
-            try await rightNetwork.connectForTesting(remoteReplicaID: leftID)
-            try await eventually("Concurrent opposite-direction dial must retain an admitted duplex session")
-            {
-                let a = await leftNetwork.hasConnectionForTesting(remoteReplicaID: rightID)
-                let b = await rightNetwork.hasConnectionForTesting(remoteReplicaID: leftID)
-                return a && b
-            }
             await leftNetwork.setDialingSuspendedForTesting(true)
             await rightNetwork.setDialingSuspendedForTesting(true)
+            try await eventually("Automatic dialing must settle before the manual dial checks") {
+                let a = try await leftNetwork.operatorStatus()
+                let b = try await rightNetwork.operatorStatus()
+                return a.pendingConnectionCount == 0 && b.pendingConnectionCount == 0
+            }
+            let existingLeft = try await leftNetwork.operatorStatus()
+            let existingRight = try await rightNetwork.operatorStatus()
+            // Dial from the responder on the admitted session. The initial winner
+            // can be either direction, and dialing its initiator would reuse its pairing.
+            if existingLeft.outgoingConnectionCount == 1 && existingRight.incomingConnectionCount == 1 {
+                try await rightNetwork.connectForTesting(remoteReplicaID: leftID)
+            } else if existingLeft.incomingConnectionCount == 1 && existingRight.outgoingConnectionCount == 1
+            {
+                try await leftNetwork.connectForTesting(remoteReplicaID: rightID)
+            } else {
+                throw TractandaError("fixturePeer", "The manual dial requires one admitted duplex session.")
+            }
+            try await eventually(
+                "Concurrent opposite-direction dial must retain exactly one duplex data session"
+            ) {
+                let a = try await leftNetwork.operatorStatus()
+                let b = try await rightNetwork.operatorStatus()
+                guard let leftPeer = a.personalPeers?.first(where: { $0.replicaID == rightID }),
+                    let rightPeer = b.personalPeers?.first(where: { $0.replicaID == leftID }),
+                    leftPeer.connected, rightPeer.connected,
+                    leftPeer.controlOnly == false, rightPeer.controlOnly == false,
+                    a.pendingConnectionCount == 0, b.pendingConnectionCount == 0
+                else { return false }
+                return
+                    (a.outgoingConnectionCount == 1 && a.incomingConnectionCount == 0
+                    && b.incomingConnectionCount == 1 && b.outgoingConnectionCount == 0)
+                    || (a.incomingConnectionCount == 1 && a.outgoingConnectionCount == 0
+                        && b.outgoingConnectionCount == 1 && b.incomingConnectionCount == 0)
+            }
             await leftNetwork.closeConnectionsForTesting(remoteReplicaID: rightID)
             await rightNetwork.closeConnectionsForTesting(remoteReplicaID: leftID)
             try await rightNetwork.connectForTesting(remoteReplicaID: leftID)
