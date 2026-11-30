@@ -542,7 +542,9 @@ class EmptySourceRuntimeUpgradeTests(unittest.TestCase):
         original = committed["incoming"]
         state = {**committed, "phase": "quiesced", "original": original, "observed": original,
                  "incoming": None, "owner": None, "recoveryReason": m.empty_source_runtime_marker(incoming)}
-        manifest = {key: incoming[key] for key in ("version", "arch", "canonicalFormats")}
+        manifest = {"version": incoming["version"], "arch": incoming["arch"],
+                    "canonicalFormats": {**incoming["canonicalFormats"],
+                                         "writeCapabilities": ["tractanda.document-doctags-code.v1"]}}
         with mock.patch.object(m, "LAYOUT", "current"), \
                 mock.patch.object(m, "validate_descriptor", return_value=incoming), \
                 mock.patch.object(m, "require_empty_package_paths") as empty, \

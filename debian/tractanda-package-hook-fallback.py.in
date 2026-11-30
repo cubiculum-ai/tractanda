@@ -844,7 +844,7 @@ def empty_source_runtime_configure_commitment(path, state, manifest, digest):
     incoming = validate_descriptor(path)
     if (not empty_source_runtime_original(state, incoming)
             or incoming["manifestSHA256"] != digest
-            or any(incoming[key] != manifest.get(key) for key in ("version", "arch", "canonicalFormats"))
+            or any(incoming[key] != manifest.get(key) for key in ("version", "arch"))
             or state.get("recoveryReason") != empty_source_runtime_marker(incoming)):
         return False
     require_empty_package_paths()
@@ -979,10 +979,11 @@ def residual_preinst_helper(arguments):
                                            16 * 1024 * 1024, private=False)
                 manifest = decode_object(raw)
                 installed = state.get("incoming")
+                # The descriptor advertises initial writers; the bundle advertises all supported writers.
+                # The exact manifest hash binds both to this payload, with Swift checking the projection.
                 if (type(installed) is not dict or installed.get("version") != EMPTY_SOURCE_RUNTIME_TARGET
                         or installed.get("manifestSHA256") != hashlib.sha256(raw).hexdigest()
-                        or any(installed.get(key) != manifest.get(key) for key in
-                               ("version", "arch", "canonicalFormats"))
+                        or any(installed.get(key) != manifest.get(key) for key in ("version", "arch"))
                         or state.get("observed") not in (original, installed)
                         or state["phase"] not in ("awaitingUnpack", "quiesced", "failed")):
                     refuse("installed payload is outside the retained software-only handoff")
