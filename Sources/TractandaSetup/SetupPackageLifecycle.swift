@@ -415,14 +415,19 @@ extension SetupEngine {
             })
         else { throw SetupError("The empty-installation package commitment differs from the upgrade.") }
 
-        let softwareOnlyPaths = [roots.data, roots.indexes, roots.work, roots.installation, roots.configuration]
+        let softwareOnlyPaths = [
+            roots.data, roots.indexes, roots.work, roots.installation, roots.configuration,
+        ]
         for directory in Set(softwareOnlyPaths) where exists(directory) {
             var allowed: Set<String> = []
-            if directory == roots.installation { allowed.formUnion([packageStateURL.lastPathComponent, "receipts"]) }
+            if directory == roots.installation {
+                allowed.formUnion([packageStateURL.lastPathComponent, "receipts"])
+            }
             if directory == roots.configuration { allowed.insert("uuidd-normal-clock.json") }
             if trustedOwnership { try requireTrustedAncestry(of: directory) }
             try requireOwned(directory, uid: 0, directory: true)
-            guard Set(try FileManager.default.contentsOfDirectory(atPath: directory.path)).isSubset(of: allowed)
+            guard
+                Set(try FileManager.default.contentsOfDirectory(atPath: directory.path)).isSubset(of: allowed)
             else {
                 throw SetupError(
                     "Software-only package handoff found unexpected state at " + directory.path)
