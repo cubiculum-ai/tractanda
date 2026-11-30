@@ -30,11 +30,17 @@ esac
 if [ "$lifecycle" = upgrade ] && [ "$2" = '0.1.0~poc.20-1' ]; then
  case "$3" in
   '0.1.0~poc.21-1'|'0.1.0~poc.21-2') legacy_stop_only=yes; legacy_source_version=$2 ;;
+  '0.1.0~poc.24-'*) empty_runtime_predecessor=$2 ;;
  esac
 fi
 if [ "$lifecycle" = upgrade ] && [ "$2" = '0.1.0~poc.21-2' ]; then
  case "$3" in
   '0.1.0~poc.22-'*) doctags_predecessor=$2 ;;
+ esac
+fi
+if [ "$lifecycle" = upgrade ]; then
+ case "$2:$3" in
+  '0.1.0~poc.24-1:0.1.0~poc.24-'*|'0.1.0~poc.24-2:0.1.0~poc.24-'*) residual_predecessor=$2 ;;
  esac
 fi
 if [ "$lifecycle" != abort-upgrade ]; then
@@ -52,6 +58,10 @@ if [ -x "$helper" ]; then
   set -- verify-helper "$helper"
  elif [ -n "${doctags_predecessor-}" ]; then
   set -- doctags-preinst "$helper" "$descriptor" "$doctags_predecessor"
+ elif [ -n "${empty_runtime_predecessor-}" ]; then
+  set -- empty-source-runtime-preinst "$helper" "$descriptor" "$empty_runtime_predecessor"
+ elif [ -n "${residual_predecessor-}" ]; then
+  set -- residual-preinst-helper "$helper" "$descriptor" "$residual_predecessor"
  elif [ "${legacy_stop_only-no}" = yes ]; then
   if [ "$legacy_source_version" = '0.1.0~poc.16.2-1' ]; then
    set -- legacy-preinst-helper "$helper" "$descriptor" "$legacy_source_version" \
@@ -64,6 +74,7 @@ if [ -x "$helper" ]; then
  fi
 else
  [ "$lifecycle" != abort-upgrade ] || { echo "tractanda preinst: no-helper abort is unsafe" >&2; exit 1; }
+ [ -z "${empty_runtime_predecessor-}" ] || { echo "tractanda preinst: direct .20 to .24 upgrade requires the verified old Setup" >&2; exit 1; }
  set -- preinst "$lifecycle" "$descriptor"
 fi
 /usr/bin/python3 -I - "$@" <<'TRACTANDA_PACKAGE_HOOK_FALLBACK_EOF'
@@ -73,9 +84,8 @@ if [ -x "$helper" ]; then
  if [ "$lifecycle" = abort-upgrade ]; then
   "$helper" --package-lifecycle abort-upgrade
  else
-  if [ -n "${doctags_predecessor-}" ] || [ "${legacy_stop_only-no}" = yes ]; then
-   # The bounded fallback already verified/stopped the old helper before binding
-   # the genuine expected descriptor; the old SDK must not decode that new state.
+  if [ -n "${doctags_predecessor-}" ] || [ -n "${empty_runtime_predecessor-}" ] || [ -n "${residual_predecessor-}" ] || [ "${legacy_stop_only-no}" = yes ]; then
+   # The fallback completed preinst or delegated the ordinary handoff to Setup.
    :
   else
    "$helper" --package-lifecycle preinst --descriptor "$descriptor"

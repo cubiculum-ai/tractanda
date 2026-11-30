@@ -540,6 +540,62 @@ final class SetupPackageLifecycleTests: XCTestCase {
         XCTAssertEqual(try f.engine.readPackageState()?.phase, .committed)
     }
 
+    func testConfigureConsumesBoundEmptyPoc20UpgradeOnlyWithNoInstances() throws {
+        let f = try fixture()
+        let (old, oldBytes) = try f.next("0.1.0-poc.20")
+        try oldBytes.write(to: f.manifestURL)
+        try f.configureFresh()
+        let before = try f.engine.readPackageState()
+        XCTAssertTrue(try f.hook(.abortUpgrade).contains("No service action"))
+        XCTAssertEqual(try f.engine.readPackageState(), before)
+
+        _ = try f.hook(.prermUpgrade)
+        var prepared = try XCTUnwrap(f.engine.readPackageState())
+        XCTAssertEqual(prepared.original, old)
+        let (incoming, bytes) = try f.next("0.1.0-poc.24")
+        let commitment =
+            SetupPackageCompatibility.emptySourcePreUnpack + Fixture.digest(try incoming.encoded())
+        prepared.recoveryReason =
+            SetupPackageCompatibility.emptySourcePreUnpack + String(repeating: "0", count: 64)
+        try f.engine.writePackageState(prepared)
+        try bytes.write(to: f.manifestURL)
+        XCTAssertThrowsError(try f.hook(.configure, incoming))
+        XCTAssertEqual(try f.engine.readPackageState(), prepared)
+
+        prepared.recoveryReason = commitment
+        try f.engine.writePackageState(prepared)
+        for directory in [f.engine.roots.data, f.engine.roots.indexes] {
+            try f.engine.ensureRootDirectory(directory)
+            let retained = directory.appendingPathComponent("retained-test-file")
+            let contents = Data("Keep this even without a receipt".utf8)
+            try contents.write(to: retained)
+            XCTAssertThrowsError(try f.hook(.configure, incoming))
+            XCTAssertEqual(try Data(contentsOf: retained), contents)
+            XCTAssertEqual(try f.engine.readPackageState(), prepared)
+            try FileManager.default.removeItem(at: retained)
+        }
+        f.runner.foreignUnit = "tractanda-server-unregistered.service"
+        XCTAssertThrowsError(try f.hook(.configure, incoming))
+        XCTAssertEqual(try f.engine.readPackageState(), prepared)
+        f.runner.foreignUnit = nil
+        // A previous package delivery can already be unpacked when the repair preinst runs.
+        prepared.incoming = incoming
+        prepared.observed = incoming
+        try f.engine.writePackageState(prepared)
+        XCTAssertTrue(try f.hook(.configure, incoming).contains("no instance"))
+        let committed = try XCTUnwrap(f.engine.readPackageState())
+        XCTAssertEqual(committed.operationID, prepared.operationID)
+        XCTAssertEqual(committed.phase, .committed)
+        XCTAssertEqual(committed.incoming, incoming)
+        XCTAssertEqual(committed.observed, incoming)
+        XCTAssertNil(committed.recoveryReason)
+        XCTAssertTrue(try f.hook(.configure, incoming).contains("already committed"))
+        XCTAssertEqual(f.runner.bootstraps, 0)
+        XCTAssertTrue(try f.engine.installationReceipts().isEmpty)
+        XCTAssertFalse(
+            f.runner.calls.contains { $0.first == "/usr/bin/systemctl" && $0.dropFirst().first == "start" })
+    }
+
     private func selectedGranite() -> EmbeddingPayload {
         let code = DocumentConverterIdentity.currentRuntimeCodeSHA256
         let previous = EmbeddingPayload.granite

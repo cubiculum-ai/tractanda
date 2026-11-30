@@ -51,8 +51,7 @@ extension SetupEngine {
                 guard let incoming else { throw SetupError("Missing configured package declaration.") }
                 return try configurePackage(incoming)
             case .abortUpgrade:
-                try abortPackageUpgrade()
-                return "Package operation aborted; services remain stopped pending verified package recovery."
+                return try abortPackageUpgrade()
             case .remove:
                 try removePackageRegistration()
                 return "Package services deconfigured; canonical/private state and service intent retained."
@@ -320,8 +319,10 @@ extension SetupEngine {
         }
     }
 
-    func abortPackageUpgrade() throws {
-        guard var state = try readPackageState(), state.pending else { return }
+    func abortPackageUpgrade() throws -> String {
+        guard var state = try readPackageState(), state.pending else {
+            return "No pending package transaction. No service action was taken."
+        }
         if let owner = state.owner, packageOwnerIsLive(owner) {
             throw SetupError("A live configure operation cannot be superseded by an abort hook.")
         }
@@ -335,6 +336,9 @@ extension SetupEngine {
         try verifyPackageDefinitionFiles(receipts)
         try serviceBackend.reload()
         try packageStopServices(receipts)
+        return receipts.isEmpty
+            ? "Package operation aborted. No configured instances were present."
+            : "Package operation aborted; services remain stopped pending verified package recovery."
     }
 
     func removePackageRegistration() throws {
@@ -394,6 +398,38 @@ extension SetupEngine {
 }
 
 extension SetupEngine {
+    /// The incoming preinst fences an empty installation under the installer lock.
+    /// Recheck its old-readable commitment before recording the verified unpacked payload.
+    private func requireEmptyPackageHandoff(
+        _ existing: SetupPackageState, to incoming: SetupPackageCompatibility
+    ) throws {
+        let digest = SHA256.hash(data: try incoming.encoded()).map { String(format: "%02x", $0) }.joined()
+        guard existing.recoveryReason == SetupPackageCompatibility.emptySourcePreUnpack + digest,
+            existing.phase == .quiesced, existing.instances.isEmpty,
+            existing.startupPermitted.isEmpty, existing.owner == nil,
+            let original = existing.original, let observed = existing.observed,
+            original.version == "0.1.0-poc.20", incoming.version == "0.1.0-poc.24",
+            [original, observed, existing.incoming, incoming].compactMap({ $0 }).allSatisfy({
+                $0.arch == original.arch && $0.semanticProfile == original.semanticProfile
+                    && $0.upgrade == .compatible && ($0 == original || $0.version == incoming.version)
+            })
+        else { throw SetupError("The empty-installation package commitment differs from the upgrade.") }
+
+        let softwareOnlyPaths = [roots.data, roots.indexes, roots.work, roots.installation, roots.configuration]
+        for directory in Set(softwareOnlyPaths) where exists(directory) {
+            var allowed: Set<String> = []
+            if directory == roots.installation { allowed.formUnion([packageStateURL.lastPathComponent, "receipts"]) }
+            if directory == roots.configuration { allowed.insert("uuidd-normal-clock.json") }
+            if trustedOwnership { try requireTrustedAncestry(of: directory) }
+            try requireOwned(directory, uid: 0, directory: true)
+            guard Set(try FileManager.default.contentsOfDirectory(atPath: directory.path)).isSubset(of: allowed)
+            else {
+                throw SetupError(
+                    "Software-only package handoff found unexpected state at " + directory.path)
+            }
+        }
+    }
+
     func configurePackage(_ incoming: SetupPackageCompatibility) throws -> String {
         let manifest = try verifyBundle(at: packagePayload)
         let digest = try sha256(packagePayload.appendingPathComponent("bundle-manifest.json"))
@@ -402,6 +438,11 @@ extension SetupEngine {
         let existing = try readPackageState()
         let receipts = try installationReceipts()
         let bridgePackage = SetupLayout17Release.upgrade(for: incoming.version) != nil
+        let emptySourceUpgrade =
+            existing?.recoveryReason?.hasPrefix(SetupPackageCompatibility.emptySourcePreUnpack) == true
+        if emptySourceUpgrade, let existing {
+            try requireEmptyPackageHandoff(existing, to: incoming)
+        }
         if let existing, existing.original?.version == "0.1.0-poc.20",
             incoming.version == "0.1.0-poc.21", incoming.embedding?.runtimeSource != nil,
             existing.incoming != incoming
@@ -415,16 +456,18 @@ extension SetupEngine {
                 throw SetupError("Selected runtime violates its protected pre-unpack package commitment.")
             }
         }
-        if existing == nil {
+        if existing == nil || emptySourceUpgrade {
             guard receipts.isEmpty else {
                 throw SetupError(
-                    "Existing instance receipts lack a package transaction; explicit recovery is required.")
+                    "Unexpected configured instances during an empty package installation; explicit recovery is required."
+                )
             }
             try verifyPackageDefinitionFiles(receipts)
-            var state = try SetupPackageState(original: nil, instances: [])
+            var state = try existing ?? SetupPackageState(original: nil, instances: [])
             state.incoming = incoming
             state.observed = incoming
             state.phase = .committed
+            state.recoveryReason = nil
             try writePackageState(state)
             return
                 "Package payload configured; no instance was initialized, enrolled or started. Select standalone initialization or prepared-target adoption explicitly."

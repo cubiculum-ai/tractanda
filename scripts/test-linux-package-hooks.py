@@ -132,6 +132,11 @@ if "--descriptor" in sys.argv:
     record["descriptor"] = open(sys.argv[sys.argv.index("--descriptor") + 1], encoding="utf-8").read()
 with open(os.environ["MOCK_LOG"], "a", encoding="utf-8") as f:
     f.write(json.dumps(record) + "\\n")
+if os.environ.get("MOCK_POC20_DECODER") == "1" and "--descriptor" in sys.argv:
+    document = json.loads(record["descriptor"]).get("documentExtraction", {})
+    if "runtimePatchManifestPath" not in document:
+        print("DecodingError.keyNotFound: runtimePatchManifestPath at documentExtraction", file=sys.stderr)
+        sys.exit(1)
 sys.exit(int(os.environ.get("MOCK_HELPER_EXIT", "0")))
 """)
         else:
@@ -230,6 +235,23 @@ class PackageHookTests(unittest.TestCase):
         [record] = self.harness.records()
         self.assertEqual(record["args"][2], "legacy-preinst-helper")
         self.assertEqual(record["args"][5], "0.1.0~poc.20-1")
+
+    def test_poc20_to_poc24_does_not_send_new_descriptor_to_old_decoder(self):
+        # The historical decoder requires documentExtraction.runtimePatchManifestPath,
+        # which the current source-runtime descriptor no longer contains.
+        self.harness.env["MOCK_POC20_DECODER"] = "1"
+        current_descriptor = {**json.loads(DESCRIPTOR), "version": "0.1.0-poc.24",
+                              "documentExtraction": {"runtimeSource": {"schema": "tractanda.runtime-source-payload.v1"}}}
+        with mock.patch.dict(globals(), {"DESCRIPTOR": json.dumps(current_descriptor)}):
+            result = self.harness.run("tractanda.preinst.in", "upgrade", "0.1.0~poc.20-1", "0.1.0~poc.24-1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(record["program"] == "setup-helper" and "--descriptor" in record["args"]
+                             for record in self.harness.records()))
+
+    def test_poc20_to_poc24_refuses_when_old_setup_is_missing(self):
+        result = self.harness.run("tractanda.preinst.in", "upgrade", "0.1.0~poc.20-1", "0.1.0~poc.24-1", helper=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.harness.records(), [])
 
     def test_doctags_upgrade_never_invokes_old_setup_with_new_compatibility_descriptor(self):
         result = self.harness.run("tractanda.preinst.in", "upgrade", "0.1.0~poc.21-2", "0.1.0~poc.22-1")
@@ -375,6 +397,190 @@ class PackageHookTests(unittest.TestCase):
         self.assertEqual(len(self.harness.records()), 2)
         self.assertEqual(self.harness.records()[0]["args"][2], "verify-helper")
         self.assertEqual(self.harness.records()[1]["args"][-1], "remove")
+
+
+class EmptySourceRuntimeUpgradeTests(unittest.TestCase):
+    def invoke(self, mutation=None, *, empty_error=None):
+        m = module_from_template()
+        raw, incoming, state = SelectedSourceRuntimeUpgradeTests().fixtures()
+        incoming["version"] = "0.1.0-poc.24"
+        original = state["incoming"]
+        state.update(original=None, observed=original, owner=None, recoveryReason=None)
+        if mutation:
+            mutation(m, incoming, state)
+        calls, writes = [], []
+        locked = [False]
+        from contextlib import contextmanager
+        @contextmanager
+        def lock():
+            locked[0] = True
+            try:
+                yield
+            finally:
+                locked[0] = False
+        def under_lock(*args, **kwargs):
+            self.assertTrue(locked[0])
+            if empty_error:
+                raise SystemExit(empty_error)
+            return state
+        def write(value):
+            self.assertTrue(locked[0])
+            writes.append(copy.deepcopy(value))
+        def process(*args, **kwargs):
+            calls.append(args)
+            raise AssertionError("old Setup must never be invoked")
+        from contextlib import ExitStack
+        patches = (
+            mock.patch.object(m, "LAYOUT", "current"),
+            mock.patch.object(m, "select_layout", side_effect=lambda: "current" if locked[0] else self.fail("layout checked outside lock")),
+            mock.patch.object(m, "verify_helper", side_effect=lambda *a: self.assertTrue(locked[0])),
+            mock.patch.object(m, "validate_descriptor", return_value=incoming),
+            mock.patch.object(m, "require_dpkg_upgrade_source"),
+            mock.patch.object(m, "read_private_regular", return_value=raw),
+            mock.patch.object(m, "require_empty_package_paths", side_effect=under_lock),
+            mock.patch.object(m.os.path, "lexists", return_value=True),
+            mock.patch.object(m, "safe_state", side_effect=under_lock),
+            mock.patch.object(m, "installer_lock", side_effect=lock),
+            mock.patch.object(m, "write_state", side_effect=write),
+            mock.patch.object(m.subprocess, "run", side_effect=process),
+        )
+        with ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            try:
+                result = m.empty_source_runtime_preinst(["empty-source-runtime-preinst", "/old/setup", "/new/descriptor", m.SOURCE_RUNTIME_PREDECESSOR])
+                error = None
+            except SystemExit as exc:
+                result, error = None, exc
+        return m, incoming, result, error, calls, writes
+
+    def test_empty_upgrade_atomically_binds_hash_without_running_old_setup(self):
+        m, incoming, result, error, calls, writes = self.invoke()
+        self.assertIsNone(error)
+        self.assertEqual(result, 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]["recoveryReason"], m.empty_source_runtime_marker(incoming))
+        self.assertNotIn("incoming", writes[0])
+        self.assertEqual(writes[0]["original"], writes[0]["observed"])
+        self.assertEqual(writes[0]["phase"], "quiesced")
+
+    def test_configured_ambiguous_or_stale_states_refuse_without_writes(self):
+        cases = (
+            (None, "concurrent managed instance"),
+            (lambda m, incoming, state: state.update(phase="awaitingUnpack"), None),
+            (lambda m, incoming, state: state.update(recoveryReason="unknown"), None),
+            (lambda m, incoming, state: state.update(observed={}), None),
+        )
+        for mutation, error_text in cases:
+            with self.subTest(mutation=mutation, error_text=error_text):
+                _, _, result, error, calls, writes = self.invoke(mutation, empty_error=error_text)
+                self.assertIsNotNone(error)
+                self.assertIsNone(result)
+                self.assertEqual(calls, [])
+                self.assertEqual(writes, [])
+
+    def test_reinstall_allows_historical_original_and_retry_preserves_operation(self):
+        def reinstall(m, incoming, state):
+            state["original"] = copy.deepcopy(state["incoming"])
+        _, _, result, error, _, writes = self.invoke(reinstall)
+        self.assertIsNone(error)
+        self.assertEqual(result, 0)
+        self.assertEqual(len(writes), 1)
+        def retry(m, incoming, state):
+            old = state["incoming"]
+            state.update(phase="quiesced", original=old, observed=old, incoming=None,
+                         recoveryReason=m.empty_source_runtime_marker(incoming))
+        _, _, result, error, calls, writes = self.invoke(retry)
+        self.assertIsNone(error)
+        self.assertEqual(result, 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(writes, [])
+        def interrupted(m, incoming, state):
+            old = state["incoming"]
+            state.update(phase="failed", original=old, observed=old, incoming=None,
+                         operationID="interrupted-operation", recoveryReason=m.OLD_PACKAGE_ABORT_REASON)
+        _, _, result, error, calls, writes = self.invoke(interrupted)
+        self.assertIsNone(error)
+        self.assertEqual(result, 0)
+        self.assertEqual(calls, [])
+        self.assertEqual(writes[0]["operationID"], "interrupted-operation")
+
+    def test_empty_state_checks_receipts_units_and_concurrent_instances(self):
+        import uuid
+        m = module_from_template()
+        _, _, state = SelectedSourceRuntimeUpgradeTests().fixtures()
+        state.update(operationID=str(uuid.uuid1()), owner=None)
+        def check(candidate, receipt_error=None, unit_error=None):
+            with mock.patch.object(m, "read_private_regular", return_value=json.dumps(candidate).encode()), \
+                    mock.patch.object(m, "read_receipts", side_effect=SystemExit(receipt_error) if receipt_error else None, return_value={}), \
+                    mock.patch.object(m, "inspect_units", side_effect=SystemExit(unit_error) if unit_error else None):
+                return m.safe_state(require_empty=True)
+        self.assertEqual(check(state), state)
+        for candidate, receipt_error, unit_error in (
+                ({**state, "instances": [{"name": "concurrent"}]}, None, None),
+                (state, "new receipt", None), (state, None, "new managed unit")):
+            with self.subTest(candidate=candidate, receipt=receipt_error, unit=unit_error):
+                with self.assertRaises(SystemExit):
+                    check(candidate, receipt_error, unit_error)
+
+    def test_empty_path_guard_rejects_each_store_index_and_managed_unit(self):
+        m = module_from_template()
+        root = os.path.dirname(m.INSTALLATION)
+        for occupied in (os.path.join(root, "Stores"), os.path.join(root, "StoreIndices"),
+                         os.path.join(root, "Work"), m.CONFIG_ROOT, m.INSTALLATION, m.UNIT_DIR):
+            with self.subTest(path=occupied), \
+                    mock.patch.object(m, "root_directory_chain", return_value=True), \
+                    mock.patch.object(m.os, "listdir", side_effect=lambda path: ["tractanda-server.service"] if path == occupied else []):
+                with self.assertRaises(SystemExit):
+                    m.require_empty_package_paths()
+
+    def test_configure_requires_exact_marker_and_empty_state(self):
+        m = module_from_template()
+        _, incoming, committed = SelectedSourceRuntimeUpgradeTests().fixtures()
+        incoming["version"] = "0.1.0-poc.24"
+        original = committed["incoming"]
+        state = {**committed, "phase": "quiesced", "original": original, "observed": original,
+                 "incoming": None, "owner": None, "recoveryReason": m.empty_source_runtime_marker(incoming)}
+        manifest = {key: incoming[key] for key in ("version", "arch", "canonicalFormats")}
+        with mock.patch.object(m, "LAYOUT", "current"), \
+                mock.patch.object(m, "validate_descriptor", return_value=incoming), \
+                mock.patch.object(m, "require_empty_package_paths") as empty, \
+                mock.patch.object(m, "safe_state", return_value=state):
+            self.assertTrue(m.empty_source_runtime_configure_commitment("/descriptor", state, manifest, incoming["manifestSHA256"]))
+            empty.assert_called_once()
+            for change in ("marker", "instances", "digest"):
+                stale = copy.deepcopy(state)
+                digest = incoming["manifestSHA256"]
+                if change == "marker": stale["recoveryReason"] += "x"
+                elif change == "instances": stale["instances"] = [{"name": "late"}]
+                else: digest = "f" * 64
+                self.assertFalse(m.empty_source_runtime_configure_commitment("/descriptor", stale, manifest, digest))
+
+    def test_lock_is_created_after_reboot_and_rejects_unsafe_or_held_file(self):
+        import fcntl
+        m = module_from_template()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "installer.lock")
+            real_open, real_fstat = os.open, os.fstat
+            def open_local(_path, flags, mode=0o777):
+                return real_open(path, flags, mode)
+            def root_fstat(fd):
+                result = real_fstat(fd)
+                return SimpleNamespace(st_mode=result.st_mode, st_uid=0, st_nlink=result.st_nlink)
+            with mock.patch.object(m, "ensure_layout_directory"), \
+                    mock.patch.object(m.os, "open", side_effect=open_local), \
+                    mock.patch.object(m.os, "fstat", side_effect=root_fstat):
+                with m.installer_lock():
+                    self.assertTrue(os.path.isfile(path))
+                    self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+                    with self.assertRaises(SystemExit):
+                        with m.installer_lock():
+                            pass
+                os.chmod(path, 0o644)
+                with self.assertRaises(SystemExit):
+                    with m.installer_lock():
+                        pass
 
 
 class SystemctlInventoryTests(unittest.TestCase):

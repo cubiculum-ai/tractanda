@@ -24,6 +24,7 @@ struct SetupPackageCompatibility: Codable, Equatable {
     static let profileName = "tractanda.linux-package.v1"
     static let maximumBytes = 65_536
     static let selectedSourcePreUnpack = "selected-source-runtime-pre-unpack:"
+    static let emptySourcePreUnpack = "empty-source-runtime-pre-unpack:"
     enum Upgrade: String, Codable {
         case compatible
         case coordinatedMaintenance = "coordinated-maintenance"

@@ -56,7 +56,7 @@ def refuse(message):
 def root_uid():
     return 0
 
-def root_directory_chain(path):
+def root_directory_chain(path, allow_missing=False):
     if not path.startswith("/"):
         refuse("protected parent is not absolute")
     current = "/"
@@ -64,10 +64,16 @@ def root_directory_chain(path):
         if not component:
             continue
         current = os.path.join(current, component)
-        metadata = os.lstat(current)
+        try:
+            metadata = os.lstat(current)
+        except FileNotFoundError:
+            if allow_missing:
+                return False
+            raise
         if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != 0
                 or metadata.st_mode & 0o022):
             refuse("protected directory ancestry is not root-owned and stable")
+    return True
 
 def ensure_layout_directory(path):
     """Create only missing protected directories; never follow or chmod an occupant."""
@@ -376,8 +382,9 @@ def verify_helper(arguments, configure_descriptor=None):
                 refuse("untracked receipts do not share one package manifest")
             commitments.update(receipt_digests)
     if commitments and manifest_digest not in commitments:
-        if not state_present or not selected_source_configure_commitment(
-                configure_descriptor, state, manifest, manifest_digest):
+        if not state_present or not (
+                selected_source_configure_commitment(configure_descriptor, state, manifest, manifest_digest)
+                or empty_source_runtime_configure_commitment(configure_descriptor, state, manifest, manifest_digest)):
             refuse("active manifest has no package-state or receipt commitment")
     return 0
 
@@ -523,7 +530,7 @@ def read_receipts(instances, quiescent=True):
         receipts[name] = receipt
     return receipts
 
-def safe_state():
+def safe_state(require_empty=False):
     state = decode_object(read_private_regular(STATE), STATE_REQUIRED, STATE_ALLOWED)
     try:
         operation = uuid.UUID(state["operationID"])
@@ -535,6 +542,8 @@ def safe_state():
             or state["startupPermitted"] != [] or state.get("owner") is not None
             or type(state["instances"]) is not list or len(state["instances"]) > 1024):
         refuse("transaction is not a recognized quiescent state")
+    if require_empty and state["instances"]:
+        refuse("direct .20 to .24 upgrade requires an empty instance inventory")
     instances = {}
     for entry in state["instances"]:
         if (type(entry) is not dict or set(entry) != INSTANCE_KEYS
@@ -565,7 +574,14 @@ def safe_state():
 def validate_descriptor(path):
     allowed = DESCRIPTOR_KEYS | {"embedding", "documentExtraction"}
     descriptor = decode_object(read_private_regular(path, 65_536), DESCRIPTOR_KEYS, allowed)
-    if (descriptor["profile"] != "tractanda.linux-package.v1"
+    validate_descriptor_fields(descriptor)
+    return descriptor
+
+
+def validate_descriptor_fields(descriptor):
+    if (type(descriptor) is not dict or not DESCRIPTOR_KEYS <= descriptor.keys()
+            or not descriptor.keys() <= DESCRIPTOR_KEYS | {"embedding", "documentExtraction"}
+            or descriptor["profile"] != "tractanda.linux-package.v1"
             or not valid_digest(descriptor["manifestSHA256"])
             or descriptor["arch"] not in ("x86_64", "arm64")
             or type(descriptor["canonicalFormats"]) is not dict
@@ -578,7 +594,6 @@ def validate_descriptor(path):
     if any(key in descriptor and type(descriptor[key]) is not dict
            for key in ("embedding", "documentExtraction")):
         refuse("bundled feature descriptor has an invalid shape")
-    return descriptor
 
 def write_state(state):
     encoded = (json.dumps(state, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode()
@@ -612,6 +627,11 @@ LEGACY_DEBIAN_VERSIONS = {
 }
 SOURCE_RUNTIME_PREDECESSOR = "0.1.0~poc.20-1"
 SOURCE_RUNTIME_PREUNPACK = "selected-source-runtime-pre-unpack:"
+EMPTY_SOURCE_RUNTIME_TARGET = "0.1.0-poc.24"
+EMPTY_SOURCE_RUNTIME_PREUNPACK = "empty-source-runtime-pre-unpack:"
+RESIDUAL_PACKAGE_PREDECESSORS = ("0.1.0~poc.24-1", "0.1.0~poc.24-2")
+OLD_PACKAGE_ABORT_REASON = ("Package operation aborted. No previous program bytes were restored; "
+                            "reinstall a verified compatible package or finish configuration.")
 DOCTAGS_PREDECESSOR = "0.1.0~poc.21-2"
 DOCTAGS_SOURCE = "0.1.0-poc.21"
 DOCTAGS_TARGET = "0.1.0-poc.22"
@@ -747,9 +767,17 @@ def require_doctags_release(path):
             refuse("cohort member lacks its exact stopped installed DocTags payload proof")
 
 
-def source_runtime_marker(descriptor):
+def descriptor_digest(descriptor):
     encoded = json.dumps(descriptor, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return SOURCE_RUNTIME_PREUNPACK + hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def source_runtime_marker(descriptor):
+    return SOURCE_RUNTIME_PREUNPACK + descriptor_digest(descriptor)
+
+
+def empty_source_runtime_marker(descriptor):
+    return EMPTY_SOURCE_RUNTIME_PREUNPACK + descriptor_digest(descriptor)
 
 
 def selected_source_configure_commitment(path, state, manifest, digest):
@@ -773,6 +801,218 @@ def selected_source_configure_commitment(path, state, manifest, digest):
             or any(entry.get("originalManifestSHA256") != original["manifestSHA256"] for entry in state["instances"])):
         return False
     return safe_state() == state
+
+
+def require_empty_package_paths():
+    private_root = os.path.dirname(INSTALLATION)
+    for name in ("Stores", "StoreIndices", "Work"):
+        path = os.path.join(private_root, name)
+        if root_directory_chain(path, allow_missing=True) and os.listdir(path):
+            refuse("software-only package handoff found stored data at " + path)
+    for path, allowed in (
+            (CONFIG_ROOT, {"uuidd-normal-clock.json"}),
+            (INSTALLATION, {"package-transaction.json", "receipts"})):
+        if root_directory_chain(path, allow_missing=True) and set(os.listdir(path)) - allowed:
+            refuse("software-only package handoff found unexplained state at " + path)
+    if root_directory_chain(UNIT_DIR, allow_missing=True):
+        if any(entry.startswith("tractanda-") for entry in os.listdir(UNIT_DIR)):
+            refuse("direct .20 to .24 upgrade found a managed unit definition or override")
+
+
+def empty_source_runtime_original(state, incoming):
+    original = state.get("original")
+    if (state["instances"] or state["startupPermitted"] or state.get("owner") is not None
+            or type(original) is not dict or original.get("version") != "0.1.0-poc.20"
+            or incoming["version"] != EMPTY_SOURCE_RUNTIME_TARGET):
+        return False
+    for declaration in (original, state.get("incoming"), state.get("observed"), incoming):
+        if declaration is None:
+            continue
+        validate_descriptor_fields(declaration)
+        if (declaration["upgrade"] != "compatible"
+                or declaration["version"] not in (original["version"], incoming["version"])
+                or any(declaration[key] != original[key] for key in ("arch", "semanticProfile"))):
+            return False
+        if declaration["version"] == original["version"] and declaration != original:
+            return False
+    return state.get("observed") is not None
+
+
+def empty_source_runtime_configure_commitment(path, state, manifest, digest):
+    if path is None or LAYOUT != "current" or state["phase"] != "quiesced":
+        return False
+    incoming = validate_descriptor(path)
+    if (not empty_source_runtime_original(state, incoming)
+            or incoming["manifestSHA256"] != digest
+            or any(incoming[key] != manifest.get(key) for key in ("version", "arch", "canonicalFormats"))
+            or state.get("recoveryReason") != empty_source_runtime_marker(incoming)):
+        return False
+    require_empty_package_paths()
+    return safe_state(require_empty=True) == state
+
+
+def require_dpkg_upgrade_source(version):
+    query = subprocess.run(
+        ["/usr/bin/dpkg-query", "-W", "-f=${Status}\n${Version}\n", "tractanda"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, check=False)
+    # dpkg labels a normal upgrade preinst reinstreq/half-installed before unpack.
+    if (query.returncode != 0 or query.stderr
+            or query.stdout not in (f"install reinstreq half-installed\n{version}\n",
+                                    f"hold reinstreq half-installed\n{version}\n")):
+        refuse("preinst lacks the actual matching dpkg upgrade state")
+
+
+@contextlib.contextmanager
+def installer_lock():
+    # Match native Setup's flock and recreate the volatile lock after reboot.
+    runtime_lock = "/run/tractanda/installer.lock"
+    ensure_layout_directory(os.path.dirname(runtime_lock))
+    fd = os.open(runtime_lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+    try:
+        metadata = os.fstat(fd)
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_nlink != 1
+                or stat.S_IMODE(metadata.st_mode) != 0o600):
+            refuse("installer lock has unsafe custody")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            refuse("another installer holds the protected runtime lock")
+        yield
+    finally:
+        os.close(fd)
+
+
+def empty_source_runtime_preinst(arguments):
+    """Fence an empty .20 package and commit the incoming .24 declaration digest."""
+    if len(arguments) != 4 or arguments[3] != SOURCE_RUNTIME_PREDECESSOR or LAYOUT != "current":
+        refuse("unsupported empty source-runtime predecessor")
+    _, helper, path, version = arguments
+    incoming = validate_descriptor(path)
+    require_dpkg_upgrade_source(version)
+    with installer_lock():
+        if select_layout() != "current":
+            refuse("unsupported empty source-runtime predecessor")
+        verify_helper(["verify-helper", helper])
+        return bind_empty_source_runtime_upgrade(incoming)
+
+
+def bind_empty_source_runtime_upgrade(incoming):
+    """Commit only after proving the source and empty inventory under the installer lock."""
+    if not os.path.lexists(STATE):
+        refuse("direct .20 to .24 upgrade requires a protected .20 package transaction")
+    raw = read_private_regular(os.path.join(ACTIVE, "bundle-manifest.json"), 16 * 1024 * 1024, private=False)
+    previous = decode_object(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    document = previous.get("documentExtraction")
+    if (previous.get("version") != "0.1.0-poc.20" or incoming["version"] != EMPTY_SOURCE_RUNTIME_TARGET
+            or incoming["upgrade"] != "compatible" or previous.get("arch") != incoming["arch"]
+            or incoming["manifestSHA256"] == digest or type(document) is not dict):
+        refuse("direct .20 to .24 upgrade differs from the supported empty-installation handoff")
+    original = {
+        **{key: previous[key] for key in ("version", "arch", "canonicalFormats", "embedding")},
+        "manifestSHA256": digest, "profile": "tractanda.linux-package.v1", "upgrade": "compatible",
+        "semanticProfile": incoming["semanticProfile"],
+        "documentExtraction": {key: value for key, value in document.items() if key != "workerPoolProtocol"},
+    }
+    marker = empty_source_runtime_marker(incoming)
+    state = safe_state(require_empty=True)
+    require_empty_package_paths()
+    if state["phase"] == "committed":
+        if (state.get("observed") != original or state.get("incoming") != original
+                or state.get("recoveryReason") is not None):
+            refuse("direct .20 to .24 upgrade requires a clean empty .20 package transaction")
+        historical = state.get("original")
+        if historical is not None:
+            validate_descriptor_fields(historical)
+            if any(historical[key] != original[key] for key in ("arch", "semanticProfile")):
+                refuse("committed .20 package history differs from the current installation")
+        operation = str(uuid.uuid1())
+    else:
+        if (not empty_source_runtime_original(state, incoming) or state["original"] != original
+                or state["observed"] != original or state.get("incoming") not in (None, original)):
+            refuse("direct .20 to .24 upgrade lacks the exact original empty .20 payload")
+        if state["phase"] == "quiesced" and state.get("recoveryReason") == marker:
+            return 0
+        if state["phase"] != "failed" or state.get("recoveryReason") != OLD_PACKAGE_ABORT_REASON:
+            refuse("direct .20 to .24 retry differs from the exact quiesced declaration")
+        operation = state["operationID"]
+    # No instance can start or be created between the empty inventory proof and
+    # the committed fence. Only the digest enters the old-decodable journal.
+    write_state({
+        "profile": state["profile"], "operationID": operation, "phase": "quiesced",
+        "instances": [], "startupPermitted": [], "original": original, "observed": original,
+        "recoveryReason": marker,
+    })
+    return 0
+
+
+def bind_empty_residual_handoff(state, incoming):
+    """Preserve the historical descriptor and bind this exact software delivery."""
+    if not empty_source_runtime_original(state, incoming):
+        refuse("retained package declarations do not establish an empty software handoff")
+    require_empty_package_paths()
+    state["phase"] = "quiesced"
+    state["recoveryReason"] = empty_source_runtime_marker(incoming)
+    write_state(state)
+
+
+def residual_preinst_helper(arguments):
+    if len(arguments) != 4 or arguments[3] not in RESIDUAL_PACKAGE_PREDECESSORS:
+        refuse("invalid residual preinst helper arguments")
+    _, helper, descriptor, previous_version = arguments
+    verified = ["verify-helper", helper]
+    verify_helper(verified)
+    incoming = validate_descriptor(descriptor)
+    if LAYOUT == "current" and incoming["version"] == EMPTY_SOURCE_RUNTIME_TARGET and os.path.lexists(STATE):
+        with installer_lock():
+            if select_layout() != "current":
+                refuse("package layout changed during recovery")
+            state = decode_object(read_private_regular(STATE), STATE_REQUIRED, STATE_ALLOWED)
+            original = state.get("original")
+            if (state["phase"] != "committed" and type(original) is dict
+                    and original.get("version") == "0.1.0-poc.20"):
+                require_dpkg_upgrade_source(previous_version)
+                state = safe_state(require_empty=True)
+                verify_helper(verified)
+                raw = read_private_regular(os.path.join(ACTIVE, "bundle-manifest.json"),
+                                           16 * 1024 * 1024, private=False)
+                manifest = decode_object(raw)
+                installed = state.get("incoming")
+                if (type(installed) is not dict or installed.get("version") != EMPTY_SOURCE_RUNTIME_TARGET
+                        or installed.get("manifestSHA256") != hashlib.sha256(raw).hexdigest()
+                        or any(installed.get(key) != manifest.get(key) for key in
+                               ("version", "arch", "canonicalFormats"))
+                        or state.get("observed") not in (original, installed)
+                        or state["phase"] not in ("awaitingUnpack", "quiesced", "failed")):
+                    refuse("installed payload is outside the retained software-only handoff")
+                bind_empty_residual_handoff(state, incoming)
+                return 0
+    return subprocess.run([helper, "--package-lifecycle", "preinst", "--descriptor", descriptor],
+                          check=False).returncode
+
+
+def missing_helper_residual_handoff(lifecycle, incoming):
+    """Handle a removed .20 without accepting an uncommitted or untracked payload."""
+    if LAYOUT != "current" or incoming["version"] != EMPTY_SOURCE_RUNTIME_TARGET:
+        return False
+    with installer_lock():
+        if select_layout() != "current":
+            refuse("package layout changed during recovery")
+        state = decode_object(read_private_regular(STATE), STATE_REQUIRED, STATE_ALLOWED)
+        original = state.get("original")
+        if type(original) is not dict or original.get("version") != "0.1.0-poc.20":
+            return False
+        state = safe_state(require_empty=True)
+        retry = (state["phase"] == "quiesced"
+                 and state.get("recoveryReason") == empty_source_runtime_marker(incoming))
+        if ((state["phase"] != "removed" or lifecycle != "install") and not retry
+                or os.path.lexists(ACTIVE)
+                or state.get("observed") != original
+                or state.get("incoming") not in (None, original)):
+            refuse("removed package lacks an authenticated software-only handoff")
+        bind_empty_residual_handoff(state, incoming)
+        return True
 
 
 def layout17_store_file(store, name, daemon_uid):
@@ -1837,6 +2077,10 @@ def fallback(arguments):
         return 0
     if action == "legacy-preinst-helper":
         return legacy_preinst_helper(arguments)
+    if action == "empty-source-runtime-preinst":
+        return empty_source_runtime_preinst(arguments)
+    if action == "residual-preinst-helper":
+        return residual_preinst_helper(arguments)
     if action == "doctags-preinst":
         return doctags_preinst(arguments)
     if action == "preinst":
@@ -1856,6 +2100,8 @@ def fallback(arguments):
                 refuse("matching managed service exists")
             if listed_units(("list-unit-files", "--no-legend", "--no-pager", "tractanda-*.service")):
                 refuse("matching managed unit file exists")
+            return 0
+        if missing_helper_residual_handoff(lifecycle, descriptor):
             return 0
         state = safe_state()
         if state["phase"] not in ("quiesced", "awaitingUnpack", "failed", "removed"):
