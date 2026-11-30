@@ -247,6 +247,11 @@ final class DocumentJobCoordinatorTests: XCTestCase {
 
     private func operationalInventoryPath(_ path: String, root: URL) -> Bool {
         if archivedJobRetirement(path, root: root) { return true }
+        if path == root.appendingPathComponent("store/index/documents.sqlite-journal").path {
+            // SQLite removes the derived placement journal when a transaction commits.
+            // Restart the whole bounded inventory, as for a disappearing rebuild journal.
+            return true
+        }
         let url = URL(fileURLWithPath: path)
         let name = url.lastPathComponent
         if readerRequirementStage(url, root: root) {
@@ -417,6 +422,73 @@ final class DocumentJobCoordinatorTests: XCTestCase {
                 })
             XCTAssertEqual(attempts, 1, "Unknown and canonical paths must not be retried")
         }
+    }
+
+    func testPlacementJournalDisappearanceRetriesWholeBoundedInventory() throws {
+        let root = try GuardedFixtureDirectory.create(
+            prefix: "j", source: "DocumentJobCoordinatorTests", test: name)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let index = root.appendingPathComponent("store/index")
+        try FileManager.default.createDirectory(at: index, withIntermediateDirectories: true)
+        let journal = index.appendingPathComponent("documents.sqlite-journal")
+        try Data([1]).write(to: journal)
+        var removedJournal = false
+        try capacity(root) { url in
+            if url.path == journal.path {
+                try FileManager.default.removeItem(at: url)
+                removedJournal = true
+            }
+        }
+        XCTAssertTrue(removedJournal, "The enumerated placement journal must actually disappear")
+
+        let oversized = root.appendingPathComponent("oversized-after-placement-journal")
+        try Data([1]).write(to: journal)
+        XCTAssertThrowsError(
+            try capacity(root) { url in
+                if url.path == journal.path {
+                    try FileManager.default.removeItem(at: url)
+                    // This is a sparse file. The fixture cap counts logical bytes.
+                    let fd = open(oversized.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+                    guard fd >= 0 else { throw POSIXError(.EIO) }
+                    defer { _ = close(fd) }
+                    guard ftruncate(fd, 16 * 1024 * 1024 + 1) == 0 else { throw POSIXError(.EIO) }
+                }
+            }
+        ) { error in
+            XCTAssertEqual((error as? TractandaError)?.code, "resourceLimit")
+        }
+        try FileManager.default.removeItem(at: oversized)
+
+        let canonical = root.appendingPathComponent("store/revision.json")
+        let wrongParent = root.appendingPathComponent("store/documents.sqlite-journal")
+        for rejected in [canonical, wrongParent, index.appendingPathComponent("documents.sqlite")] {
+            try Data([1]).write(to: rejected)
+            XCTAssertThrowsError(
+                try capacity(root) { url in
+                    if url.path == rejected.path { try FileManager.default.removeItem(at: url) }
+                }
+            ) { error in
+                let failure = error as NSError
+                XCTAssertEqual(failure.domain, NSPOSIXErrorDomain)
+                XCTAssertEqual(failure.code, Int(ENOENT))
+                XCTAssertEqual(failure.userInfo[NSFilePathErrorKey] as? String, rejected.path)
+            }
+        }
+        try Data([1]).write(to: journal)
+        var attempts = 0
+        XCTAssertThrowsError(
+            try capacity(root) { url in
+                if url.path == journal.path {
+                    attempts += 1
+                    throw NSError(
+                        domain: NSPOSIXErrorDomain, code: Int(EACCES),
+                        userInfo: [NSFilePathErrorKey: url.path])
+                }
+            }
+        ) { error in
+            XCTAssertEqual((error as NSError).code, Int(EACCES))
+        }
+        XCTAssertEqual(attempts, 1)
     }
 
     func testReaderRequirementStageDisappearanceRetriesWholeBoundedInventory() throws {
