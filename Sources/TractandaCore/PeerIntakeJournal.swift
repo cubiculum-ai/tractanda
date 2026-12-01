@@ -842,20 +842,24 @@ final class PeerIntakeJournal {
         return ["authority", "locators", publication.packageID, object.id]
     }
     func publishOriginal(
-        _ object: PeerPackage.Object, bytes: Data, publication: Publication, existingPath: String? = nil
+        _ object: PeerPackage.Object, bytes: Data, publication: Publication, existingPath: String? = nil,
+        requireMatchingLocator: Bool = false
     ) throws -> String {
         return try withStageAccountingMutation(publication.packageID) {
             guard bytes.count == object.length, AuthorityRecordCodec.sha256(bytes) == object.sha256 else {
                 throw TractandaError("peerObjectCollision", "Publication original differs.")
             }
             let destination: [String]
-            // The synchronized locator survives index loss. A disposable index's verified
-            // path is only a hint before that durable receiver choice exists.
+            // The synchronized locator survives index loss and normally takes precedence
+            // over a hint. In cold recovery the prepass verifies any competing receipt.
             if let locator = try files.readIfPresent(
                 path: canonicalPath(object, publication: publication), maximumBytes: 512)
             {
                 guard let text = String(data: locator, encoding: .utf8) else {
                     throw TractandaError("invalidPeerPackage", "Unsafe retained locator.")
+                }
+                guard !requireMatchingLocator || existingPath == nil || existingPath == text else {
+                    throw TractandaError("invalidAuthority", "Conflicting sealed receiver locators.")
                 }
                 _ = try retainedBytes(object, publication: publication)
                 destination = text.split(separator: "/").map(String.init)
@@ -867,12 +871,12 @@ final class PeerIntakeJournal {
                     throw TractandaError("invalidPeerPackage", "Item identity differs.")
                 }
                 destination =
-                    try ["items"] + Self.currentArrivalMinute().split(separator: "/").map(String.init)
+                    ["items"] + publication.arrivalMinute.split(separator: "/").map(String.init)
                     + [revision.itemID + "." + revision.revisionID + ".tractanda"]
             } else {
                 destination =
-                    try ["authority", "records"]
-                    + Self.currentArrivalMinute().split(separator: "/").map(String.init)
+                    ["authority", "records"]
+                    + publication.arrivalMinute.split(separator: "/").map(String.init)
                     + [object.id + ".authority"]
             }
             let relative = destination.joined(separator: "/")
@@ -920,6 +924,12 @@ final class PeerIntakeJournal {
     func retainedBytes(
         _ object: PeerPackage.Object, publication: Publication, readBudget: ((Int) throws -> Void)? = nil
     ) throws -> Data? {
+        try retainedOriginal(object, publication: publication, readBudget: readBudget)?.bytes
+    }
+
+    func retainedOriginal(
+        _ object: PeerPackage.Object, publication: Publication, readBudget: ((Int) throws -> Void)? = nil
+    ) throws -> (path: String, bytes: Data)? {
         guard
             let locator = try files.readIfPresent(
                 path: canonicalPath(object, publication: publication), maximumBytes: 512,
@@ -955,7 +965,7 @@ final class PeerIntakeJournal {
                 destination.last == object.id + ".authority"
             else { throw TractandaError("invalidPeerPackage", "Retained authority locator differs.") }
         }
-        return bytes
+        return (text, bytes)
     }
     func packageIDs(_ visit: (String) throws -> Void) throws {
         let directory = root.appendingPathComponent("authority/intake")

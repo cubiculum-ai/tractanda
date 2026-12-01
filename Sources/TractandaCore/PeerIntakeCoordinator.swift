@@ -589,7 +589,8 @@ final class PeerIntakeCoordinator {
     func retainSealedOriginal(
         _ descriptor: PeerPackage.Object, data transferredData: Data?,
         publication: PeerIntakeJournal.Publication, index: ItemIndex,
-        applyAssessment: Bool = true, allowReviewClosure: Bool = false, recovering: Bool = false
+        applyAssessment: Bool = true, allowReviewClosure: Bool = false, recovering: Bool = false,
+        recoveringExistingPath: String? = nil
     ) throws -> Bool {
         let packageID = publication.packageID
         guard publication.context.storeID == storeID,
@@ -643,12 +644,21 @@ final class PeerIntakeCoordinator {
         let existing = try index.retainedAuthorityObject(id: descriptor.id)
         let previouslyAccepted = try revision.flatMap { try index.revision($0.revision.revisionID) }
         let path: String
-        if let existing {
+        if let recoveringExistingPath {
+            // The recovery prepass verified the file at this durable receiver locator.
+            guard recovering,
+                existing.map({ $0.descriptor == descriptor && $0.path == recoveringExistingPath }) ?? true
+            else {
+                throw TractandaError("invalidAuthority", "Conflicting sealed receiver locators.")
+            }
+            path = recoveringExistingPath
+        } else if let existing {
             guard existing.descriptor == descriptor, try bytes(existing) == data else {
                 throw TractandaError("peerObjectCollision", "Global immutable identity collides.")
             }
             path = try journal.publishOriginal(
-                descriptor, bytes: data, publication: publication, existingPath: existing.path)
+                descriptor, bytes: data, publication: publication, existingPath: existing.path,
+                requireMatchingLocator: recovering)
         } else if let previouslyAccepted {
             let original = try PooledCanonicalRecord.read(
                 row: previouslyAccepted, root: root, ownerUID: ownerUID)
@@ -656,7 +666,8 @@ final class PeerIntakeCoordinator {
                 previouslyAccepted.digest == Data(SHA256.hash(data: data))
             else { throw TractandaError("peerObjectCollision", "Existing accepted original differs.") }
             path = try journal.publishOriginal(
-                descriptor, bytes: data, publication: publication, existingPath: previouslyAccepted.path)
+                descriptor, bytes: data, publication: publication, existingPath: previouslyAccepted.path,
+                requireMatchingLocator: recovering)
         } else if descriptor.kind == .item, publication.context.peerID == "local",
             let selected = publication.localItemPath,
             let existingBytes = try InitialAuthorityBootstrap.retainedItemBytes(
@@ -670,7 +681,8 @@ final class PeerIntakeCoordinator {
                     "invalidAuthority", "Local publication locator differs from original.")
             }
             path = try journal.publishOriginal(
-                descriptor, bytes: data, publication: publication, existingPath: selected)
+                descriptor, bytes: data, publication: publication, existingPath: selected,
+                requireMatchingLocator: recovering)
         } else {
             path = try journal.publishOriginal(descriptor, bytes: data, publication: publication)
         }
@@ -707,9 +719,39 @@ final class PeerIntakeCoordinator {
         }
         return unsupportedLocalHold
     }
-    func recoverInventory(index: ItemIndex, validateClosure: Bool = true) throws {
+    func recoverInventory(
+        index: ItemIndex, validateClosure: Bool = true, packageOrderForTesting: [String]? = nil
+    ) throws {
+        func packages(_ visit: (String) throws -> Void) throws {
+            if let packageOrderForTesting {
+                for id in packageOrderForTesting { try visit(id) }
+            } else {
+                try journal.packageIDs(visit)
+            }
+        }
         try index.initializeAuthoritySchema()
-        try journal.packageIDs { id in
+        // Reconstruct existing placements before any interrupted publication may write an
+        // original. A later sealed package can repeat an earlier package's original without
+        // having recorded its own locator yet. Enumeration order cannot choose a new path.
+        let readBudget = admissionReadBudget()
+        try packages { id in
+            try progress?()
+            guard let publication = try journal.publication(id, readBudget: readBudget),
+                publication.context.storeID == storeID
+            else { return }
+            try journal.walk(id, readBudget: readBudget, hydrate: { _ in false }) { descriptor, _ in
+                try progress?()
+                guard descriptor.kind == .item || descriptor.kind == .authority,
+                    let original = try journal.retainedOriginal(
+                        descriptor, publication: publication, readBudget: readBudget)
+                else { return }
+                _ = try retainSealedOriginal(
+                    descriptor, data: original.bytes, publication: publication, index: index,
+                    applyAssessment: false, allowReviewClosure: true, recovering: true,
+                    recoveringExistingPath: original.path)
+            }
+        }
+        try packages { id in
             try progress?()
             if try journal.publication(id) != nil {
                 try retainSealed(
@@ -719,7 +761,7 @@ final class PeerIntakeCoordinator {
         try replayOriginReceipts(index: index, create: false)
         try loadPeerRetirements(index: index)
         if let pin = try configuration()?.bootstrap { try seedBootstrap(pin, index: index) }
-        try journal.packageIDs { id in
+        try packages { id in
             try progress?()
             guard let publication = try journal.publication(id) else { return }
             if publication.context.peerID == "local" {

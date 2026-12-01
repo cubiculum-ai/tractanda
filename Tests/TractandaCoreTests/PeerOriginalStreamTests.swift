@@ -345,6 +345,120 @@ final class PeerOriginalStreamTests: XCTestCase {
         try f.capacity()
     }
 
+    func testColdRecoveryReusesOlderLocatorWhenTornPackageIsEnumeratedFirst() throws {
+        try checkColdRecoveryWithOlderLocator(conflictingReservation: false)
+    }
+
+    func testColdRecoveryRejectsConflictingSealedPlacementBeforeWritingOriginal() throws {
+        try checkColdRecoveryWithOlderLocator(conflictingReservation: true)
+    }
+
+    private func checkColdRecoveryWithOlderLocator(conflictingReservation: Bool) throws {
+        let f = try Fixture()
+        try f.bootstrap()
+        let base = try XCTUnwrap(
+            f.source.peerMetadataObjects(revisionID: f.base.revisionID).first { $0.0.id == f.base.revisionID }
+        )
+        // Include a genuinely new edit so reopening must finish a pending intake.
+        // A packet containing only the already accepted base has no pending item to promote.
+        let next = try f.edit()
+        let editObjects = try f.source.peerMetadataObjects(revisionID: next.revisionID)
+        let packet = try f.packet([base] + editObjects.filter { $0.0.id != base.0.id })
+        _ = try f.receiver.beginPeerIntake(context: f.context, manifestBytes: JSON.encode(packet.manifest))
+        for (object, data) in packet.objects {
+            _ = try f.receiver.appendPeerObject(
+                context: f.context, packageID: packet.manifest.packageID, object: object, offset: 0,
+                bytes: data)
+        }
+        let token = try f.receiver.peerIntakeContextToken()
+        f.receiver = nil
+
+        let recovery = PeerIntakeCoordinator(root: f.receiverRoot, ownerUID: getuid(), storeID: f.storeID)
+        let journal = recovery.journal
+        let torn = PeerIntakeJournal.Publication(
+            packageID: packet.manifest.packageID,
+            manifestDigest: AuthorityRecordCodec.sha256(try JSON.encode(packet.manifest)),
+            context: f.context, contextToken: token, arrivalMinute: "2001/01/01/00/00")
+        try journal.prepare(torn)
+        try journal.seal(torn.packageID)
+        let tornLocator = try journal.canonicalPath(base.0, publication: torn).reduce(f.receiverRoot) {
+            $0.appendingPathComponent($1)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tornLocator.path))
+
+        var older: [String] = []
+        try journal.packageIDs { id in
+            if id != torn.packageID { older.append(id) }
+        }
+        let earlier = try XCTUnwrap(
+            try older.compactMap { try journal.publication($0) }.first { receipt in
+                let path = try journal.canonicalPath(base.0, publication: receipt).reduce(f.receiverRoot) {
+                    $0.appendingPathComponent($1)
+                }
+                return FileManager.default.fileExists(atPath: path.path)
+            })
+        let earlierLocator = try journal.canonicalPath(base.0, publication: earlier).reduce(f.receiverRoot) {
+            $0.appendingPathComponent($1)
+        }
+        let original = try String(contentsOf: earlierLocator, encoding: .utf8)
+        let savedPath = "items/2000/01/01/00/00/" + URL(fileURLWithPath: original).lastPathComponent
+        let saved = f.receiverRoot.appendingPathComponent(savedPath)
+        try FileManager.default.createDirectory(
+            at: saved.deletingLastPathComponent(), withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        try FileManager.default.moveItem(at: f.receiverRoot.appendingPathComponent(original), to: saved)
+        try PrivateConfiguration.write(Data(savedPath.utf8), to: earlierLocator)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: earlierLocator.path)
+
+        let reservedPath: String?
+        if conflictingReservation {
+            let path = try journal.publishOriginal(base.0, bytes: base.1, publication: torn)
+            XCTAssertEqual(path, "items/2001/01/01/00/00/" + saved.lastPathComponent)
+            // A durable reservation may survive interruption before creation of its file.
+            try FileManager.default.removeItem(at: f.receiverRoot.appendingPathComponent(path))
+            reservedPath = path
+        } else {
+            reservedPath = nil
+        }
+        let index = try ItemIndex(path: f.directory.appendingPathComponent("cold.sqlite").path, create: true)
+        defer { index.close() }
+        func recover() throws {
+            try recovery.withOperation(recovery: true) {
+                try recovery.recoverInventory(
+                    index: index, validateClosure: false, packageOrderForTesting: [torn.packageID] + older)
+            }
+        }
+        if let reservedPath {
+            XCTAssertThrowsError(try recover()) { error in
+                XCTAssertEqual((error as? TractandaError)?.code, "invalidAuthority")
+            }
+            XCTAssertEqual(try String(contentsOf: tornLocator, encoding: .utf8), reservedPath)
+            XCTAssertFalse(
+                FileManager.default.fileExists(
+                    atPath: f.receiverRoot.appendingPathComponent(reservedPath).path))
+        } else {
+            try recover()
+            XCTAssertEqual(try String(contentsOf: tornLocator, encoding: .utf8), savedPath)
+        }
+        XCTAssertEqual(try index.retainedAuthorityObject(id: base.0.id)?.path, savedPath)
+        XCTAssertEqual(try Data(contentsOf: saved), base.1)
+        let archive = f.receiverRoot.appendingPathComponent("items", isDirectory: true)
+        let files = try XCTUnwrap(
+            FileManager.default.enumerator(at: archive, includingPropertiesForKeys: nil))
+        XCTAssertEqual(
+            files.compactMap { ($0 as? URL)?.lastPathComponent }.filter { $0 == saved.lastPathComponent }
+                .count, 1)
+        if !conflictingReservation {
+            try StoreCheckpoint.markDirty(root: f.receiverRoot)
+            f.receiver = try Fixture.open(f.receiverRoot, f.receiverAccounts)
+            XCTAssertEqual(try f.receiver.get(f.base.itemID), next)
+            XCTAssertEqual(
+                try f.receiver.inspectPeerIntake(context: f.context, packageID: torn.packageID).phase,
+                .applied)
+        }
+        try f.capacity()
+    }
+
     func testMissingCanonicalOriginalLeavesExplicitExportDependencyAndCannotSeal() throws {
         let f = try Fixture()
         let (attached, descriptor) = try upload(f, bytes: Data("missing export original".utf8))

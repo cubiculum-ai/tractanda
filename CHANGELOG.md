@@ -6,6 +6,7 @@
 - The shared Codex and Claude skill explains how to map an existing OKF wiki and how collaborating agents can share decisions, sources, views and task checkpoints.
 
 - Linux CPU document extraction now uses FP32 arithmetic with the existing Granite Docling weights. The converter records `tractanda.docling-native.v4-linux-fp32` in newly extracted pages. Readers retain the text and provenance of previously saved pages. On the 300-page Linux evaluation, full FP32 produced identical DocTags on ARM64 and amd64 for all 300 pages.
+- Recovery of a historical authority-format store now uses its recorded file locations across interrupted transfers and UTC-minute boundaries. Managed personal and workgroup stores use their existing recovery path.
 
 ## 0.1.0-poc.24 — rolling cluster features and search recovery
 
