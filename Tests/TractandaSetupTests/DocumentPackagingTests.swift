@@ -227,8 +227,10 @@ final class DocumentPackagingTests: XCTestCase {
         var object = try XCTUnwrap(
             JSONSerialization.jsonObject(
                 with: JSONEncoder().encode(DocumentExtractionPayload.pinned)) as? [String: Any])
-        let current = DocumentConverterIdentity()
-        object["identity"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(current))
+        let macIdentity = DocumentConverterIdentity(
+            runtimeRevision: DocumentConverterIdentity.currentRuntimeCodeSHA256,
+            converter: DocumentConverterIdentity.sharedSourceConverter)
+        object["identity"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(macIdentity))
         object["runtimeRepository"] = "local-shared"
         for field in [
             "runtimePatchManifestPath", "runtimePatchManifestSHA256", "runtimePatchIdentifier",
@@ -240,7 +242,7 @@ final class DocumentPackagingTests: XCTestCase {
                 schema: "tractanda.runtime-source-payload.v1",
                 vmlxRevision: "698e6ce2511d227eae9a53b7ed6a032fbf1e65b2",
                 mlxRevision: "6b113d2fc115fabb3ea033191c79398b934395c2",
-                runtimeCodeSHA256: current.runtimeRevision,
+                runtimeCodeSHA256: macIdentity.runtimeRevision,
                 executionSHA256: "fdf7855b2feb424ef4ebafe9ff298fd680af936bdb0d90a92d9ffd5a50154ee2",
                 sourceReceiptSHA256: String(repeating: "1", count: 64),
                 sourceManifestPath: "licenses/RuntimeSources/documents.json",
@@ -253,6 +255,15 @@ final class DocumentPackagingTests: XCTestCase {
         XCTAssertThrowsError(try payload.validatePlatform(platform: "macos", arch: "arm64"))
         payload.runtimeSource = source(qualification: qualification)
         XCTAssertNoThrow(try payload.validatePlatform(platform: "macos", arch: "arm64"))
+        var linuxObject = object
+        let linuxIdentity = DocumentConverterIdentity(
+            runtimeRevision: macIdentity.runtimeRevision,
+            converter: DocumentConverterIdentity.linuxFP32Converter)
+        linuxObject["identity"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(linuxIdentity))
+        var linuxWithMacReceipt = try JSONDecoder().decode(
+            DocumentExtractionPayload.self, from: JSONSerialization.data(withJSONObject: linuxObject))
+        linuxWithMacReceipt.runtimeSource = source(qualification: qualification)
+        XCTAssertThrowsError(try linuxWithMacReceipt.validatePlatform(platform: "macos", arch: "arm64"))
         XCTAssertThrowsError(try payload.validatePlatform(platform: "linux", arch: "arm64"))
         XCTAssertThrowsError(try payload.validatePlatform(platform: "macos", arch: "x86_64"))
         payload.runtimeSource = source(qualification: String(repeating: "a", count: 64))
