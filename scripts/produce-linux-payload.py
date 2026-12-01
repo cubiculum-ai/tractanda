@@ -63,6 +63,16 @@ DOCTAGS_SDK_REVIEW_PATHS = {
     'Packages/TractandaClient/Sources/TractandaClient/DoclingPage.swift',
     'Packages/TractandaClient/Sources/TractandaClient/DoclingStoredInterpretation.swift',
 }
+POC25_RETAINED_EMBEDDINGS = {
+    'amd64': '0ed7406f12e7ac84e6ade5d0ab558ca62f4bde168a9d33b0acaafd97eba58376',
+    'arm64': '370d38a6f7e11eadb489f9594e6e92d4bbcc7892870da6d2413af86abd9773c7',
+}
+DOC_IDENTITY_STAMP_PATH = 'scripts/vmlx-source.py'
+DOC_IDENTITY_STAMP_BEFORE = 'a09999761590bfe0496fd5d9340421b3383f34431ea2ddfd68b6a065238baa4b'
+DOC_IDENTITY_STAMP_AFTER = 'ec193a38989217aae225c645802a1a1dfb480cadb0bf08e27a953cb2284499f2'
+KALI_PREPARATION_PATH = 'scripts/prepare-kali-linux-component.py'
+KALI_PREPARATION_BEFORE = '79ba2275e4c93dcf1d42528489b090de86b09ff8a7a3c318b29944528c848ad2'
+KALI_PREPARATION_AFTER = 'cd95ad2fb6844c3d3259ff3e866e1aad0d3b29e9ba8206da6cfedb5da9f468d5'
 RUNTIME_ADMISSIONS = 'Sources/TractandaSetup/Resources/runtime-source-admissions.json'
 
 
@@ -369,9 +379,19 @@ def validate_component_execution(value, role, arch, expected_manifest, compiled_
     if runtime_source is not None and value['baseline']['buildOS'] == B.PRIMARY_BUILD_OS:
         allowed = RETAINED_ARTIFACT_REVIEW_PATHS
         added = set()
-        if (ROOT / 'VERSION').read_text().strip() in ('0.1.0-poc.22', '0.1.0-poc.23', '0.1.0-poc.24'):
+        version = (ROOT / 'VERSION').read_text().strip()
+        if version in ('0.1.0-poc.22', '0.1.0-poc.23', '0.1.0-poc.24'):
             allowed = allowed | DOCTAGS_SDK_REVIEW_PATHS
             added = {'Packages/TractandaClient/Sources/TractandaClient/DoclingStoredInterpretation.swift'}
+        # The FP32 update changed only the document identity template and stamp in the shared
+        # script. Preserve the original embedding compiler receipt and bind the complete new
+        # package closure through the ordinary architecture-specific retained artifact review.
+        if reviewed_poc25_embedding(version, role, arch, expected_manifest):
+            before = {row['path']: row['sha256'] for row in actual['files']}
+            after = {row['path']: row['sha256'] for row in current['files']}
+            if (before.get(DOC_IDENTITY_STAMP_PATH) == DOC_IDENTITY_STAMP_BEFORE
+                    and after.get(DOC_IDENTITY_STAMP_PATH) == DOC_IDENTITY_STAMP_AFTER):
+                allowed = {'scripts/produce-linux-payload.py', DOC_IDENTITY_STAMP_PATH}
         payload = B.MAC.runtime_source_payload(runtime_source, role, 'linux', B.ARCH[arch][0])
         registry = B.read_json(ROOT / RUNTIME_ADMISSIONS)
         reviewed = {
@@ -392,6 +412,21 @@ def validate_component_execution(value, role, arch, expected_manifest, compiled_
                         and entry.get('retainedLinuxArtifact') == reviewed for entry in registry['entries'])):
             return
     raise ValueError('Component execution source is missing or changed; rebuild and review admission: ' + role)
+
+
+def reviewed_poc25_embedding(version, role, arch, manifest):
+    return (version == '0.1.0-poc.25' and role == 'embeddings'
+            and arch in POC25_RETAINED_EMBEDDINGS and manifest == POC25_RETAINED_EMBEDDINGS[arch])
+
+
+def component_recipe_matches(commitment, current_digest, role, arch, manifest):
+    if commitment['sha256'] == current_digest:
+        return True
+    # The same FP32 change touched only the Docling branch of the Kali preparation recipe.
+    # Keep the existing embedding manifests and their original receipt-bound recipe hash.
+    return (commitment['path'] == KALI_PREPARATION_PATH
+            and commitment['sha256'] == KALI_PREPARATION_BEFORE and current_digest == KALI_PREPARATION_AFTER
+            and reviewed_poc25_embedding((ROOT / 'VERSION').read_text().strip(), role, arch, manifest))
 
 
 def component(path, root, role, arch, expected, build_os=B.DEBIAN_BUILD_OS):
@@ -425,7 +460,8 @@ def component(path, root, role, arch, expected, build_os=B.DEBIAN_BUILD_OS):
         if not isinstance(item, dict) or set(item) != {'path', 'sha256'} or not hash_string(item['sha256']):
             raise ValueError('A tracked recipe/patch needs an exact source hash.')
         relative = B.safe_path(item['path'])
-        if not relative.startswith(('scripts/', 'Packages/')) or B.digest(ROOT / relative) != item['sha256']:
+        if (not relative.startswith(('scripts/', 'Packages/'))
+                or not component_recipe_matches(item, B.digest(ROOT / relative), role, arch, expected)):
             raise ValueError('Component tracked recipe/patch is missing or changed: ' + relative)
     actual = rows(root, maximum=64 * 1024**3)
     declared = [file_entry(v) for v in value['files']]
@@ -772,7 +808,8 @@ def produce(args):
         role = value['component']
         validate_component_execution(value, role, args.arch, admitted[role], compiled_files=original)
         for commitment in [value['recipe'], *value['patches']]:
-            if frozen_hashes.get(commitment['path']) != commitment['sha256']:
+            if not component_recipe_matches(commitment, frozen_hashes.get(commitment['path']),
+                                            role, args.arch, admitted[role]):
                 raise ValueError('Component recipe/patch changed before the frozen source snapshot.')
     models = ({role: rows(getattr(args, role + '_model'), maximum=args.max_work_bytes) for role in COMPONENTS}
               if args.include_model_weights else {role: [] for role in COMPONENTS})

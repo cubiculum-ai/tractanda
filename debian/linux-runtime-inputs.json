@@ -3,11 +3,11 @@
   "baselines": {
     "kali-rolling": {
       "amd64": {
-        "documents": "b81880d7f313ca431f13ea6b0cf22c082fe069966806e64011a9a309c134d0e6",
+        "documents": "f6e3de8d4e6b2edb5ceb55e8e3ed6d062ebbe6d7721d0350f3539170b6ad955f",
         "embeddings": "0ed7406f12e7ac84e6ade5d0ab558ca62f4bde168a9d33b0acaafd97eba58376"
       },
       "arm64": {
-        "documents": "24495bda93e4811ed2ce347c7e0b3ac3f576c1f908c30d44ca4a930b9fc2950b",
+        "documents": "0500c1c337529d2241626ec7fd856202223a9a8eac92e38a4bc2a048a0004ffa",
         "embeddings": "370d38a6f7e11eadb489f9594e6e92d4bbcc7892870da6d2413af86abd9773c7"
       }
     },

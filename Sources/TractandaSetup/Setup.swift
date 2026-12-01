@@ -574,6 +574,13 @@ public struct DocumentExtractionPayload: Codable, Equatable, Sendable {
     ) throws {
         if let source = runtimeSource {
             try source.requireAdmission(component: "documents", platform: platform, arch: arch)
+            let expected =
+                platform == "linux"
+                ? DocumentConverterIdentity.linuxFP32Converter
+                : DocumentConverterIdentity.sharedSourceConverter
+            guard identity.converter == expected else {
+                throw SetupError("The document converter does not match the platform's execution profile.")
+            }
             try validateSourceIdentity()
             return
         }
@@ -598,7 +605,8 @@ public struct DocumentExtractionPayload: Codable, Equatable, Sendable {
             runtimePatchManifestSHA256 == nil, runtimePatchIdentifier == nil,
             runtimePatchPath == nil, runtimePatchSHA256 == nil,
             identity.runtimeRevision == source.runtimeCodeSHA256,
-            identity.converter == "tractanda.docling-native.v3-shared-source",
+            [DocumentConverterIdentity.sharedSourceConverter, DocumentConverterIdentity.linuxFP32Converter]
+                .contains(identity.converter),
             identity.model == current.model, identity.modelRevision == current.modelRevision,
             identity.preprocessing == current.preprocessing, identity.parser == current.parser,
             converterPath == "bin/tractanda-document-converter",

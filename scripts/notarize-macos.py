@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Notarize a signed installer via Xcode's signed-in Developer ID account."""
 
-import argparse, hashlib, json, os, plistlib, re, shutil, subprocess, tempfile, time
+import argparse, hashlib, json, os, plistlib, re, shutil, subprocess, sys, tempfile, time
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,7 +38,28 @@ def write_json(path, value):
 
 
 def run(args):
-    return subprocess.run([str(a) for a in args], check=True, text=True, capture_output=True).stdout
+    env = None
+    if sys.platform == "darwin" and str(args[0]) == "xcodebuild":
+        env = {**os.environ, "TMPDIR": str(darwin_temp_dir())}
+    return subprocess.run([str(a) for a in args], check=True, text=True, capture_output=True, env=env).stdout
+
+
+def darwin_temp_dir():
+    """Resolve Darwin's per-user temporary root independently of the environment."""
+    value = subprocess.check_output(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], text=True).strip()
+    root = Path(value)
+    if not root.is_absolute():
+        raise RuntimeError("Unsafe Darwin per-user temporary directory.")
+    root = root.resolve(strict=True)
+    info = root.stat()
+    if (
+        not root.is_relative_to("/private/var/folders")
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) & 0o022
+    ):
+        raise RuntimeError("Unsafe Darwin per-user temporary directory.")
+    return root
 
 
 def diagnostics(error):
@@ -124,7 +145,7 @@ def private_stage(archive):
 def private_log(path):
     """Return trusted Xcode distribution logs, without exposing their contents."""
     path = Path(path)
-    root = Path(tempfile.gettempdir()).resolve()
+    root = darwin_temp_dir() if sys.platform == "darwin" else Path(tempfile.gettempdir()).resolve()
     if (
         not path.is_absolute()
         or path.parent.resolve() != root

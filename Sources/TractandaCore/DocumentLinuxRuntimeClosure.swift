@@ -61,7 +61,7 @@
             try current.validate()  // Well-formed stored provenance and supported semantics.
             try current.validateCurrent()
             let prefix = "tractanda.docling-native.v2-idefics3-gelu-f32+linux-raster."
-            if current.converter == "tractanda.docling-native.v3-shared-source" {
+            if current.converter == DocumentConverterIdentity.linuxFP32Converter {
                 #if arch(x86_64)
                     let architecture = "amd64"
                 #elseif arch(arm64)
@@ -166,7 +166,7 @@
             if let source = descriptor.runtimeSource {
                 try require(
                     source.schema == "tractanda.runtime-source-payload.v1"
-                        && identity.converter == "tractanda.docling-native.v3-shared-source"
+                        && identity.converter == DocumentConverterIdentity.linuxFP32Converter
                         && source.runtimeCodeSHA256 == identity.runtimeRevision
                         && isHash(source.runtimeCodeSHA256) && isHash(source.executionSHA256)
                         && isHash(source.sourceReceiptSHA256) && isHash(source.qualificationSHA256)

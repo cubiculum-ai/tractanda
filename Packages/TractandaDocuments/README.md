@@ -14,9 +14,12 @@ patched branch; `--source upstream` explicitly selects upstream. There is no
 silent fallback and no patch application to the shared checkout.
 
 `--runtime-source-v1` reports a compiled helper's source metadata without loading
-a model. Converter identity `tractanda.docling-native.v3-shared-source` names the
-new source-based implementation; its runtime revision records the selected
-recursive runtime-code digest. Exact vmlx and MLX Git commits are separate source
+a model. `--document-identity-v1` prints the exact execution identity. Linux CPU
+conversion uses FP32 arithmetic with the original BF16 checkpoint. Each worker
+widens the weights once per model load and widens the normally prepared pixels
+before inference. Its converter ID is `tractanda.docling-native.v4-linux-fp32`.
+macOS retains `tractanda.docling-native.v3-shared-source`. The runtime revision
+records the selected recursive runtime-code digest. Exact vmlx and MLX Git commits are separate source
 metadata. Source identity does not itself grant package or worker admission.
 Model asset hashes, preprocessing, tokenizer, geometry/EOS and input registration
 checks remain required, along with behavior qualification.

@@ -152,28 +152,37 @@ struct NativeDocumentInput: UserInputProcessor {
                 }
             }
         }
+        // Preserve the pinned BF16 pixel preparation and exactly widen its values for Linux inference.
+        #if os(Linux)
+            let inferencePixels = pixels.asType(NativeDocumentModel.inferenceDType)
+        #else
+            let inferencePixels = pixels
+        #endif
         if let traceDirectory {
             try raw.write(to: traceDirectory.appendingPathComponent("raster.rgb"), options: .atomic)
-            try writeJSON(
-                [
-                    "generationAttempts": 0, "rasterSHA256": sha256(raw), "rasterShape": rgb.shape,
-                    "rows": page.rows, "columns": page.columns,
-                    "roundedWidth": page.roundedWidth, "roundedHeight": page.roundedHeight,
-                    "gridWidth": page.enlargedImage.width, "gridHeight": page.enlargedImage.height,
-                    "gridRGBSHA256": sha256(page.enlargedImage.bytes), "tiles": traces,
-                    "tokenIDs": ids, "template": template, "expandedPrompt": expanded,
-                    "allMasksOne": true, "pixelAttentionMaskShape": page.pixelAttentionMask.shape,
-                    "pixelAttentionMaskAllOne": true,
-                    "pixelAttentionMaskMode": "implicit-all-valid-pinned-runtime",
-                    "pixelAttentionMaskEvidence": "contract-no-materialized-tensor",
-                    "pixelAttentionMaskExpectedNonzero": page.tiles.count * 512 * 512,
-                    "textAttentionMaskShape": textMask.shape,
-                    "textAttentionMaskNonzero": textMaskNonzero,
-                    "textAttentionMaskEvidence": "evaluated-tensor-passed-to-LMInput",
-                    "tileOrder": "row-major local crops then global view",
-                    "pixelsShape": pixels.shape, "pixelsDtype": "bfloat16",
-                ], traceDirectory.appendingPathComponent("prepared.json"))
+            var evidence: [String: Any] = [
+                "generationAttempts": 0, "rasterSHA256": sha256(raw), "rasterShape": rgb.shape,
+                "rows": page.rows, "columns": page.columns,
+                "roundedWidth": page.roundedWidth, "roundedHeight": page.roundedHeight,
+                "gridWidth": page.enlargedImage.width, "gridHeight": page.enlargedImage.height,
+                "gridRGBSHA256": sha256(page.enlargedImage.bytes), "tiles": traces,
+                "tokenIDs": ids, "template": template, "expandedPrompt": expanded,
+                "allMasksOne": true, "pixelAttentionMaskShape": page.pixelAttentionMask.shape,
+                "pixelAttentionMaskAllOne": true,
+                "pixelAttentionMaskMode": "implicit-all-valid-pinned-runtime",
+                "pixelAttentionMaskEvidence": "contract-no-materialized-tensor",
+                "pixelAttentionMaskExpectedNonzero": page.tiles.count * 512 * 512,
+                "textAttentionMaskShape": textMask.shape,
+                "textAttentionMaskNonzero": textMaskNonzero,
+                "textAttentionMaskEvidence": "evaluated-tensor-passed-to-LMInput",
+                "tileOrder": "row-major local crops then global view",
+                "pixelsShape": pixels.shape, "pixelsDtype": "bfloat16",
+            ]
+            #if os(Linux)
+                evidence["inferencePixelsDtype"] = String(describing: inferencePixels.dtype)
+            #endif
+            try writeJSON(evidence, traceDirectory.appendingPathComponent("prepared.json"))
         }
-        return LMInput(text: .init(tokens: tokens, mask: textMask), image: .init(pixels: pixels))
+        return LMInput(text: .init(tokens: tokens, mask: textMask), image: .init(pixels: inferencePixels))
     }
 }

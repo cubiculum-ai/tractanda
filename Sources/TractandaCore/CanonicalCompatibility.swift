@@ -42,6 +42,8 @@ enum AtomicAuthorityCompatibility {
 public struct CanonicalFormatSupport: Codable, Equatable, Sendable {
     public static let profileName = "tractanda.canonical-formats.v1"
     package static let extendedDocTags = ServerFeature.documentCodeBlocks.rawValue
+    package static let contextualPages = ServerFeature.documentContextualPages.rawValue
+    package static let contextualPagesReaderFence = "tractanda.personal-feature-contextual-pages-fence.v1"
     private static let personalFeatureReaders = PersonalFeatureState.registry.flatMap {
         [$0.id, $0.readerFence]
     }
@@ -61,7 +63,7 @@ public struct CanonicalFormatSupport: Codable, Equatable, Sendable {
             "tractanda.peer-lifecycle.v1", "tractanda.shared-authority.v1", "tractanda.payload-placement.v1",
             "tractanda.peer-originals.v1", "tractanda.document-placement.v1", "tractanda.peer-documents.v1",
         ] + personalFeatureReaders).sorted(),
-        writeCapabilities: [
+        writeCapabilities: ([
             CanonicalPhysicalLayout.capability, MessageRecordCodec.capability,
             PersonalWorkgroupProfile.capability, RevisionProvenance.personalMergeProfile,
             PersonalSyncValidation.capability,
@@ -71,8 +73,7 @@ public struct CanonicalFormatSupport: Codable, Equatable, Sendable {
             "tractanda.authority.v1", "tractanda.authority-causal.v1", "tractanda.authority-review.v1",
             "tractanda.peer-lifecycle.v1", "tractanda.shared-authority.v1", "tractanda.payload-placement.v1",
             "tractanda.peer-originals.v1", "tractanda.document-placement.v1", "tractanda.peer-documents.v1",
-            extendedDocTags,
-        ].sorted())
+        ] + personalFeatureWriters).sorted())
     package static let personalWorkgroup = Self(
         readerLevel: MessageRecordCodec.minimumReaderLevel,
         writerLevel: MessageRecordCodec.minimumReaderLevel,
@@ -701,25 +702,22 @@ public struct CanonicalReaderRequirement: Codable, Equatable, Sendable {
         if raised != prior { try raised.persist(root: root, ownerUID: ownerUID) }
     }
     static func beforeDocumentPlacementPublication(
-        root: URL, ownerUID: UInt32, requiresExtendedDocTags: Bool = false,
+        root: URL, ownerUID: UInt32, requiredFeatures: Set<String> = [],
         support: CanonicalFormatSupport = .current, confirmDurability: Bool = false
     ) throws {
         let prior =
             try load(root: root, ownerUID: ownerUID)
             ?? admitQuiescent(root: root, ownerUID: ownerUID, persist: false)
-        var capabilities = Set(prior.capabilities + [DocumentPlacement.capability])
-        if requiresExtendedDocTags {
-            guard support.writeCapabilities.contains(CanonicalFormatSupport.extendedDocTags) else {
-                throw TractandaError(
-                    "incompatibleCanonicalReader", "Writer does not support extended saved DocTags.")
-            }
-            capabilities.insert(CanonicalFormatSupport.extendedDocTags)
+        guard requiredFeatures.isSubset(of: support.writeCapabilities) else {
+            throw TractandaError(
+                "incompatibleCanonicalReader", "Writer does not support every required saved page feature.")
         }
         let raised = Self(
             storeID: prior.storeID, minimumReaderLevel: max(10, prior.minimumReaderLevel),
             recordFormats: prior.recordFormats,
-            capabilities: capabilities.sorted())
-        try (requiresExtendedDocTags ? support : CanonicalFormatSupport.current).require(raised)
+            capabilities: Set(prior.capabilities + [DocumentPlacement.capability])
+                .union(requiredFeatures).sorted())
+        try (requiredFeatures.isEmpty ? CanonicalFormatSupport.current : support).require(raised)
         if raised != prior || confirmDurability {
             try raised.persist(root: root, ownerUID: ownerUID, confirmDurability: confirmDurability)
         }

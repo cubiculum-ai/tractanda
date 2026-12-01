@@ -164,6 +164,33 @@ final class DocumentContractsTests: XCTestCase {
                 generatedTokens: 1024, stopReason: "length"))
     }
 
+    func testContextualPageRoundTripAndRegionOwnership() throws {
+        let parsed = try DoclingParsedPage(rawDocTags: "<doctag></doctag>", blocks: [], text: "")
+        func page(tokens: Int, breaks: [Int]? = nil) throws -> AttachmentDocumentPage {
+            try AttachmentDocumentPage(
+                pageNumber: 1, geometry: geometry(), rasterSHA256: sourceDigest, parsed: parsed,
+                generatedTokens: tokens, stopReason: "stop", regionBreaks: breaks)
+        }
+        let legacy = try page(tokens: 1023)
+        XCTAssertFalse(legacy.requiresContextualPages)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: JSON.encode(legacy)) as? [String: Any])
+        XCTAssertNil(wire["regionBreaks"])
+        XCTAssertTrue(try page(tokens: 1024).requiresContextualPages)
+        let tiled = try page(tokens: 16_000, breaks: [500])
+        XCTAssertEqual(
+            try DocumentValue.strictDecode(AttachmentDocumentPage.self, data: JSON.encode(tiled)), tiled)
+        XCTAssertTrue(try page(tokens: 30, breaks: [500]).requiresContextualPages)
+        for breaks in [[], [0], [1024], [500, 300], [400, 400], [1, 2, 3, 4]] {
+            XCTAssertThrowsError(try page(tokens: 30, breaks: breaks))
+        }
+        XCTAssertThrowsError(try page(tokens: 8192))
+        XCTAssertThrowsError(try page(tokens: 16_384, breaks: [500]))
+        XCTAssertThrowsError(
+            try DocumentGenerationLimits.validate(
+                generatedTokens: 1024, stopReason: "stop", regionBreaks: nil, contentHeight: 1024,
+                contextualPage: false))
+    }
+
     func testCroppedGeometryPreservesFractionalMarginsAndUniformSourceScale() throws {
         let portrait = try DocumentPageGeometry(
             sourceWidth: 612, sourceHeight: 792, sourceUnit: "pdfPoint",

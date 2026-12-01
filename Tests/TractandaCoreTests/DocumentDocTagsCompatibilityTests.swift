@@ -1,8 +1,46 @@
+import TractandaClient
 import XCTest
 
 @testable import TractandaCore
 
 final class DocumentDocTagsCompatibilityTests: XCTestCase {
+    func testStandaloneContextualEligibilityLeavesFloorUnchangedUntilFirstPlacement() throws {
+        try AttachmentFixtureCapacity.requireFree()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "document-contextual-standalone-" + Identifier.make())
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try ItemStore.initializeFresh(root: root)
+        let docs = DocumentContentStore(
+            root: root, ownerUID: getuid(), minimumFreeBytes: AttachmentFixtureCapacity.reserveBytes,
+            canonicalFormatSupport: store.canonicalFormats, personalFeatureGuard: true)
+        let before = try XCTUnwrap(CanonicalReaderRequirement.load(root: root, ownerUID: getuid()))
+        XCTAssertTrue(try docs.permitsContextualPages())
+        XCTAssertEqual(try CanonicalReaderRequirement.load(root: root, ownerUID: getuid()), before)
+
+        let id = try UUID.makeVersion1().uuidString.lowercased()
+        let source = try AttachmentDocumentSource(
+            itemID: id, revisionID: id, attachmentID: id,
+            sha256: String(repeating: "a", count: 64), byteCount: 10, mediaType: "application/pdf")
+        let geometry = try DocumentPageGeometry(
+            sourceWidth: 512, sourceHeight: 256, sourceUnit: "pdfPoint",
+            displayWidth: 512, displayHeight: 256, canvasWidth: 2048, canvasHeight: 1024,
+            contentLeft: 0, contentTop: 0, contentWidth: 2048, contentHeight: 1024)
+        let page = try AttachmentDocumentPage(
+            pageNumber: 1, geometry: geometry, rasterSHA256: String(repeating: "b", count: 64),
+            parsed: DoclingDocTagsParser.parse("<doctag><text>context budget</text></doctag>"),
+            generatedTokens: DocumentGenerationLimits.legacyLimit, stopReason: "stop")
+        let writer = try docs.begin(source: source, identity: .init())
+        try writer.append(DocumentStoredPage(pageNumber: 1, sourceSHA256: source.sha256, page: page))
+        let reference = try writer.publish()
+        let feature = PersonalFeatureState.contextualPages
+        let after = try XCTUnwrap(CanonicalReaderRequirement.load(root: root, ownerUID: getuid()))
+        XCTAssertTrue(after.capabilities.contains(feature.id))
+        XCTAssertFalse(after.capabilities.contains(feature.readerFence))
+        XCTAssertEqual(try store.personalFeatureStatus().enabled, [feature.id])
+        try docs.rebuildPlacement()
+        XCTAssertEqual(try docs.readPage(reference, pageNumber: 1).page, page)
+    }
+
     func testExtendedPageFencesOldReadersBeforePublication() throws {
         try AttachmentFixtureCapacity.requireFree()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -48,7 +86,7 @@ final class DocumentDocTagsCompatibilityTests: XCTestCase {
             "<doctag><code><loc_0><loc_0><loc_500><loc_500>\tlet x = 1\r\n</code></doctag>")
         XCTAssertThrowsError(
             try CanonicalReaderRequirement.beforeDocumentPlacementPublication(
-                root: root, ownerUID: getuid(), requiresExtendedDocTags: true, support: oldReader)
+                root: root, ownerUID: getuid(), requiredFeatures: [capability], support: oldReader)
         ) {
             XCTAssertEqual(($0 as? TractandaError)?.code, "incompatibleCanonicalReader")
         }

@@ -13,5 +13,5 @@ enum RuntimeBuildIdentity {
 func selectedDocumentIdentity() -> DocumentConverterIdentity {
     DocumentConverterIdentity(
         runtimeRevision: RuntimeBuildIdentity.runtimeCodeSHA256,
-        converter: "tractanda.docling-native.v3-shared-source")
+        converter: DocumentConverterIdentity.currentConverterName)
 }

@@ -61,7 +61,7 @@ public struct NativeDocumentBinding: Codable, Equatable, Sendable {
 public struct NativeWorkerRequest: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case protocolName = "protocol"
-        case jobID, sessionID, requestID, method, pageNumber
+        case jobID, sessionID, requestID, method, pageNumber, contextualPage
     }
     public let protocolName: String
     public let jobID: String
@@ -69,6 +69,7 @@ public struct NativeWorkerRequest: Codable, Sendable {
     public let requestID: Int64
     public let method: String
     public let pageNumber: Int64?
+    public let contextualPage: Bool?
 }
 
 /// This codec is native-local; Core validates the same frozen wire contract independently.
@@ -151,7 +152,15 @@ public enum NativeWorkerProtocol {
             throw invalid()
         }
         var expected: Set<String> = ["protocol", "jobID", "sessionID", "requestID", "method"]
-        if method == "convertPage" { expected.insert("pageNumber") }
+        if method == "convertPage" {
+            expected.insert("pageNumber")
+            if value["contextualPage"] != nil {
+                guard let enabled = value["contextualPage"] as? NSNumber,
+                    CFGetTypeID(enabled) == CFBooleanGetTypeID(), enabled.boolValue
+                else { throw invalid() }
+                expected.insert("contextualPage")
+            }
+        }
         try keys(value, expected)
         let request = try JSONDecoder().decode(NativeWorkerRequest.self, from: data)
         guard request.protocolName == name, request.jobID == binding.jobID,
@@ -222,19 +231,25 @@ public enum NativeWorkerProtocol {
                 if ["modelLoad", "modelReady", "render", "prepare", "drain"].contains(phase) {
                     guard completed == 0, total == 0 else { throw invalid() }
                 }
-                if phase == "generate" { guard total == 262_144 else { throw invalid() } }
+                if phase == "generate" {
+                    let limit =
+                        outstanding.contextualPage == true
+                        ? DocumentGenerationLimits.maximumProgressTokens : DoclingParsedPage.maximumRawBytes
+                    guard total == Int64(limit) else { throw invalid() }
+                }
             } else {
                 expected.insert("status")
                 guard let status = value["status"] as? String else { throw invalid() }
                 if status == "converted" {
                     expected.insert("page")
                     guard let page = value["page"] as? [String: Any] else { throw invalid() }
-                    try keys(
-                        page,
-                        [
-                            "pageNumber", "geometry", "rasterSHA256", "rawDocTags", "generatedTokens",
-                            "stopReason",
-                        ])
+                    var pageKeys: Set<String> = [
+                        "pageNumber", "geometry", "rasterSHA256", "rawDocTags", "generatedTokens",
+                        "stopReason",
+                    ]
+                    let contextual = outstanding.contextualPage == true
+                    if contextual, page["regionBreaks"] != nil { pageKeys.insert("regionBreaks") }
+                    try keys(page, pageKeys)
                     guard let geometry = page["geometry"] as? [String: Any] else { throw invalid() }
                     try keys(
                         geometry,
@@ -246,14 +261,20 @@ public enum NativeWorkerProtocol {
                     let candidate = try JSONDecoder().decode(
                         DocumentGeneratedPage.self, from: JSONSerialization.data(withJSONObject: page))
                     guard Int64(candidate.pageNumber) == outstanding.pageNumber,
-                        candidate.rawDocTags.utf8.count <= 262_144,
-                        candidate.stopReason == "stop", (0..<1024).contains(candidate.generatedTokens),
+                        candidate.rawDocTags.utf8.count <= DoclingParsedPage.maximumRawBytes,
                         candidate.rasterSHA256.utf8.count == 64,
                         candidate.rasterSHA256.utf8.allSatisfy({
                             (48...57).contains($0) || (97...102).contains($0)
                         })
                     else { throw invalid() }
                     try candidate.geometry.validateContentCrop()
+                    do {
+                        try DocumentGenerationLimits.validate(
+                            generatedTokens: candidate.generatedTokens, stopReason: candidate.stopReason,
+                            regionBreaks: candidate.regionBreaks,
+                            contentHeight: candidate.geometry.contentHeight,
+                            contextualPage: contextual)
+                    } catch { throw invalid() }
                 } else {
                     expected.insert("failureCode")
                     guard ["unsupported", "truncated", "timeout", "failed"].contains(status) else {

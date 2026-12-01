@@ -3,6 +3,6 @@
 enum GeneratedLinuxDocumentConverterDigests {
     static let amd64: String? = "4d5b73350265f8c8d00fd14c84bb52865a218113ecf4407d500c021e55cc5f44"
     static let arm64: String? = "fc12ebc137327bb8a9cecabde2a8334cbadc8ab132f2af59eaad53e73a6ed814"
-    static let kaliAMD64: String? = "57626fd77a7d0adc9631e9a4ed0ef7da09ee1efc6bda3c9950f6606ecd6ea4c0"
-    static let kaliARM64: String? = "94be945513e93a157adb41e4285d78725ec0f20bdde62dfc7714c2595ef6acc9"
+    static let kaliAMD64: String? = "5a20a266fe60a0669b9aa1e4e16041ecec1b814680706d80a99627743fce9cc6"
+    static let kaliARM64: String? = "9e63009765ad658dc773e55368795daf31aece9f26df36c1f6950fa6957c894a"
 }

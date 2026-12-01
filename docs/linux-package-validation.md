@@ -11,6 +11,27 @@ in the Setup process. Verify that the admitted owner can save an item and find
 its exact ID by literal search. Restart the managed service and read back the
 same revision and body.
 
+Also exercise the previous public APT package on a machine where the operator has
+installed the software and has never initialized an instance. In dpkg this is
+`install ok installed`; Tractanda has zero registered instances. A fresh install
+of the candidate alone cannot exercise the predecessor's maintainer scripts or
+manifest reader.
+
+The public qualification floor is poc.24. Supply the previous public package
+and the candidate to the disposable guest validator. Its no-instance mode also
+covers packaging-only revisions that retain the same server executable.
+
+```sh
+python3 scripts/verify-linux-deb.py --package /inputs/previous.deb \
+    --upgrade /inputs/candidate.deb --no-instance-upgrade --execute
+```
+
+Use the normal bound guest context described below. This mode stops before
+store initialization. In a second clean guest, add `--remove-before-upgrade`
+to test removing the predecessor without purging its installation record, then
+installing the candidate. Configured deployments have separate service, format,
+and rolling-upgrade checks. The poc.20 reader predates this floor.
+
 ## One owned command after the artifact/resource gate
 
 From the same reviewed source snapshot, copy this script and mount/copy the already approved package files and D3 receipts read-only into the guest. Select one native architecture per invocation. The external controller owns native-host architecture proof, pinned guest image/identity, actual backing-filesystem capacity, memory/CPU limits, and the exact owner/child PID and exit record. Guest virtual free space alone is insufficient. Reuse the existing native-guest controller pattern; this validator does not create another controller framework. Elapsed-time limits remain available for finite CI runs, but a healthy local lifecycle run can opt out of elapsed-time deadlines.

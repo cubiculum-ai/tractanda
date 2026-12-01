@@ -13,8 +13,16 @@ public struct DocumentConverterIdentity: Codable, Equatable, Sendable {
     public static let currentRuntimeCodeSHA256 =
         "41b8b2b299d50909928dea01a7b6c1b06dde4f5131334fd7d1929c2e4ca5e136"
 
+    public static let sharedSourceConverter = "tractanda.docling-native.v3-shared-source"
+    public static let linuxFP32Converter = "tractanda.docling-native.v4-linux-fp32"
+    #if os(Linux)
+        public static let currentConverterName = linuxFP32Converter
+    #else
+        public static let currentConverterName = sharedSourceConverter
+    #endif
+
     public init() {
-        converter = "tractanda.docling-native.v3-shared-source"
+        converter = Self.currentConverterName
         model = "ibm-granite/granite-docling-258M-mlx"
         modelRevision = "a8b999991fe8c521a0cec749973414eaaf823731"
         runtimeRevision = Self.currentRuntimeCodeSHA256
@@ -130,6 +138,34 @@ public struct AttachmentDocumentSource: Codable, Equatable, Sendable {
     }
 }
 
+/// Decoder bounds for the pinned Granite model and the four-region page contract.
+/// The worker computes each actual output budget after preparing its image and prompt.
+public enum DocumentGenerationLimits {
+    public static let legacyLimit = 1024
+    public static let maximumContext = 8192
+    public static let maximumRegions = 4
+    public static let maximumPageTokens = maximumRegions * maximumContext
+    // A binary subdivision with four leaves visits up to seven nodes, including the full page.
+    public static let maximumAttempts = 2 * maximumRegions - 1
+    public static let maximumProgressTokens = maximumAttempts * maximumContext
+
+    public static func validate(
+        generatedTokens: Int, stopReason: String, regionBreaks: [Int]?, contentHeight: Double,
+        contextualPage: Bool
+    ) throws {
+        if let regionBreaks {
+            guard contextualPage, (1..<maximumRegions).contains(regionBreaks.count),
+                regionBreaks.allSatisfy({ $0 > 0 && Double($0) < contentHeight }),
+                zip(regionBreaks, regionBreaks.dropFirst()).allSatisfy(<)
+            else { throw TractandaError("invalidDocumentOutput", "Invalid page region boundaries.") }
+        }
+        let limit = contextualPage ? (1 + (regionBreaks?.count ?? 0)) * maximumContext : legacyLimit
+        guard stopReason == "stop", (0..<limit).contains(generatedTokens) else {
+            throw TractandaError("truncatedDocumentOutput", "Document generation did not complete.")
+        }
+    }
+}
+
 public struct AttachmentDocumentPage: Codable, Equatable, Sendable {
     public let pageNumber: Int
     public let geometry: DocumentPageGeometry
@@ -137,10 +173,12 @@ public struct AttachmentDocumentPage: Codable, Equatable, Sendable {
     public let parsed: DoclingParsedPage
     public let generatedTokens: Int
     public let stopReason: String
+    /// Interior horizontal seams, in content-raster pixels from the top of the original page.
+    public let regionBreaks: [Int]?
 
     public init(
         pageNumber: Int, geometry: DocumentPageGeometry, rasterSHA256: String,
-        parsed: DoclingParsedPage, generatedTokens: Int, stopReason: String
+        parsed: DoclingParsedPage, generatedTokens: Int, stopReason: String, regionBreaks: [Int]? = nil
     ) throws {
         self.pageNumber = pageNumber
         self.geometry = geometry
@@ -148,16 +186,21 @@ public struct AttachmentDocumentPage: Codable, Equatable, Sendable {
         self.parsed = parsed
         self.generatedTokens = generatedTokens
         self.stopReason = stopReason
+        self.regionBreaks = regionBreaks
         try validate()
+    }
+
+    public var requiresContextualPages: Bool {
+        generatedTokens >= DocumentGenerationLimits.legacyLimit || regionBreaks != nil
     }
 
     public func validate() throws {
         guard pageNumber > 0, DocumentValue.isSHA256(rasterSHA256) else {
             throw TractandaError("invalidDocumentOutput", "Invalid document page identity.")
         }
-        guard stopReason == "stop", (0..<1024).contains(generatedTokens) else {
-            throw TractandaError("truncatedDocumentOutput", "Document generation did not complete.")
-        }
+        try DocumentGenerationLimits.validate(
+            generatedTokens: generatedTokens, stopReason: stopReason, regionBreaks: regionBreaks,
+            contentHeight: geometry.contentHeight, contextualPage: true)
         try geometry.validate()
         try parsed.validate()
     }
@@ -172,10 +215,12 @@ public struct DocumentGeneratedPage: Codable, Equatable, Sendable {
     public let rawDocTags: String
     public let generatedTokens: Int
     public let stopReason: String
+    /// Interior horizontal seams, in content-raster pixels from the top of the original page.
+    public let regionBreaks: [Int]?
 
     public init(
         pageNumber: Int, geometry: DocumentPageGeometry, rasterSHA256: String,
-        rawDocTags: String, generatedTokens: Int, stopReason: String
+        rawDocTags: String, generatedTokens: Int, stopReason: String, regionBreaks: [Int]? = nil
     ) {
         self.pageNumber = pageNumber
         self.geometry = geometry
@@ -183,6 +228,7 @@ public struct DocumentGeneratedPage: Codable, Equatable, Sendable {
         self.rawDocTags = rawDocTags
         self.generatedTokens = generatedTokens
         self.stopReason = stopReason
+        self.regionBreaks = regionBreaks
     }
 }
 
@@ -305,7 +351,7 @@ public struct AttachmentDocumentRepresentation: Codable, Equatable, Sendable {
         } else {
             guard schema == Self.schemaName, state == "complete", (1...2).contains(pages.count),
                 pages.map(\.pageNumber) == Array(1...pages.count),
-                !pages.contains(where: { $0.parsed.requiresExtendedDocTags }),
+                !pages.contains(where: { $0.parsed.requiresExtendedDocTags || $0.requiresContextualPages }),
                 source.mediaType == "application/pdf" || pages.count == 1
             else {
                 throw TractandaError("invalidDocumentOutput", "Invalid historical document representation.")

@@ -64,6 +64,7 @@ enum NativeDocumentWorker {
         let pooled = args.first == "pool-v1"
         let reader = NativeWorkerLineReader(file: .standardInput)
         var context: ModelContext?
+        var generation: NativePageGeneration?
         if pooled {
             do {
                 let greeting = try JSONSerialization.data(
@@ -146,21 +147,13 @@ enum NativeDocumentWorker {
                                     pageCount: session.pageCount)
                             }
                             if context == nil {
+                                generation = try NativePageGeneration(modelDirectory: model)
                                 let expected = try expectedWeights(model)
                                 try writer!.progress(
                                     "modelLoad", request: request, pageCount: session.pageCount)
                                 var loaded = try await VLMModelFactory.shared.load(
                                     from: model, using: #huggingFaceTokenizerLoader())
-                                let actual = Dictionary(
-                                    uniqueKeysWithValues: loaded.model.parameters().flattened().map {
-                                        ($0.0, $0.1.shape)
-                                    })
-                                try require(actual == expected, "Loaded model weights differ.")
-                                let vision = loaded.model.parameters().flattened().first {
-                                    $0.0 == "vision_model.embeddings.patch_embedding.weight"
-                                }!.1
-                                try require(vision.dtype == .bfloat16, "Loaded vision weights are not BF16.")
-                                loaded.model.train(false)
+                                try NativeDocumentModel.configure(loaded.model, expectedWeights: expected)
                                 loaded.processor = NativeDocumentInput(
                                     tokenizer: loaded.tokenizer, traceDirectory: nil, comparisonDirectory: nil
                                 )
@@ -179,9 +172,23 @@ enum NativeDocumentWorker {
                         try writer!.progress("render", request: request, pageCount: session.pageCount)
                         let raster = try session.render(pageNumber: request.pageNumber!)
                         var active = context!
-                        let result = try await convertPage(
-                            raster, context: &active, writer: writer!, request: request,
-                            pageCount: session.pageCount)
+                        let result: DocumentGeneratedPage?
+                        let failureCode: String
+                        if request.contextualPage == true {
+                            let outcome = try await generation!.convert(raster, context: active) {
+                                phase, done, total in
+                                try writer!.progress(
+                                    phase, completed: done, total: total, request: request,
+                                    pageCount: session.pageCount)
+                            }
+                            result = outcome.page
+                            failureCode = outcome.failureCode ?? "truncatedDocumentOutput"
+                        } else {
+                            result = try await convertPage(
+                                raster, context: &active, writer: writer!, request: request,
+                                pageCount: session.pageCount)
+                            failureCode = "truncatedDocumentOutput"
+                        }
                         context = active
                         try session.validateSource()
                         if let result {
@@ -192,7 +199,9 @@ enum NativeDocumentWorker {
                                 "page": try JSONSerialization.jsonObject(with: JSON.encode(result)),
                             ]
                         } else {
-                            fields = failure(request, status: "truncated", code: "truncatedDocumentOutput")
+                            let status =
+                                failureCode == "unsupportedDocumentOutput" ? "unsupported" : "truncated"
+                            fields = failure(request, status: status, code: failureCode)
                         }
                     } catch let error as DoclingRasterError {
                         if [.sourceChanged, .sourceReadFailed, .sourceIdentityMismatch].contains(error) {

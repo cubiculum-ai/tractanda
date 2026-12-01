@@ -260,6 +260,25 @@ class PackageHookTests(unittest.TestCase):
         self.assertEqual(record["args"][2], "doctags-preinst")
         self.assertEqual(record["args"][-1], "0.1.0~poc.21-2")
 
+    def test_after_poc24_bridge_public_floor_check_runs_before_poc20_setup(self):
+        self.harness.env["MOCK_PYTHON_EXIT"] = "42"
+        result = self.harness.run("tractanda.preinst.in", "upgrade", "0.1.0~poc.20-1", "0.1.0~poc.25-1")
+        self.assertEqual(result.returncode, 42)
+        [record] = self.harness.records()
+        self.assertEqual(record["args"][2], "preinst-helper")
+        self.assertEqual(record["args"][-1], "0.1.0~poc.20-1")
+
+    def test_poc24_3_to_poc25_uses_ordinary_setup_descriptor_handoff(self):
+        candidate = {**json.loads(DESCRIPTOR), "version": "0.1.0-poc.25"}
+        with mock.patch.dict(globals(), {"DESCRIPTOR": json.dumps(candidate)}):
+            result = self.harness.run("tractanda.preinst.in", "upgrade", "0.1.0~poc.24-3", "0.1.0~poc.25-1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        guard, setup = self.harness.records()
+        self.assertEqual(guard["args"][:4], ["-I", "-", "preinst-helper", str(self.harness.helper)])
+        self.assertEqual(setup["args"][:3], ["--package-lifecycle", "preinst", "--descriptor"])
+        self.assertEqual(setup["args"][3], guard["args"][4])
+        self.assertEqual(json.loads(setup["descriptor"]), candidate)
+
     def test_prerm_and_abort_events_route_finitely(self):
         for hook, args, expected in (
             ("tractanda.prerm", ("remove",), "remove"),
@@ -1387,6 +1406,16 @@ class FallbackUnitTests(unittest.TestCase):
              mock.patch.object(self.fallback, "root_uid", return_value=os.getuid()), \
              mock.patch.object(self.fallback, "read_private_regular", side_effect=read_owned_fixture):
             return self.fallback.fallback(arguments)
+
+    def test_public_floor_reports_unsupported_poc20_reader_before_setup(self):
+        descriptor = json.loads(DESCRIPTOR)
+        descriptor["documentExtraction"] = {"runtimeSource": {"schema": "tractanda.runtime-source-payload.v1"}}
+        self.descriptor.write_text(json.dumps(descriptor))
+        with mock.patch.object(self.fallback, "verify_helper"):
+            args = ["preinst-helper", "/fixed/setup", str(self.descriptor)]
+            with self.assertRaisesRegex(SystemExit, "public upgrade baseline is poc.24"):
+                self.invoke_as_root([*args, "0.1.0~poc.20-1"])
+            self.assertEqual(self.invoke_as_root(args), 0)
 
     def test_preinst_helper_validates_unchanged_strict_descriptor(self):
         with mock.patch.object(self.fallback, "verify_helper") as verify:

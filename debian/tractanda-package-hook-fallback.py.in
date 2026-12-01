@@ -2069,10 +2069,14 @@ def fallback(arguments):
     if action == "verify-helper":
         return verify_helper(arguments)
     if action == "preinst-helper":
-        if len(arguments) != 3:
+        if len(arguments) != 3 and not (len(arguments) == 4 and arguments[3] == SOURCE_RUNTIME_PREDECESSOR):
             refuse("invalid preinst helper arguments")
         verify_helper(["verify-helper", arguments[1]])
         incoming = validate_descriptor(arguments[2])
+        document = incoming.get("documentExtraction", {})
+        if len(arguments) == 4 and document.get("runtimeSource") and "runtimePatchManifestPath" not in document:
+            refuse("the installed poc.20 Setup cannot read this package's document-runtime descriptor. "
+                   "The public upgrade baseline is poc.24; use the one-time transition for an empty poc.20 installation.")
         if incoming["version"] == LAYOUT17_CORRECTED:
             layout17_replacement_pre_stop(incoming)
         return 0

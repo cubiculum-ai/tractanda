@@ -70,7 +70,11 @@ if [ -x "$helper" ]; then
    set -- legacy-preinst-helper "$helper" "$descriptor" "$legacy_source_version"
   fi
  else
-  set -- preinst-helper "$helper" "$descriptor"
+  if [ "$lifecycle" = upgrade ] && [ "$2" = '0.1.0~poc.20-1' ]; then
+   set -- preinst-helper "$helper" "$descriptor" "$2"
+  else
+   set -- preinst-helper "$helper" "$descriptor"
+  fi
  fi
 else
  [ "$lifecycle" != abort-upgrade ] || { echo "tractanda preinst: no-helper abort is unsafe" >&2; exit 1; }

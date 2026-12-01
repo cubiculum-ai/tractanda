@@ -200,9 +200,17 @@ references and user data. Readiness checks configured identity, converter hash, 
 requirement and worker protocol from native info. The verified release inventory and hashed
 LaunchDaemon definition bind model and filesystem paths. Configured readiness does not prove
 that weights have loaded or that inference succeeded; actual converted-content validation is a
-separate gate. Document jobs stream originals and process bounded pages without a whole-document
-page ceiling. The current 1024-token/page output budget, quotas and coverage failures remain
-visible; arbitrary original size does not imply unlimited generated text. Current Debian
+separate gate. Document jobs stream originals and process pages individually. With contextual pages enabled, the worker subtracts the prepared image and prompt
+positions from the model's 8,192-position context and uses the rest for each page. Output
+includes recognized words, coordinates and table markup. If a page exhausts its context,
+the worker can retry in up to four horizontal regions and map their blocks back to page
+coordinates. Check job coverage for any page it could not safely reconstruct. In a rolling
+cluster, install a compatible reader on every member before enabling
+`tractanda.document-contextual-pages.v1` with `tractanda cluster enable-feature`. Until
+activation the cluster writes pages using the earlier 1,024-token budget. Each page of a
+multipage document has its own budget.
+
+Current Debian
 packages include the local document runtime and pinned model manifest. Standard packages download
 weights only when needed; full/offline packages may include verified weights. Installed-node
 health and live synchronization are verified after updates from published packages. Source edits do not install or activate a release;

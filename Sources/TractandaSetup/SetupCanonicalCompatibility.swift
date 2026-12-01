@@ -9,28 +9,38 @@ import TractandaCore
 
 enum SetupCanonicalPublishing {
     static let readerFence = "tractanda.personal-feature-fence.v1"
+    static let contextualReaderFence = CanonicalFormatSupport.contextualPagesReaderFence
 
     /// The pre-unpack peer contract describes formats a binary upgrade authorizes
     /// immediately. Its manifest separately retains every format it can ever publish.
     static func initialPackageSupport(
         _ installed: CanonicalFormatSupport, version: String
     ) throws -> CanonicalFormatSupport {
+        let contextual = CanonicalFormatSupport.contextualPages
+        let readsContextual = installed.capabilities.contains(contextual)
+        guard readsContextual == installed.capabilities.contains(contextualReaderFence),
+            readsContextual == installed.writeCapabilities.contains(contextual),
+            !installed.writeCapabilities.contains(contextualReaderFence)
+        else { throw SetupError("Invalid contextual page reader-first package profile.") }
         if version == SetupDocTagsPackageTransition.target {
-            guard !installed.capabilities.contains(readerFence),
+            guard !readsContextual, !installed.capabilities.contains(readerFence),
                 installed.writeCapabilities.contains(CanonicalFormatSupport.extendedDocTags)
             else { throw SetupError("The frozen .22 package requires its full DocTags reader and writer.") }
             return installed
         }
-        guard installed.capabilities.contains(readerFence) else { return installed }
-        guard installed.writeCapabilities.contains(CanonicalFormatSupport.extendedDocTags),
-            !installed.writeCapabilities.contains(readerFence)
-        else { throw SetupError("Invalid reader-first package profile.") }
+        var gated: Set<String> = []
+        if readsContextual { gated.insert(contextual) }
+        if installed.capabilities.contains(readerFence) {
+            guard installed.writeCapabilities.contains(CanonicalFormatSupport.extendedDocTags),
+                !installed.writeCapabilities.contains(readerFence)
+            else { throw SetupError("Invalid reader-first package profile.") }
+            gated.insert(CanonicalFormatSupport.extendedDocTags)
+        }
+        guard !gated.isEmpty else { return installed }
         return CanonicalFormatSupport(
             readerLevel: installed.readerLevel, writerLevel: installed.writerLevel,
             read: installed.read, write: installed.write, capabilities: installed.capabilities,
-            writeCapabilities: installed.writeCapabilities.filter {
-                $0 != CanonicalFormatSupport.extendedDocTags
-            })
+            writeCapabilities: installed.writeCapabilities.filter { !gated.contains($0) })
     }
 }
 
@@ -135,6 +145,15 @@ extension SetupEngine {
         guard observed == expected else {
             throw SetupError("Runtime canonical format support differs from the signed bundle.")
         }
+        let current = CanonicalFormatSupport.personalWorkgroup
+        let absentContextual = Set([
+            CanonicalFormatSupport.contextualPages, CanonicalFormatSupport.contextualPagesReaderFence,
+        ]).subtracting(expected.capabilities)
+        let active = CanonicalFormatSupport(
+            readerLevel: current.readerLevel, writerLevel: current.writerLevel,
+            read: current.read, write: current.write,
+            capabilities: current.capabilities.filter { !absentContextual.contains($0) },
+            writeCapabilities: current.writeCapabilities.filter { !absentContextual.contains($0) })
         guard info["persistenceProfile"] as? String == "personal-workgroup",
             let clustering = info["clustering"] as? [String: Any],
             let clusteringState = clustering["state"] as? String,
@@ -143,7 +162,7 @@ extension SetupEngine {
             let activeObject = info["activeCanonicalFormats"],
             try JSONDecoder().decode(
                 CanonicalFormatSupport.self,
-                from: JSONSerialization.data(withJSONObject: activeObject)) == .personalWorkgroup
+                from: JSONSerialization.data(withJSONObject: activeObject)) == active
         else {
             throw SetupError("Runtime personal/workgroup profile or active capability declaration differs.")
         }

@@ -109,12 +109,31 @@ class LinuxDebTests(unittest.TestCase):
         after = dict(before, capabilities=sorted([doc, fence, ordinary]))
         self.assertRaises(RuntimeError, D.FORMAT.require_reader, old, after)
         self.assertIsNone(D.FORMAT.require_reader(initial, after))
-
         manifest['version'] = '0.1.0-poc.22'
         with self.assertRaises(ValueError):
             D.package_descriptor(manifest, 'a' * 64, 'coordinated-maintenance')
         with self.assertRaises(ValueError):
             MAC_PACKAGE.requires_doctags_hold(manifest)
+
+    def test_poc25_transport_preserves_poc24_feature_and_projects_contextual_writer(self):
+        context, fence = D.FORMAT.CONTEXTUAL_PAGES, D.FORMAT.CONTEXTUAL_FENCE
+        code, code_fence = D.FORMAT.DOCTAGS, D.FORMAT.FEATURE_FENCE
+        predecessor = dict(D.FORMAT.LEGACY, capabilities=sorted([code, code_fence]),
+                           writeCapabilities=[code])
+        initial24 = D.FORMAT.initial_package_support(predecessor, '0.1.0-poc.24')
+        self.assertEqual(initial24, dict(predecessor, writeCapabilities=[]))
+        replacement = dict(predecessor, capabilities=sorted([code, code_fence, context, fence]),
+                           writeCapabilities=sorted([code, context]))
+        initial25 = D.FORMAT.initial_package_support(replacement, '0.1.0-poc.25')
+        self.assertEqual(initial25, dict(replacement, writeCapabilities=[]))
+        floor = dict(profile=D.FORMAT.MARKER_PROFILE, storeID='00000000-0000-1000-8000-000000000001',
+                     minimumReaderLevel=1, recordFormats=[1], capabilities=initial24['capabilities'])
+        D.FORMAT.require_reader(initial24, floor, writer=initial25)
+        D.FORMAT.require_reader(initial25, floor, writer=initial24)
+        with self.assertRaises(RuntimeError):
+            D.FORMAT.require_reader(initial24, dict(floor, capabilities=initial25['capabilities']))
+        with self.assertRaises(ValueError):
+            D.FORMAT.initial_package_support(dict(replacement, writeCapabilities=[code]), '0.1.0-poc.25')
 
     def test_layout171_compatible_only_with_same_layout_and_message_floor(self):
         manifest = {'version': '0.1.0-poc.17.1', 'arch': 'x86_64', 'embedding': None, 'documentExtraction': None,

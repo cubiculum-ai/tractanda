@@ -21,6 +21,7 @@ final class DocumentNativeSession {
     private let pool: DocumentWorkerPool?
     private var leaseReturned = false
     private let budgets: DocumentWorkerBudgets
+    private let contextualPage: Bool
     private let bindingBytes: Int
     private var requestID: Int64 = 0
     private var progress = DocumentMeaningfulProgress()
@@ -41,8 +42,9 @@ final class DocumentNativeSession {
         budgets: DocumentWorkerBudgets, cancellation: DocumentConversionCancellation,
         expectedPageCount: Int64? = nil,
         runtimeVerifier: DocumentRuntimeVerifier = DocumentNativeSession.verifyRuntime,
-        pool: DocumentWorkerPool? = nil
+        pool: DocumentWorkerPool? = nil, contextualPage: Bool = false
     ) throws {
+        self.contextualPage = contextualPage
         try original.check()
         try cancellation.check()
         guard try DocumentProcess.executableSHA256(configuration.executablePath) == expectedExecutableSHA256
@@ -145,7 +147,8 @@ final class DocumentNativeSession {
         requestID = next.partialValue
         return NativeWorkerRequest(
             protocolName: NativeWorkerProtocol.name, jobID: binding.jobID,
-            sessionID: binding.sessionID, requestID: requestID, method: method, pageNumber: pageNumber)
+            sessionID: binding.sessionID, requestID: requestID, method: method, pageNumber: pageNumber,
+            contextualPage: method == "convertPage" && contextualPage ? true : nil)
     }
     private func send(_ request: NativeWorkerRequest, deadline: ContinuousClock.Instant) throws {
         let encoder = JSONEncoder()
@@ -201,7 +204,7 @@ final class DocumentNativeSession {
                             pageNumber: generated.pageNumber, geometry: generated.geometry,
                             rasterSHA256: generated.rasterSHA256, parsed: parsed,
                             generatedTokens: generated.generatedTokens,
-                            stopReason: generated.stopReason)
+                            stopReason: generated.stopReason, regionBreaks: generated.regionBreaks)
                         guard
                             page.geometry.sourceUnit
                                 == (binding.source.mediaType == "application/pdf" ? "pdfPoint" : "pixel")

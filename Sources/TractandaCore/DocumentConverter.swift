@@ -1,5 +1,6 @@
 import Crypto
 import Foundation
+import TractandaClient
 
 #if canImport(Darwin)
     import Darwin
@@ -227,7 +228,8 @@ enum DocumentProcess {
         process.executableURL = URL(fileURLWithPath: configuration.executablePath)
         process.currentDirectoryURL = stage
         process.arguments = [
-            "convert", configuration.modelDirectory, input.path, snapshot.source.mediaType, output.path,
+            "convert-legacy", configuration.modelDirectory, input.path, snapshot.source.mediaType,
+            output.path,
         ]
         if let preparationDirectory = configuration.preparationDirectory {
             let prepared = URL(fileURLWithPath: preparationDirectory).appendingPathComponent(
@@ -305,6 +307,10 @@ enum DocumentProcess {
             }
             let pages = try result.pages.map {
                 try $0.geometry.validateContentCrop()
+                try DocumentGenerationLimits.validate(
+                    generatedTokens: $0.generatedTokens, stopReason: $0.stopReason,
+                    regionBreaks: $0.regionBreaks,
+                    contentHeight: $0.geometry.contentHeight, contextualPage: false)
                 return try AttachmentDocumentPage(
                     pageNumber: $0.pageNumber, geometry: $0.geometry, rasterSHA256: $0.rasterSHA256,
                     parsed: DoclingDocTagsParser.parse(Data($0.rawDocTags.utf8)),

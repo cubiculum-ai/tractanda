@@ -65,7 +65,7 @@ final class PeerDocumentTransferTests: XCTestCase {
     private func tree(
         opaquePage: Data? = nil, source suppliedSource: AttachmentDocumentSource? = nil,
         preservedWhitespace: Bool = false, identity: DocumentConverterIdentity = .init(),
-        firstPageDocTags: String? = nil
+        firstPageDocTags: String? = nil, firstPageRegionBreaks: [Int]? = nil
     ) throws
         -> Tree
     {
@@ -95,7 +95,8 @@ final class PeerDocumentTransferTests: XCTestCase {
                     contentLeft: 0, contentTop: 0, contentWidth: 2048, contentHeight: 1024)
                 let output = try AttachmentDocumentPage(
                     pageNumber: number, geometry: geometry, rasterSHA256: String(repeating: "b", count: 64),
-                    parsed: DoclingDocTagsParser.parse(raw), generatedTokens: 54, stopReason: "stop")
+                    parsed: DoclingDocTagsParser.parse(raw), generatedTokens: 54, stopReason: "stop",
+                    regionBreaks: firstPageRegionBreaks)
                 page = try JSON.encode(
                     DocumentStoredPage(pageNumber: Int64(number), sourceSHA256: source.sha256, page: output))
             }
@@ -464,37 +465,52 @@ final class PeerDocumentTransferTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: canonical.appendingPathComponent("manifest.json")), tree.raw)
         XCTAssertGreaterThanOrEqual(f.quota.usedBytes, tree.reference.totalEncodedBytes)
     }
-    func testBoundedPeerCodePagePersistsCompatibilityFenceAcrossSteps() throws {
+    func testBoundedPeerContextualCodePagePersistsAllFeaturesAcrossStepsAndRestart() throws {
         let f = try fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
         let raw =
             "<doctag><code><loc_0><loc_0><loc_500><loc_500><_SQL_>first\n\nANCHORRIGHT 29\n</code>\n</doctag>"
         let expectedText = "first\n\nANCHORRIGHT 29\n"
-        let tree = try tree(firstPageDocTags: raw)
+        let tree = try tree(firstPageDocTags: raw, firstPageRegionBreaks: [512])
         let package = try id()
         try sendTree(tree, package: package, fixture: f)
         let document = try document(tree)
         let index = try verificationIndex(f)
         let verifier = try PeerDocumentVerification(contents: f.contents, originals: f.originals)
         let scope = "test:" + package
-        var sawPersistedFlag = false
-        for _ in 0..<100 where !sawPersistedFlag {
+        let features: Set<String> = [
+            CanonicalFormatSupport.extendedDocTags, CanonicalFormatSupport.contextualPages,
+        ]
+        var sawPersistedFeatures = false
+        for _ in 0..<100 where !sawPersistedFeatures {
             _ = try verifier.step(
                 scope: scope, document: document,
                 source: .incoming(packageID: package, transfer: f.transfer),
                 index: index, budget: .init(bytes: 128 * 1024, maximumSteps: 128), maximumUnits: 1)
             if let bytes = try index.peerDocumentState(scope: scope, content: tree.manifest.id) {
                 let state = try PeerPackage.decode(PeerDocumentVerification.State.self, bytes)
-                sawPersistedFlag = state.requiresExtendedDocTags == true
+                sawPersistedFeatures = state.requiredFeatures == features
+                if sawPersistedFeatures {
+                    var predecessor = state
+                    predecessor.requiredFeatures = [CanonicalFormatSupport.extendedDocTags]
+                    let oldBytes = try JSON.encode(predecessor)
+                    let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: oldBytes) as? [String: Any])
+                    XCTAssertEqual(fields["requiresExtendedDocTags"] as? Bool, true)
+                    XCTAssertNil(fields["requiresContextualPages"])
+                    XCTAssertNil(fields["requiredFeatures"])
+                    try index.peerDocumentSave(scope: scope, content: tree.manifest.id, state: oldBytes)
+                }
             }
         }
-        XCTAssertTrue(sawPersistedFlag, "The page requirement must survive a bounded work step")
+        XCTAssertTrue(sawPersistedFeatures, "The page requirements must survive a bounded work step")
+        let reopened = try PeerDocumentVerification(contents: f.contents, originals: f.originals)
         _ = try finishVerification(
-            verifier, index: index, document: document, package: package, transfer: f.transfer,
+            reopened, index: index, document: document, package: package, transfer: f.transfer,
             publish: true)
         let page = try XCTUnwrap(f.contents.readPage(tree.reference, pageNumber: 1).page)
         XCTAssertEqual(Data(page.parsed.rawDocTags.utf8), Data(raw.utf8))
         XCTAssertEqual(Data(page.parsed.text.utf8), Data(expectedText.utf8))
+        XCTAssertEqual(page.regionBreaks, [512])
         let pagePart = try XCTUnwrap(tree.parts.first { $0.0.part?.role == .page && $0.0.part?.ordinal == 1 })
         let pagePath =
             try f.contents.directory(tree.reference.contentID) + XCTUnwrap(pagePart.0.part).relativePath
@@ -520,14 +536,17 @@ final class PeerDocumentTransferTests: XCTestCase {
         XCTAssertEqual(Data(exported.utf8), Data(expectedText.utf8))
 
         let requirement = try XCTUnwrap(CanonicalReaderRequirement.load(root: f.root, ownerUID: getuid()))
-        XCTAssertTrue(requirement.capabilities.contains(CanonicalFormatSupport.extendedDocTags))
+        XCTAssertTrue(features.isSubset(of: requirement.capabilities))
         let current = CanonicalFormatSupport.current
         let prior = CanonicalFormatSupport(
             readerLevel: current.readerLevel, writerLevel: current.writerLevel, read: current.read,
             write: current.write,
-            capabilities: current.capabilities.filter { $0 != CanonicalFormatSupport.extendedDocTags },
+            capabilities: current.capabilities.filter {
+                $0 != CanonicalFormatSupport.contextualPages
+                    && $0 != CanonicalFormatSupport.contextualPagesReaderFence
+            },
             writeCapabilities: current.writeCapabilities.filter {
-                $0 != CanonicalFormatSupport.extendedDocTags
+                $0 != CanonicalFormatSupport.contextualPages
             })
         XCTAssertThrowsError(try prior.require(requirement)) {
             XCTAssertEqual(($0 as? TractandaError)?.code, "incompatibleCanonicalReader")

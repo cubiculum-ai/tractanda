@@ -35,6 +35,31 @@ final class DocumentWorkerProtocolTests: XCTestCase {
         let active = try NativeWorkerProtocol.binding(bytes("binding.json"))
         XCTAssertEqual(active.identity, DocumentConverterIdentity())
     }
+    func testOnlyContextualRequestCanReturnLongOrRegionAssembledPage() throws {
+        let binding = try NativeWorkerProtocol.binding(bytes("binding.json"))
+        let legacy = try NativeWorkerProtocol.request(
+            bytes("request-convert.json"), binding: binding, previousID: 0, pageCount: 128)
+        var contextual = legacy
+        contextual.contextualPage = true
+        let request = try NativeWorkerProtocol.request(
+            JSONEncoder().encode(contextual), binding: binding, previousID: 0, pageCount: 128)
+        var frame = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: bytes("response-converted.json")) as? [String: Any])
+        var page = try XCTUnwrap(frame["page"] as? [String: Any])
+        for (tokens, cuts) in [(1600, [Int]()), (100, [500])] {
+            page["generatedTokens"] = tokens
+            page["regionBreaks"] = cuts.isEmpty ? nil : cuts
+            frame["page"] = page
+            let data = try JSONSerialization.data(withJSONObject: frame)
+            XCTAssertNoThrow(
+                try NativeWorkerProtocol.validateResponse(
+                    data, binding: binding, outstanding: request, pageCount: 128))
+            XCTAssertThrowsError(
+                try NativeWorkerProtocol.validateResponse(
+                    data, binding: binding, outstanding: legacy, pageCount: 128))
+        }
+    }
+
     func testFrozenPositiveAndNegativeWireFixturesMatchCoreIndependently() throws {
         let binding = try NativeWorkerProtocol.binding(bytes("binding.json"))
         let convert = try NativeWorkerProtocol.request(

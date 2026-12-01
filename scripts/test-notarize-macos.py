@@ -44,13 +44,14 @@ class Apple:
 
 
 class AccountFailure(Apple):
-    def __init__(self, failures=1, log_kind="valid", receipt_path=None):
+    def __init__(self, failures=1, log_kind="valid", receipt_path=None, log_root=None):
         super().__init__()
         self.failures = failures
         self.log_kind = log_kind
         self.receipt_path = receipt_path
         self.bundles = []
         self.intent_counts = []
+        self.log_root = log_root
 
     def __call__(self, args):
         if args[:2] == ["xcodebuild", "-exportArchive"]:
@@ -63,7 +64,7 @@ class AccountFailure(Apple):
                 self.failures -= 1
                 bundle = Path(
                     tempfile.mkdtemp(
-                        prefix="NotarizationWrapper_test_", suffix=".xcdistributionlogs", dir=tempfile.gettempdir()
+                        prefix="NotarizationWrapper_test_", suffix=".xcdistributionlogs", dir=self.log_root or tempfile.gettempdir()
                     )
                 )
                 standard = "Running step: IDEDistributionUploadAccountStep\n"
@@ -127,6 +128,39 @@ class ExportAccountFailure(Apple):
 
 
 class T(unittest.TestCase):
+    def test_xcode_subprocess_uses_darwin_temp_without_changing_parent(self):
+        with patch.object(n.sys, "platform", "darwin"), patch.object(n, "darwin_temp_dir", return_value=Path("/system-temp")), patch.object(n.subprocess, "run") as run:
+            run.return_value.stdout = "ok"
+            with patch.dict(n.os.environ, {"TMPDIR": "/external-stage"}):
+                self.assertEqual(n.run(["xcodebuild", "-exportArchive"]), "ok")
+                self.assertEqual(run.call_args.kwargs["env"]["TMPDIR"], "/system-temp")
+                self.assertEqual(n.os.environ["TMPDIR"], "/external-stage")
+                n.run(["/usr/bin/codesign", "--verify"])
+                self.assertIsNone(run.call_args.kwargs["env"])
+
+    def test_external_stage_and_system_logs_keep_separate_roots(self):
+        t, p, e, o, d = self.fixture()
+        with t, tempfile.TemporaryDirectory() as external, tempfile.TemporaryDirectory() as system:
+            with patch.object(n.sys, "platform", "darwin"), patch.object(n.tempfile, "gettempdir", return_value=external), patch.object(n, "darwin_temp_dir", return_value=Path(system).resolve()):
+                apple = AccountFailure(1, log_root=system)
+                try:
+                    receipt = self.call(p, e, o, d, apple)
+                    self.assertTrue(receipt["notarized"])
+                    self.assertEqual(receipt["uploadAttempts"][0]["state"], "accountDiscoveryFailed")
+                    self.assertEqual(len([x for x in apple.calls if x[:2] == ["xcodebuild", "-exportArchive"]]), 2)
+                    external_bundle = Path(external) / apple.bundles[0].name
+                    shutil.copytree(apple.bundles[0], external_bundle)
+                    with self.assertRaises(RuntimeError):
+                        n.private_log(external_bundle)
+                finally:
+                    apple.cleanup()
+
+    def test_darwin_temp_rejects_untrusted_getconf_results(self):
+        for value in ("relative", "/tmp", "/does-not-exist"):
+            with self.subTest(value=value), patch.object(n.subprocess, "check_output", return_value=value):
+                with self.assertRaises((RuntimeError, OSError)):
+                    n.darwin_temp_dir()
+
     def fixture(self):
         t = tempfile.TemporaryDirectory()
         r = Path(t.name)

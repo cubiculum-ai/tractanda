@@ -1052,17 +1052,21 @@ final class PersonalEnrollmentDaemonTests: XCTestCase, @unchecked Sendable {
                 })
             let bRuntimeHandle = await b!.personalPeerRuntimeForTesting()
             let bNetwork = try XCTUnwrap(bRuntimeHandle)
-            let feature = CanonicalFormatSupport.extendedDocTags
-            let activated = try await bNetwork.admin(
-                .init("features.enable", ["feature": .text(feature)]), forUID: tractanda_uid())
-            XCTAssertEqual(try JSON.decode(PersonalFeatureStatus.self, activated).enabled, [feature])
-            let descriptor = PersonalFeatureState.extendedDocTags
-            let priorDecision = try XCTUnwrap(
-                PersonalFeatureState.load(
-                    descriptor, root: bRoot, ownerUID: tractanda_uid(), storeID: bID.storeID,
-                    replicaID: bID.replicaID
-                ).record?.decision)
-            XCTAssertFalse(priorDecision.proposal.replicaIDs.contains(cID.replicaID))
+            let descriptors = [PersonalFeatureState.extendedDocTags, PersonalFeatureState.contextualPages]
+            var decisions: [String: PersonalFeatureDecision] = [:]
+            for descriptor in descriptors {
+                let activated = try await bNetwork.admin(
+                    .init("features.enable", ["feature": .text(descriptor.id)]), forUID: tractanda_uid())
+                let decision = try XCTUnwrap(
+                    PersonalFeatureState.load(
+                        descriptor, root: bRoot, ownerUID: tractanda_uid(), storeID: bID.storeID,
+                        replicaID: bID.replicaID
+                    ).record?.decision)
+                XCTAssertFalse(decision.proposal.replicaIDs.contains(cID.replicaID))
+                decisions[descriptor.id] = decision
+                XCTAssertEqual(
+                    try JSON.decode(PersonalFeatureStatus.self, activated).enabled, decisions.keys.sorted())
+            }
             let secondInvite = try await privateCall(bSocket, "invite", ["hostname": "localhost"])
             let secondCode = try XCTUnwrap(secondInvite["code"] as? String)
             let secondMetadata = try PersonalEnrollmentInvitation.parsePrivateCode(secondCode).metadata
@@ -1159,14 +1163,16 @@ final class PersonalEnrollmentDaemonTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(
                 Set(final.members.map(\.replicaID)), Set([aID.replicaID, bID.replicaID, cID.replicaID]))
             XCTAssertEqual(cFinal.canonical.readiness, .ready)
-            let inherited = try PersonalFeatureState.load(
-                descriptor, root: cRoot, ownerUID: tractanda_uid(), storeID: cID.storeID,
-                replicaID: cID.replicaID)
-            XCTAssertTrue(inherited.hasFence)
-            XCTAssertTrue(inherited.enabled)
-            XCTAssertEqual(inherited.record?.decision, priorDecision)
-            XCTAssertEqual(inherited.record?.inheritance?.operationID, secondMetadata.operationID)
-            XCTAssertEqual(inherited.record?.inheritance?.configurationDigest, try final.digest)
+            for descriptor in descriptors {
+                let inherited = try PersonalFeatureState.load(
+                    descriptor, root: cRoot, ownerUID: tractanda_uid(), storeID: cID.storeID,
+                    replicaID: cID.replicaID)
+                XCTAssertTrue(inherited.hasFence)
+                XCTAssertTrue(inherited.enabled)
+                XCTAssertEqual(inherited.record?.decision, decisions[descriptor.id])
+                XCTAssertEqual(inherited.record?.inheritance?.operationID, secondMetadata.operationID)
+                XCTAssertEqual(inherited.record?.inheritance?.configurationDigest, try final.digest)
+            }
             let cHistory = try await Task.detached {
                 try ItemClient(socketPath: cSocket).history(itemID: first.revision.itemID)
             }.value

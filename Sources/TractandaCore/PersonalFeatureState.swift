@@ -17,7 +17,11 @@ enum PersonalFeatureState {
     static let extendedDocTags = Feature(
         id: CanonicalFormatSupport.extendedDocTags, readerFence: "tractanda.personal-feature-fence.v1",
         stateFile: ".personal-feature-doctags.json", grandfatherUnrecordedRequirement: true)
-    static let registry = [extendedDocTags]
+    static let contextualPages = Feature(
+        id: CanonicalFormatSupport.contextualPages,
+        readerFence: CanonicalFormatSupport.contextualPagesReaderFence,
+        stateFile: ".personal-feature-contextual-pages.json", grandfatherUnrecordedRequirement: true)
+    static let registry = [extendedDocTags, contextualPages]
     private static let lock = NSLock()
 
     static func feature(_ id: String) throws -> Feature {
@@ -161,55 +165,87 @@ enum PersonalFeatureState {
         )
     }
 
-    static func beforeExtendedDocumentPublication(
+    private static func permitsStandalonePublication(
+        _ profile: PersonalWorkgroupProfile.Record, _ retained: Retained, root: URL, ownerUID: UInt32
+    ) throws -> Bool {
+        guard retained.record == nil, profile.initialization != "freshReplicaJoining",
+            try PersonalSyncConfiguration.membership(root: root, ownerUID: ownerUID) == nil,
+            try CanonicalReaderRequirement.localConfigurationBytes(
+                root: root, name: PersonalSyncConfiguration.pendingName, ownerUID: ownerUID,
+                maximumBytes: 128 * 1024) == nil,
+            try CanonicalReaderRequirement.localConfigurationBytes(
+                root: root, name: PersonalSyncConfiguration.baselineName, ownerUID: ownerUID,
+                maximumBytes: 128 * 1024) == nil
+        else { return false }
+        return true
+    }
+
+    static func permitsDocumentPublication(
+        _ feature: Feature, root: URL, ownerUID: UInt32, support: CanonicalFormatSupport
+    ) throws -> Bool {
+        guard feature.isInstalled(in: support) else { return false }
+        return try synchronized {
+            let (profile, retained) = try load(feature, root: root, ownerUID: ownerUID)
+            if retained.enabled { return true }
+            return try permitsStandalonePublication(profile, retained, root: root, ownerUID: ownerUID)
+        }
+    }
+
+    static func beforeDocumentPublication(
+        _ required: Set<String>,
         root: URL, ownerUID: UInt32, support: CanonicalFormatSupport
     ) throws {
         try synchronized {
-            let (profile, retained) = try load(extendedDocTags, root: root, ownerUID: ownerUID)
-            if !retained.enabled {
-                guard retained.record == nil, profile.initialization != "freshReplicaJoining",
-                    try PersonalSyncConfiguration.membership(root: root, ownerUID: ownerUID) == nil,
-                    try CanonicalReaderRequirement.localConfigurationBytes(
-                        root: root, name: PersonalSyncConfiguration.pendingName, ownerUID: ownerUID,
-                        maximumBytes: 128 * 1024) == nil,
-                    try CanonicalReaderRequirement.localConfigurationBytes(
-                        root: root, name: PersonalSyncConfiguration.baselineName, ownerUID: ownerUID,
-                        maximumBytes: 128 * 1024) == nil
-                else { throw inactive() }
-            }
-            if retained.record != nil {
-                try confirmDecisionDurability(extendedDocTags, root: root)
+            for id in required.sorted() {
+                let feature = try feature(id)
+                let (profile, retained) = try load(feature, root: root, ownerUID: ownerUID)
+                if !retained.enabled,
+                    try !permitsStandalonePublication(profile, retained, root: root, ownerUID: ownerUID)
+                {
+                    throw inactive(feature)
+                }
+                if retained.record != nil {
+                    try confirmDecisionDurability(feature, root: root)
+                }
             }
             try CanonicalReaderRequirement.beforeDocumentPlacementPublication(
-                root: root, ownerUID: ownerUID, requiresExtendedDocTags: true, support: support,
+                root: root, ownerUID: ownerUID, requiredFeatures: required, support: support,
                 confirmDurability: true)
         }
     }
 
-    static func requireIncomingExtendedDocument(root: URL, ownerUID: UInt32) throws {
-        let (_, retained) = try load(extendedDocTags, root: root, ownerUID: ownerUID)
-        guard retained.enabled else { throw inactive() }
-    }
-
-    static func requireRetainedExtendedDocument(root: URL, ownerUID: UInt32) throws {
-        let (_, retained) = try load(extendedDocTags, root: root, ownerUID: ownerUID)
-        guard retained.enabled else {
-            throw failure("Published extended DocTags lack their retained write activation.")
+    static func requireDocumentFeatures(
+        _ required: Set<String>, root: URL, ownerUID: UInt32, incoming: Bool
+    ) throws {
+        for id in required.sorted() {
+            let feature = try feature(id)
+            let (_, retained) = try load(feature, root: root, ownerUID: ownerUID)
+            guard retained.enabled else {
+                if incoming { throw inactive(feature) }
+                throw failure("Published pages lack retained activation for \(id).")
+            }
         }
     }
 
     /// Raw selected content deliberately arrives without a previous Store's reader metadata.
     /// Only its initial, explicitly authorized activation may derive a missing standalone floor
     /// from a fully validated archived tree. Established stores always require the retained floor.
-    static func reconcileRecoveredExtendedDocument(
+    static func reconcileRecoveredDocument(
+        _ required: Set<String>,
         root: URL, ownerUID: UInt32, support: CanonicalFormatSupport
     ) throws {
-        let (profile, retained) = try load(extendedDocTags, root: root, ownerUID: ownerUID)
-        if retained.enabled { return }
-        guard profile.initialization == "selectedContent",
-            try PersonalWorkgroupProfile.load(root, ownerUID: ownerUID) == nil
-        else { throw failure("Published extended DocTags lack their retained write activation.") }
-        try beforeExtendedDocumentPublication(root: root, ownerUID: ownerUID, support: support)
+        var missing: Set<String> = []
+        for id in required.sorted() {
+            let (profile, retained) = try load(feature(id), root: root, ownerUID: ownerUID)
+            if retained.enabled { continue }
+            guard profile.initialization == "selectedContent",
+                try PersonalWorkgroupProfile.load(root, ownerUID: ownerUID) == nil
+            else { throw failure("Published pages lack retained activation for \(id).") }
+            missing.insert(id)
+        }
+        if !missing.isEmpty {
+            try beforeDocumentPublication(missing, root: root, ownerUID: ownerUID, support: support)
+        }
     }
 
     static func requireMembershipChange(
@@ -258,9 +294,9 @@ enum PersonalFeatureState {
             "New or restored members require verified inherited canonical feature decisions.")
     }
 
-    static func inactive() -> TractandaError {
+    static func inactive(_ feature: Feature) -> TractandaError {
         TractandaError(
-            "canonicalFeatureInactive", "Extended DocTags require activation by the current workgroup.")
+            "canonicalFeatureInactive", "The current workgroup must activate \(feature.id).")
     }
 
     static func failure(_ detail: String) -> TractandaError {

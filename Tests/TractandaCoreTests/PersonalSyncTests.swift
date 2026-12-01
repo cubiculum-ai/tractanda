@@ -159,7 +159,7 @@ final class PersonalSyncTests: XCTestCase {
         try fixture { pair, accounts in
             let feature = CanonicalFormatSupport.extendedDocTags
             let initial = try pair.a.personalFeatureStatus()
-            XCTAssertEqual(initial.installed, [feature])
+            XCTAssertEqual(initial.installed, [CanonicalFormatSupport.contextualPages, feature].sorted())
             XCTAssertEqual(initial.enabled, [])
             assertCode("canonicalFeatureConflict") {
                 _ = try pair.a.proposalForPersonalFeature("../unknown-feature")
@@ -299,6 +299,81 @@ final class PersonalSyncTests: XCTestCase {
             XCTAssertEqual(try docs.readPage(reference, pageNumber: 1), page)
             try docs.rebuildPlacement()
             XCTAssertEqual(try docs.readPage(reference, pageNumber: 1), page)
+        }
+    }
+
+    func testContextualPagesRequireTheirOwnDecisionAndFenceBeforePublication() throws {
+        try fixture { pair, accounts in
+            let contextual = CanonicalFormatSupport.contextualPages
+            let docTags = CanonicalFormatSupport.extendedDocTags
+            let fence = CanonicalFormatSupport.contextualPagesReaderFence
+            let sourceID = try id()
+            let source = try AttachmentDocumentSource(
+                itemID: sourceID, revisionID: sourceID, attachmentID: sourceID,
+                sha256: String(repeating: "a", count: 64), byteCount: 10, mediaType: "application/pdf")
+            let geometry = try DocumentPageGeometry(
+                sourceWidth: 512, sourceHeight: 256, sourceUnit: "pdfPoint",
+                displayWidth: 512, displayHeight: 256, canvasWidth: 2048, canvasHeight: 1024,
+                contentLeft: 0, contentTop: 0, contentWidth: 2048, contentHeight: 1024)
+            let docs = DocumentContentStore(
+                root: pair.a.root, ownerUID: getuid(),
+                minimumFreeBytes: AttachmentFixtureCapacity.reserveBytes,
+                canonicalFormatSupport: pair.a.canonicalFormats, personalFeatureGuard: true)
+            func prepare(code: Bool) throws -> (PreparedDocumentContent, DocumentStoredPage) {
+                let raw =
+                    code ? "<doctag><code>let x = 1</code></doctag>" : "<doctag><text>data</text></doctag>"
+                let page = try AttachmentDocumentPage(
+                    pageNumber: 1, geometry: geometry, rasterSHA256: String(repeating: "b", count: 64),
+                    parsed: DoclingDocTagsParser.parse(raw), generatedTokens: 1100, stopReason: "stop",
+                    regionBreaks: [512])
+                let stored = try DocumentStoredPage(pageNumber: 1, sourceSHA256: source.sha256, page: page)
+                let writer = try docs.begin(source: source, identity: .init())
+                try writer.append(stored)
+                return (try writer.preparePublication(), stored)
+            }
+            func approve(_ proposal: PersonalFeatureProposal) throws -> PersonalFeatureDecision {
+                let a = try pair.a.preparePersonalFeature(proposal)
+                let b = try pair.b.preparePersonalFeature(proposal)
+                return try PersonalFeatureDecision(proposal: proposal, votes: [a, b])
+            }
+            let (subset, subsetPage) = try prepare(code: false)
+            let (full, fullPage) = try prepare(code: true)
+            XCTAssertEqual(subsetPage.requiredDocumentFeatures, [contextual])
+            XCTAssertEqual(fullPage.requiredDocumentFeatures, [contextual, docTags])
+            let before = try XCTUnwrap(CanonicalReaderRequirement.load(root: pair.a.root, ownerUID: getuid()))
+            let current = pair.a.canonicalFormats
+            let old = CanonicalFormatSupport(
+                readerLevel: current.readerLevel, writerLevel: current.writerLevel, read: current.read,
+                write: current.write,
+                capabilities: current.capabilities.filter { $0 != contextual && $0 != fence },
+                writeCapabilities: current.writeCapabilities.filter { $0 != contextual })
+            try old.require(before)
+            XCTAssertFalse(try docs.permitsContextualPages())
+            assertCode("canonicalFeatureInactive") { _ = try docs.publishPrepared(subset) }
+            XCTAssertEqual(try CanonicalReaderRequirement.load(root: pair.a.root, ownerUID: getuid()), before)
+
+            let decision = try approve(pair.a.proposalForPersonalFeature(contextual))
+            XCTAssertFalse(try docs.permitsContextualPages())
+            assertCode("canonicalFeatureInactive") { _ = try docs.publishPrepared(subset) }
+            XCTAssertEqual(try pair.a.commitPersonalFeature(decision).enabled, [contextual])
+            XCTAssertTrue(try docs.permitsContextualPages())
+            assertCode("canonicalFeatureInactive") { _ = try docs.publishPrepared(full) }
+            let reference = try docs.publishPrepared(subset)
+            XCTAssertEqual(try docs.readPage(reference, pageNumber: 1), subsetPage)
+            let after = try XCTUnwrap(CanonicalReaderRequirement.load(root: pair.a.root, ownerUID: getuid()))
+            XCTAssertFalse(after.capabilities.contains(docTags))
+            XCTAssertTrue(after.capabilities.contains(fence))
+            assertCode("incompatibleCanonicalReader") { try old.require(after) }
+
+            let code = try approve(pair.a.proposalForPersonalFeature(docTags))
+            XCTAssertEqual(try pair.a.commitPersonalFeature(code).enabled, [contextual, docTags].sorted())
+            let fullReference = try docs.publishPrepared(full)
+            pair.first.store = nil
+            pair.first.store = try ItemStore.openPersonalWorkgroup(root: pair.first.root, accounts: accounts)
+            XCTAssertEqual(try pair.a.personalFeatureDecision(contextual), decision)
+            try docs.rebuildPlacement()
+            XCTAssertEqual(try docs.readPage(reference, pageNumber: 1), subsetPage)
+            XCTAssertEqual(try docs.readPage(fullReference, pageNumber: 1), fullPage)
         }
     }
 

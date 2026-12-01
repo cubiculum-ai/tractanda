@@ -253,7 +253,7 @@ def prepare(args):
             document = {key: value for key, value in document.items() if not key.startswith('runtimePatch')}
             document['runtimeSource'] = source_payload
             document['runtimeRepository'] = runtime_source['repository']
-            document['identity']['converter'] = 'tractanda.docling-native.v3-shared-source'
+            document['identity']['converter'] = 'tractanda.docling-native.v4-linux-fp32'
             document['identity']['runtimeRevision'] = runtime_source['runtimeCodeSHA256']
         if args.expected_descriptor:
             require(descriptor_digest == args.expected_descriptor
@@ -261,6 +261,10 @@ def prepare(args):
                     and contains_digest(output / helper, descriptor_digest),
                     'Second-pass executable or stable descriptor differs from the reviewed commitment.')
             B.MAC.verify_document_protocols(output / helper)
+            if runtime_source is not None:
+                reported = json.loads(B.run([output / helper, '--document-identity-v1']))
+                require(reported == document['identity'],
+                        'The installed converter execution identity differs from the package declaration.')
         source_sha = P.sha(B.canonical(provenance))
     else:
         source_sha = P.sha(B.canonical({'files': source['files'], 'baseline': baseline,

@@ -70,7 +70,7 @@
                 prefix: ApprovedLinuxDocumentClosure.installPrefix,
                 expected: expected, architecture: architecture, owner: ApprovedLinuxDocumentClosure.owner)
             try require(
-                selectedDocumentIdentity().converter == "tractanda.docling-native.v3-shared-source",
+                selectedDocumentIdentity().converter == DocumentConverterIdentity.currentConverterName,
                 "Linux converter identity has not been admitted")
             return verified
         }

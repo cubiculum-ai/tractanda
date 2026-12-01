@@ -323,7 +323,7 @@ def setup_arguments(context, name):
     return setup
 
 
-def validate_context(context):
+def validate_context(context, no_instance_upgrade=False):
     require(context['schema'] == 'tractanda.package-validation.v1'
             and re.fullmatch('[a-f0-9]{12}', context['runID']), 'Unknown disposable-guest context')
     require(context['fixtureCapBytes'] == FIXTURE_CAP and context['reserveBytes'] == RESERVE
@@ -353,7 +353,7 @@ def validate_context(context):
     if any_slim:
         require(configured_uuid_node(context) is not None, 'Slim loopback guest requires controller-attested UUID node')
     require(first_mode in ('full', 'slim'), 'Unknown payload mode')
-    if first_mode == 'slim':
+    if first_mode == 'slim' and not no_instance_upgrade:
         require(context['selection'] == 'first-source', 'Slim offline FTS requires the first-source sample')
         source = context.get('offlineModelSource')
         require(isinstance(source, str) and source.startswith('/') and source != '/',
@@ -827,11 +827,51 @@ def denied_policy(run_id):
         path.unlink()
 
 
+def require_empty_instance_inventory(roots):
+    observed = inventory(roots)
+    require(all(row['kind'] in ('absent', 'directory') and Path(path) in roots
+                for path, row in observed.items()), 'No-instance inventory must be empty')
+
+
+RECEIPTS = Path('/opt/tractanda/var/lib/tractanda/Installation/receipts')
+
+
+def require_no_instances(check):
+    roots = [check.store.parent, check.index.parent, check.private.parent, RECEIPTS]
+    require_empty_instance_inventory(roots)
+    for verb, options in (('list-units', ['--type=service', '--all']), ('list-unit-files', ['--type=service'])):
+        output = check.command(['/usr/bin/systemctl', verb, *options, '--no-legend', '--no-pager',
+                                'tractanda-*.service'], codes=(0, 1) if verb == 'list-unit-files' else (0,))
+        require(output == '', 'No-instance check found a Tractanda service or unit file')
+
+
+NO_INSTANCE_PHASES = ['fresh-guest-and-bound-artifacts', 'install-predecessor-no-instance',
+                      'upgrade-candidate-no-instance', 'verify-dpkg-and-empty-instance-inventory', 'cleanup']
+
+
+def no_instance_upgrade(check, current, incoming, *, remove_first=False):
+    """Upgrade installed software before Setup and prove instance data stays empty."""
+    require(current['receipt']['packageSHA256'] != incoming['receipt']['packageSHA256'],
+            'No-instance upgrade requires distinct package artifacts')
+    check.command(['/usr/bin/dpkg', '--compare-versions', current['receipt']['version'], 'lt', incoming['receipt']['version']])
+    if remove_first:
+        check.command(['/usr/bin/dpkg', '--remove', 'tractanda'], timeout=check.command_timeout_seconds)
+        require_no_instances(check)
+    check.command(['/usr/bin/dpkg', '--install', incoming['path']], timeout=check.command_timeout_seconds)
+    check.installed(incoming)
+    check.stopped()
+    require(not check.observe_uuidd('no-instance-upgrade')['continuous'], 'Upgrade left continuous-clock uuidd running')
+    require(not check.command(['/usr/bin/dpkg', '--audit']).strip(), 'dpkg audit found incomplete packages')
+    require(not check.command(['/usr/bin/dpkg', '--verify', 'tractanda']).strip(), 'Candidate package verification failed')
+    require_no_instances(check)
+    check.result['cases']['no-instance-reinstall' if remove_first else 'no-instance-upgrade'] = 'PASS'
+
+
 def execute(args):
     st = CONTEXT.lstat()
     require(os.geteuid() == 0 and stat.S_ISREG(st.st_mode) and st.st_uid == 0
             and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600, 'Private controller context required')
-    context = read_json(CONTEXT, 16 * 1024); validate_context(context)
+    context = read_json(CONTEXT, 16 * 1024); validate_context(context, no_instance_upgrade=args.no_instance_upgrade)
     require(platform.system() == 'Linux' and Path('/proc/1/comm').read_text().strip() == 'systemd'
             and Path('/run/systemd/container').read_text().strip() in ('podman', 'other'), 'Only explicit disposable systemd guests')
     require(Path('/etc/machine-id').read_text().strip() == context['guestMachineID'], 'Controller guest binding differs')
@@ -841,6 +881,11 @@ def execute(args):
     roles = [('package', args.package), ('upgrade', args.upgrade), ('olderRefusal', args.older_refusal)]
     roles = [(role, path) for role, path in roles if path is not None]
     packages = bind_artifacts(context, roles)
+    if args.no_instance_upgrade:
+        require(args.upgrade is not None and args.older_refusal is None and context['selection'] == 'first-source',
+                'No-instance upgrade requires --upgrade, first-source and no older-refusal')
+        require(packages[0]['payloadMode'] == packages[1]['payloadMode'],
+                'No-instance upgrade requires matching payload modes')
     require((args.older_refusal is None) == (args.older_manifest is None), 'Older refusal needs its actual hash-bound bundle manifest')
     arch = ARCH[platform.machine()]
     require(all(p['receipt']['arch'] == arch for p in packages), 'Package/native architecture mismatch')
@@ -848,14 +893,14 @@ def execute(args):
     payload_mode = packages[0]['payloadMode']
     if any(p['payloadMode'] == 'slim' for p in packages):
         require(all(name == 'lo' for _, name in socket.if_nameindex()), 'Slim offline guest must have loopback only')
-    if payload_mode == 'slim':
+    if payload_mode == 'slim' and not args.no_instance_upgrade:
         model_source = Path(context['offlineModelSource'])
         require(model_source.is_absolute() and not model_source.is_symlink() and model_source.is_dir()
                 and os.statvfs(model_source).f_flag & os.ST_RDONLY, 'Model source must be a read-only mount')
     require(all(not path.exists() and not path.is_symlink() for path in
                 (PAYLOAD, Path('/opt/tractanda/var/lib/tractanda/Installation/receipts'), Path('/usr/sbin/policy-rc.d'))),
             'Use a fresh isolated image without another installation/policy fixture or dangling link')
-    if payload_mode == 'slim':
+    if payload_mode == 'slim' and not args.no_instance_upgrade:
         require('manifestPath' in packages[0], 'Slim package needs its bound manifest')
         manifest_path = Path(packages[0]['manifestPath'])
         manifest = read_json(manifest_path, 4 * 1024**2)
@@ -880,6 +925,9 @@ def execute(args):
             fs = os.statvfs(path); require(fs.f_frsize * fs.f_bavail >= RESERVE + context['softwareAllowanceBytes'] + FIXTURE_CAP, 'Initial software/fixture estimate rejected')
         require(not check.store.exists() if context['selection'] == 'first-source' else check.store.is_dir(), 'Fresh/prepared fixture selection mismatch')
         before = inventory([check.store, check.private])
+        empty_roots = [check.store.parent, check.index.parent, check.private.parent]
+        if args.no_instance_upgrade:
+            require_empty_instance_inventory(empty_roots)
         require(not check.command(['/usr/bin/systemctl', 'list-units', '--type=service', '--all',
                     '--no-legend', '--no-pager', 'tractanda-*.service']).strip(), 'Existing Tractanda service in fresh guest')
         check.command(['/usr/bin/dpkg', '--install', current['path']], timeout=check.command_timeout_seconds)
@@ -890,6 +938,11 @@ def execute(args):
                 ({check.name} if context['selection'] == 'prepared' else set()), 'Package created an unrelated store')
         require(not check.command(['/usr/bin/systemctl', 'list-units', '--type=service', '--all',
                     '--no-legend', '--no-pager', 'tractanda-*.service']).strip(), 'Fresh package started/registered an unrelated service')
+        if args.no_instance_upgrade:
+            require_no_instances(check)
+            no_instance_upgrade(check, current, packages[1], remove_first=args.remove_before_upgrade)
+            check.result['status'] = 'PASS'
+            return True
         check.command(setup_arguments(context, check.name), timeout=check.command_timeout_seconds)
         identity = check.ready(current)
         if payload_mode == 'slim':
@@ -1094,8 +1147,9 @@ def execute(args):
         check.save()
         if failures and sys.exc_info()[0] is None:
             raise ValueError('Owned service cleanup needs controller inspection')
-    print(json.dumps({'status': check.result['status'], 'resultPath': str(work / 'RESULT.json'),
-                      'resultSHA256': digest(work / 'RESULT.json')}))
+        if sys.exc_info()[0] is None:
+            print(json.dumps({'status': check.result['status'], 'resultPath': str(work / 'RESULT.json'),
+                              'resultSHA256': digest(work / 'RESULT.json')}))
     return check.result['status'] == 'PASS'
 
 
@@ -1103,6 +1157,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--package', type=Path, required=True)
     parser.add_argument('--upgrade', type=Path)
+    parser.add_argument('--no-instance-upgrade', action='store_true',
+                        help='Test predecessor-to-candidate upgrade before any instance is initialized.')
+    parser.add_argument('--remove-before-upgrade', action='store_true',
+                        help='Remove the predecessor without purging before installing the no-instance candidate.')
     parser.add_argument('--older-refusal', type=Path)
     parser.add_argument('--older-manifest', type=Path)
     parser.add_argument('--execute', action='store_true')
@@ -1113,8 +1171,18 @@ def main():
     parser.add_argument('--command-timeout-seconds', type=positive_timeout_seconds,
                         default=DEFAULT_TIMEOUT_SECONDS, help='Per-command budget, capped by remaining whole-run time.')
     args = parser.parse_args()
+    if args.remove_before_upgrade and not args.no_instance_upgrade:
+        parser.error('--remove-before-upgrade requires --no-instance-upgrade')
+    if args.no_instance_upgrade and (args.upgrade is None or args.older_refusal is not None or args.older_manifest is not None):
+        parser.error('--no-instance-upgrade requires --upgrade and excludes older-refusal options')
     if not args.execute:
-        print(json.dumps({'status': 'PLAN_ONLY_NO_MUTATION', 'phases': COMMANDS,
+        phases = NO_INSTANCE_PHASES.copy() if args.no_instance_upgrade else COMMANDS
+        mode = 'no-instance-upgrade' if args.no_instance_upgrade else 'standard'
+        if args.remove_before_upgrade:
+            phases[2:3] = ['remove-predecessor-retain-state', 'install-candidate-no-instance']
+            mode = 'no-instance-reinstall'
+        print(json.dumps({'status': 'PLAN_ONLY_NO_MUTATION', 'phases': phases,
+                          'mode': mode,
                           'context': str(CONTEXT), 'fixtureCapBytes': FIXTURE_CAP, 'reserveBytes': RESERVE,
                           'timeoutSeconds': None if args.no_execution_deadline else args.timeout_seconds,
                           'commandTimeoutSeconds': None if args.no_execution_deadline else min(args.command_timeout_seconds, args.timeout_seconds)}, indent=2)); return

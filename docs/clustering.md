@@ -129,6 +129,18 @@ The command checks the current membership. An older or unreachable member defers
 
 Use coordinated maintenance for incompatible permissions, merge behavior or data changes that lack a common operating mode. The previously packaged poc.21 and poc.22 combination still requires its coordinated upgrade.
 
+### Configuration compatibility (design for subsequent releases)
+
+Use poc.24 as the public package-upgrade baseline. A compatible upgrade should replace the local program, keep the administrator’s settings and previous running/boot intent, and reopen the existing store. On a host with no configured instance, upgrading the software should leave it ready for the operator’s first setup.
+
+| Information | Authority | Upgrade behavior |
+| --- | --- | --- |
+| Instance name, store and index paths, listen addresses, local credentials and model selection | Administrator on that node | Preserve these choices across upgrades. Give new optional fields defaults matching the previous behavior. Preserve unknown optional fields when rewriting settings. |
+| Package inventory, executable hashes and build provenance | The installed distribution | The incoming software verifies its own detailed manifest. An older installer should need only a small, versioned handoff containing the package identity, compatibility requirements and transaction state. |
+| Membership, enabled shared writes and the store’s minimum reader capability | The store and its current members | A node may advertise newly installed support immediately. The cluster activates new write formats through its existing agreement protocol. |
+
+This stable handoff and preservation of unknown local settings are design targets. The poc.24 Debian hooks still pass a more detailed descriptor to the installed Setup program. A future local setting that an older binary must understand should declare a required capability and give an actionable error before switching binaries. A change in how replicated items or permissions are interpreted belongs in the shared feature contract. An upgrade should not contact the rest of the cluster merely to retain a node’s paths, credentials, or model choice.
+
 ## Related references
 
 - [Recovery model](personal-workgroup-recovery.md)

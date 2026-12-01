@@ -36,6 +36,9 @@ tractanda --profile NAME document-job discard JOB_ID
 
 Each document-job command makes one request. List returns one window (default 32, maximum 64). Page accepts a positive Int64 ordinal and returns exactly one provisional stage page. Provisional output has no canonical saved revision/content identity or citation. Successful document processing coverage establishes terminal outcomes across inspected pages; it is not an OCR accuracy claim. Rebase changes publication expectation while retaining original source revision and accepted pages; cancel retains work and discard explicitly disposes only authorized uncommitted stages.
 
+On poc.25, a contextual-page job uses the model context left after preparing each page's image and prompt. A saved page reconstructed from regions includes `regionBreaks`, interior horizontal seams measured in content-raster pixels, and `generatedTokens` from the accepted regional outputs. If the worker cannot separate regions safely, the coverage records an incomplete page. Keep the original document available when exact OCR or table structure matters. For a cluster, see the [installation guide](install.md) for rolling feature activation.
+
+
 ## Native Docling worker lifetime and controls
 
 As in poc.18, the native worker starts on demand when document work is inspected, and model weights load lazily on the first page conversion. Poc.19 adds a daemon-local pool with one serialized worker process. Across documents handled by the same warm process, the pinned model and tokenizer context are reused. Source binding, raster/decoder state, page/request IDs, processor input and generation/KV-cache state are fresh for each document. No worker or model process starts merely because the daemon starts.

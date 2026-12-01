@@ -94,4 +94,19 @@ final class LinuxDocumentProfileTests: XCTestCase {
         XCTAssertNoThrow(try historical.validate())
         XCTAssertThrowsError(try historical.validateCurrent())
     }
+
+    func testCPUPrecisionIsExecutionProvenanceAndKeepsEarlierPagesReadable() throws {
+        let bf16 = try identity(["converter": DocumentConverterIdentity.sharedSourceConverter])
+        let fp32 = try identity(["converter": DocumentConverterIdentity.linuxFP32Converter])
+        XCTAssertEqual(try bf16.storedSemanticProfile(), try fp32.storedSemanticProfile())
+        #if os(Linux)
+            XCTAssertEqual(DocumentConverterIdentity(), fp32)
+            XCTAssertNoThrow(try fp32.validateCurrent())
+            XCTAssertThrowsError(try bf16.validateCurrent())
+        #else
+            XCTAssertEqual(DocumentConverterIdentity(), bf16)
+            XCTAssertNoThrow(try bf16.validateCurrent())
+            XCTAssertThrowsError(try fp32.validateCurrent())
+        #endif
+    }
 }

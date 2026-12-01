@@ -105,7 +105,7 @@ func diagnoseInference(context: ModelContext, raster: DocumentRasterPage, output
     var tieValues = [Float](repeating: -10, count: 100352)
     tieValues[1135] = 27.125
     tieValues[2287] = 27.125
-    let tie = MLXArray(tieValues).asType(.bfloat16)
+    let tie = MLXArray(tieValues).asType(NativeDocumentModel.inferenceDType)
     let tieArgmax = tie.argMax().item(Int.self)
     let tieSample = GenerateParameters(maxTokens: 1, temperature: 0).sampler().sample(
         logits: tie.expandedDimensions(axis: 0)
@@ -127,6 +127,14 @@ func diagnoseInference(context: ModelContext, raster: DocumentRasterPage, output
     }
     guard case .logits(let logits) = result else { throw NSError(domain: "diagnostic", code: 2) }
     let row = logits.logits[0, logits.logits.dim(1) - 1]
+    #if os(Linux)
+        let dtype = NativeDocumentModel.inferenceDType
+        let cacheState = cache.map(\.state)
+        try require(
+            prepared.image?.pixels.dtype == dtype && row.dtype == dtype && cacheState.count == 30
+                && cacheState.allSatisfy { $0.count == 2 && $0.allSatisfy { $0.dtype == dtype } },
+            "Unexpected Linux diagnostic input, logits or KV cache dtype.")
+    #endif
     eval(row)
     try require(all(isFinite(row)).item(Bool.self), "Nonfinite diagnostic logits.")
     let data = float32LE(row)
@@ -142,20 +150,26 @@ func diagnoseInference(context: ModelContext, raster: DocumentRasterPage, output
     try float32LE(microFloat).write(
         to: output.appendingPathComponent("gelu-f32-intermediate.f32le"), options: .atomic)
     let tensors = try capture.publish()
-    try writeJSON(
-        [
-            "modelForwardCalls": cached ? 6 : 1, "generationAttempts": 0,
-            "cacheMode": cached ? "prompt-prefill-plus-five-fixed-tokens" : "full-prefix",
-            "forwardArgmax": forwardArgmax, "sharedPrefix": prefix,
-            "promptTokenCount": ids.count, "inputRasterSHA256": sha256(raster.rgb.bytes),
-            "argmax": row.argMax().item(Int.self), "logitsSHA256": sha256(data),
-            "candidates": Array(top).map { ["id": $0, "value": values[$0]] as [String: Any] },
-            "tieMicrocheck": [
-                "vocabulary": 100352, "dtype": "bfloat16", "tieIDs": [1135, 2287],
-                "argmax": tieArgmax, "actualGreedySampler": tieSample,
-            ],
-            "score50": values[1135], "score66": values[2287], "tensors": tensors,
-            "observerEffect":
-                "Subclass returns unchanged baseline output; retained arrays are materialized after logits evaluation. No arithmetic replacement.",
-        ], output.appendingPathComponent("report.json"))
+    var report: [String: Any] = [
+        "modelForwardCalls": cached ? 6 : 1, "generationAttempts": 0,
+        "cacheMode": cached ? "prompt-prefill-plus-five-fixed-tokens" : "full-prefix",
+        "forwardArgmax": forwardArgmax, "sharedPrefix": prefix,
+        "promptTokenCount": ids.count, "inputRasterSHA256": sha256(raster.rgb.bytes),
+        "argmax": row.argMax().item(Int.self), "logitsSHA256": sha256(data),
+        "candidates": Array(top).map { ["id": $0, "value": values[$0]] as [String: Any] },
+        "tieMicrocheck": [
+            "vocabulary": 100352, "dtype": String(describing: tie.dtype), "tieIDs": [1135, 2287],
+            "argmax": tieArgmax, "actualGreedySampler": tieSample,
+        ],
+        "score50": values[1135], "score66": values[2287], "tensors": tensors,
+        "observerEffect":
+            "Subclass returns unchanged baseline output; retained arrays are materialized after logits evaluation. No arithmetic replacement.",
+    ]
+    #if os(Linux)
+        report["pixelInputDtype"] = String(describing: dtype)
+        report["logitsDtype"] = String(describing: row.dtype)
+        report["kvCacheLayerCount"] = cacheState.count
+        report["kvCacheDtypes"] = cacheState[0].map { String(describing: $0.dtype) }
+    #endif
+    try writeJSON(report, output.appendingPathComponent("report.json"))
 }

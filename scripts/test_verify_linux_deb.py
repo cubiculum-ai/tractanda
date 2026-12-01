@@ -40,6 +40,64 @@ class ValidationTests(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 V.main()
 
+    def test_no_instance_cli_requires_upgrade_and_excludes_older_refusal(self):
+        base = ['verify-linux-deb.py', '--package', 'previous.deb']
+        with patch.object(V.sys, 'argv', base + ['--upgrade', 'candidate.deb', '--no-instance-upgrade']), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            V.main()
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan['mode'], 'no-instance-upgrade')
+        self.assertEqual(plan['phases'], V.NO_INSTANCE_PHASES)
+        for extra in (['--no-instance-upgrade'],
+                      ['--upgrade', 'candidate.deb', '--no-instance-upgrade', '--older-refusal', 'old.deb']):
+            with patch.object(V.sys, 'argv', base + extra), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                V.main()
+
+    def test_no_instance_upgrade_checks_inventory_and_services(self):
+        from unittest.mock import Mock
+        check = Mock()
+        check.store = self.root / 'Stores' / 'fixture'
+        check.index = self.root / 'Indices' / 'fixture'
+        check.private = self.root / 'private' / 'fixture.json'
+        check.command_timeout_seconds = 10
+        check.command.return_value = ''
+        check.observe_uuidd.return_value = {'continuous': False}
+        check.result = {'cases': {}}
+        previous = {'path': Path('/previous.deb'), 'receipt': {'version': '0.1.0~poc.24-1', 'packageSHA256': 'a' * 64}, 'serverSHA256': 'same'}
+        candidate = {'path': Path('/candidate.deb'), 'receipt': {'version': '0.1.0~poc.24-2', 'packageSHA256': 'b' * 64}, 'serverSHA256': 'same'}
+        roots = [check.store.parent, check.index.parent, check.private.parent]
+        with patch.object(V, 'RECEIPTS', self.root / 'receipts'):
+            V.no_instance_upgrade(check, previous, candidate)
+            self.assertEqual(check.result['cases']['no-instance-upgrade'], 'PASS')
+            check.installed.assert_called_once_with(candidate)
+            self.assertIn(['/usr/bin/dpkg', '--audit'], [call.args[0] for call in check.command.call_args_list])
+            self.assertIn(['/usr/bin/dpkg', '--verify', 'tractanda'], [call.args[0] for call in check.command.call_args_list])
+            with self.assertRaisesRegex(ValueError, 'distinct'):
+                V.no_instance_upgrade(check, previous, previous)
+            self.assertTrue(any(call.args[0][:2] == ['/usr/bin/dpkg', '--install'] for call in check.command.call_args_list))
+            check.command.reset_mock()
+            V.no_instance_upgrade(check, previous, candidate, remove_first=True)
+            commands = [call.args[0][:2] for call in check.command.call_args_list]
+            self.assertLess(commands.index(['/usr/bin/dpkg', '--remove']), commands.index(['/usr/bin/dpkg', '--install']))
+            self.assertEqual(check.result['cases']['no-instance-reinstall'], 'PASS')
+            check.store.parent.mkdir()
+            (check.store.parent / 'unexpected').write_text('data')
+            with self.assertRaisesRegex(ValueError, 'inventory'):
+                V.no_instance_upgrade(check, previous, candidate)
+            (check.store.parent / 'unexpected').unlink()
+            check.store.parent.rmdir()
+            (self.root / 'receipts').mkdir()
+            (self.root / 'receipts' / 'instance.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'inventory'):
+                V.no_instance_upgrade(check, previous, candidate)
+            (self.root / 'receipts' / 'instance.json').unlink()
+            (self.root / 'receipts').rmdir()
+            check.command.side_effect = lambda argv, **kwargs: ('tractanda-server.service loaded active'
+                                                                  if argv[1] == 'list-unit-files' else '')
+            with self.assertRaisesRegex(ValueError, 'service'):
+                V.no_instance_upgrade(check, previous, candidate)
+
     def test_explicit_no_deadline_keeps_log_bound_and_disables_elapsed_limits(self):
         check = V.Validation({'runID': '012345abcdef'}, self.root, 1, 1, no_execution_deadline=True)
         self.assertIsNone(check.deadline)
@@ -225,6 +283,9 @@ class ValidationTests(unittest.TestCase):
                  'port': 49179, 'expiresAt': time.time() + 600, 'buildOS': 'kali-rolling',
                  'artifactBindings': {'package': {'payloadMode': 'slim'}}, 'uuidNode': '00:11:22:33:44:55', 'offlineModelSource': '/inputs/models', 'offlineModelCatalog': '/inputs/catalog.json'}
         V.validate_context(value)
+        without_models = {k: v for k, v in value.items() if k not in ('offlineModelSource', 'offlineModelCatalog')}
+        V.validate_context(without_models, no_instance_upgrade=True)
+        with self.assertRaisesRegex(ValueError, 'absolute'): V.validate_context(without_models)
         with self.assertRaisesRegex(ValueError, 'sample'): V.validate_context(dict(value, selection='prepared'))
         with self.assertRaisesRegex(ValueError, 'absolute'): V.validate_context(dict(value, offlineModelSource='relative'))
         with self.assertRaisesRegex(ValueError, 'binding'): V.validate_context(dict(value, artifactBindings=None))

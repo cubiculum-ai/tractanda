@@ -34,7 +34,7 @@ func verifyModel(_ directory: URL, progress: ((Int64, Int64) throws -> Void)? = 
         _ = try LinuxNativeAdmission.active()
     #else
         try require(
-            selectedDocumentIdentity().converter == "tractanda.docling-native.v3-shared-source",
+            selectedDocumentIdentity().converter == DocumentConverterIdentity.currentConverterName,
             "Required converter identity is missing.")
     #endif
     let assets = try JSONDecoder().decode(
@@ -103,6 +103,15 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
     #endif
     private static func run() async {
         let args = Array(CommandLine.arguments.dropFirst())
+        if args == ["--document-identity-v1"] {
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                let data = try encoder.encode(selectedDocumentIdentity())
+                try FileHandle.standardOutput.write(contentsOf: data + Data([10]))
+            } catch { exit(1) }
+            return
+        }
         if args == ["--runtime-source-v1"] {
             let metadata: [String: Any] = [
                 "schema": "tractanda.compiled-runtime-source.v1",
@@ -140,15 +149,20 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
             await NativeDocumentWorker.main(args)
             return
         }
-        guard (5...6).contains(args.count), ["prepare", "convert", "diagnose"].contains(args[0]) else {
+        guard (5...6).contains(args.count),
+            ["prepare", "convert", "convert-legacy", "diagnose"].contains(args[0])
+        else {
             FileHandle.standardError.write(
-                Data("usage: converter prepare|convert MODEL INPUT MEDIA OUTPUT [PREPARATION]\n".utf8))
+                Data(
+                    "usage: converter prepare|convert|convert-legacy MODEL INPUT MEDIA OUTPUT [PREPARATION]\n"
+                        .utf8))
             exit(1)
         }
         let modelDirectory = URL(fileURLWithPath: args[1], isDirectory: true)
         let inputURL = URL(fileURLWithPath: args[2])
-        let output = URL(fileURLWithPath: args[4], isDirectory: args[0] != "convert")
         let preparing = args[0] == "prepare"
+        let output = URL(fileURLWithPath: args[4], isDirectory: preparing || args[0] == "diagnose")
+        let contextual = args[0] == "convert" && args.count == 5
         do {
             let attributes = try FileManager.default.attributesOfItem(atPath: inputURL.path)
             let inputBytes = (attributes[.size] as? NSNumber)?.intValue ?? Int.max
@@ -162,14 +176,7 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
             let expected = try expectedWeights(modelDirectory)
             var context = try await VLMModelFactory.shared.load(
                 from: modelDirectory, using: #huggingFaceTokenizerLoader())
-            let weights = Dictionary(
-                uniqueKeysWithValues: context.model.parameters().flattened().map { ($0.0, $0.1.shape) })
-            try require(weights == expected, "Loaded model weights differ.")
-            let visionWeight = context.model.parameters().flattened().first {
-                $0.0 == "vision_model.embeddings.patch_embedding.weight"
-            }!.1
-            try require(visionWeight.dtype == .bfloat16, "Loaded vision weights are not BF16.")
-            context.model.train(false)
+            try NativeDocumentModel.configure(context.model, expectedWeights: expected)
             context.processor = NativeDocumentInput(
                 tokenizer: context.tokenizer, traceDirectory: nil, comparisonDirectory: nil)
             if args[0] == "diagnose" {
@@ -180,6 +187,7 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
                 return
             }
             let nativeModel = context.model
+            let generation = contextual ? try NativePageGeneration(modelDirectory: modelDirectory) : nil
             var pages: [DocumentGeneratedPage] = []
             if preparing {
                 try require(
@@ -189,6 +197,43 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
             }
             for raster in rasters {
                 let pageName = "page-\(raster.pageNumber)"
+                if let generation {
+                    let directory = output.deletingLastPathComponent()
+                    try writeJSON(
+                        ["pageNumber": raster.pageNumber],
+                        directory.appendingPathComponent("page-progress.json"))
+                    let rawURL = directory.appendingPathComponent(pageName + ".output.doctags")
+                    let generationURL = directory.appendingPathComponent(pageName + ".generation.json")
+                    try Data().write(to: rawURL, options: [.withoutOverwriting])
+                    try writeJSON(
+                        [
+                            "pageNumber": raster.pageNumber, "stopReason": "inProgress",
+                            "textContext": generation.contextLimit,
+                        ], generationURL)
+                    let outcome = try await generation.convert(raster, context: context) { _, _, _ in }
+                    let initial = outcome.attempts[0]
+                    let raw = outcome.page?.rawDocTags ?? initial.output.rawDocTags
+                    try Data(raw.utf8).write(to: rawURL, options: .atomic)
+                    var evidence: [String: Any] = [
+                        "pageNumber": raster.pageNumber, "textContext": generation.contextLimit,
+                        "tokensGenerated": outcome.page?.generatedTokens ?? initial.output.generatedTokens,
+                        "stopReason": outcome.page?.stopReason ?? initial.stopReason,
+                        "maxTokens": initial.maxTokens, "promptTokens": initial.promptTokens,
+                        "rawSHA256": sha256(Data(raw.utf8)), "rawBytes": raw.utf8.count,
+                        "rasterSHA256": sha256(raster.rgb.bytes), "finiteForwardInstrumentation": false,
+                        "attempts": outcome.attempts.map(\.metadata),
+                    ]
+                    if let breaks = outcome.page?.regionBreaks { evidence["regionBreaks"] = breaks }
+                    if let failure = outcome.failureCode { evidence["failureCode"] = failure }
+                    try writeJSON(evidence, generationURL)
+                    guard let page = outcome.page else {
+                        throw TractandaError(
+                            outcome.failureCode ?? "truncatedDocumentOutput",
+                            "Document page generation could not establish complete coverage.")
+                    }
+                    pages.append(page)
+                    continue
+                }
                 let trace = preparing ? output.appendingPathComponent(pageName, isDirectory: true) : nil
                 if let trace {
                     try FileManager.default.createDirectory(at: trace, withIntermediateDirectories: false)
@@ -303,7 +348,7 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
                     [
                         "generationAttempts": 0, "modelLoaded": true, "modelForwardCalls": 0,
                         "inputSHA256": sha256(input), "pages": rasters.count,
-                        "weightShapes": weights.count,
+                        "weightShapes": expected.count,
                         "identity": try JSONSerialization.jsonObject(
                             with: JSON.encode(selectedDocumentIdentity())),
                     ],

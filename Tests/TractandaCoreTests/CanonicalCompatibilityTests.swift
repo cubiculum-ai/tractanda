@@ -50,7 +50,7 @@ final class CanonicalCompatibilityTests: XCTestCase {
                 root: root, ownerUID: uid, format: 2,
                 beforePersist: {
                     try CanonicalReaderRequirement.beforeDocumentPlacementPublication(
-                        root: root, ownerUID: uid, requiresExtendedDocTags: true)
+                        root: root, ownerUID: uid, requiredFeatures: [CanonicalFormatSupport.extendedDocTags])
                     advanced = true
                 })
             let saved = try XCTUnwrap(CanonicalReaderRequirement.load(root: root, ownerUID: uid))

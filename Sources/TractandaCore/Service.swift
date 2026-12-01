@@ -2243,7 +2243,7 @@ public final class ItemService {
                     ServerFeature.attachmentText.rawValue,
                     ServerFeature.attachmentDocument.rawValue,
                     ServerFeature.attachmentDocumentContent.rawValue,
-                    ServerFeature.documentCodeBlocks.rawValue,
+                    ServerFeature.documentCodeBlocks.rawValue, ServerFeature.documentContextualPages.rawValue,
                     ServerFeature.documentJobs.rawValue,
                 ].filter {
                     if $0 == ServerFeature.itemChanges.rawValue { return store.supportsItemChanges }
@@ -2300,7 +2300,12 @@ public final class ItemService {
                     "mediaTypes": ["image/png", "image/jpeg", "application/pdf"],
                     "inputBytes": "checked Int64 originals through resumable uploads",
                     "pageCounts": "checked Int64 durable jobs; no whole-document page ceiling",
-                    "maximumTokensPerPage": 1024, "maximumGeneratedPageBytes": 262_144,
+                    "maximumTokensPerPage": DocumentGenerationLimits.maximumPageTokens,
+                    "legacyMaximumTokensPerPage": DocumentGenerationLimits.legacyLimit,
+                    "maximumContextPositions": DocumentGenerationLimits.maximumContext,
+                    "maximumRegionsPerPage": DocumentGenerationLimits.maximumRegions,
+                    "generationBudget": "per region: model context less image and prompt positions",
+                    "maximumGeneratedPageBytes": DoclingParsedPage.maximumRawBytes,
                     "unsupported": [
                         "nonidentity image orientation", "OTSL spans", "unknown or nested DocTags",
                     ],

@@ -172,6 +172,87 @@ class ProducerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'execution source'):
                 P.validate_component_execution(value, 'documents', 'arm64', artifact)
 
+            # A changed .25 native converter needs its actual compiler closure;
+            # providing a matching retained-artifact tuple cannot widen the older SDK bridge.
+            worker = dict(original, path='Packages/TractandaDocuments/Sources/DoclingRaster/NativeWorkerProtocol.swift')
+            old_worker = [worker]
+            new_worker = [dict(worker, sha256='4' * 64)]
+            preceding = {**compiler, 'files': old_worker, 'filesSHA256': P.sha(P.B.canonical(old_worker))}
+            compiled = {**package, 'files': new_worker, 'filesSHA256': P.sha(P.B.canonical(new_worker))}
+            review.update(compilerFilesSHA256=preceding['filesSHA256'],
+                          packageFilesSHA256=compiled['filesSHA256'])
+            with mock.patch.object(P, 'execution_source', return_value=compiled):
+                with self.assertRaisesRegex(ValueError, 'execution source'):
+                    P.validate_component_execution(dict(value, executionSource=preceding),
+                                                   'documents', 'arm64', artifact)
+                P.validate_component_execution(dict(value, executionSource=compiled),
+                                               'documents', 'arm64', artifact)
+
+    def test_poc25_embedding_reuse_accepts_only_the_reviewed_stamp_transition(self):
+        helper = dict(path='Packages/TractandaEmbeddings/Sources/Helper.swift', sha256='1' * 64,
+                      size=1, mode=0o644)
+        producer = dict(helper, path='scripts/produce-linux-payload.py', sha256='2' * 64)
+        stamp = dict(helper, path=P.DOC_IDENTITY_STAMP_PATH, sha256=P.DOC_IDENTITY_STAMP_BEFORE)
+        before = [helper, producer, stamp]
+        after = [helper, dict(producer, sha256='3' * 64), dict(stamp, sha256=P.DOC_IDENTITY_STAMP_AFTER)]
+        runtime = dict(runtimeCodeSHA256='a' * 64, executionSHA256='b' * 64, qualificationSHA256='c' * 64)
+        version_file = self.put(self.root / 'VERSION', b'0.1.0-poc.25\n')
+
+        def verify(arch, artifact, role='embeddings', original=before, replacement=after, version='0.1.0-poc.25'):
+            version_file.write_text(version + '\n')
+            compiler = dict(profile=P.SELECTED_EXECUTION_SOURCE_PROFILE, component=role,
+                            files=original, filesSHA256=P.sha(P.B.canonical(original)))
+            package = dict(compiler, files=replacement, filesSHA256=P.sha(P.B.canonical(replacement)))
+            review = dict(componentManifestSHA256=artifact, compilerFilesSHA256=compiler['filesSHA256'],
+                          packageFilesSHA256=package['filesSHA256'])
+            entry = dict(component=role, platform='linux', arch=P.B.ARCH[arch][0],
+                         retainedLinuxArtifact=review, **runtime)
+            value = dict(executionSource=compiler, runtimeSource=runtime, baseline={'buildOS': P.B.PRIMARY_BUILD_OS})
+            with (mock.patch.object(P, 'ROOT', self.root),
+                  mock.patch.object(P, 'execution_source', return_value=package),
+                  mock.patch.object(P.B.MAC, 'runtime_source_payload', return_value=runtime),
+                  mock.patch.object(P.B, 'read_json', return_value={'entries': [entry]})):
+                P.validate_component_execution(value, role, arch, artifact)
+
+        for arch, artifact in P.POC25_RETAINED_EMBEDDINGS.items():
+            verify(arch, artifact)
+            for name, changes in (
+                ('version', dict(version='0.1.0-poc.26')),
+                ('role', dict(role='documents')),
+                ('predecessor', dict(original=[helper, producer, dict(stamp, sha256='4' * 64)])),
+                ('replacement', dict(replacement=[*after[:2], dict(stamp, sha256='4' * 64)])),
+                ('embedding source', dict(replacement=[dict(helper, sha256='4' * 64), *after[1:]])),
+            ):
+                with self.subTest(arch=arch, name=name), self.assertRaisesRegex(ValueError, 'execution source'):
+                    verify(arch, artifact, **changes)
+        with self.assertRaisesRegex(ValueError, 'execution source'):
+            verify('amd64', P.POC25_RETAINED_EMBEDDINGS['arm64'])
+        with self.assertRaisesRegex(ValueError, 'execution source'):
+            verify('amd64', 'e' * 64)
+
+    def test_poc25_embedding_recipe_reuse_is_limited_to_the_exact_document_branch_edit(self):
+        version_file = self.put(self.root / 'VERSION', b'0.1.0-poc.25\n')
+        original = dict(path=P.KALI_PREPARATION_PATH, sha256=P.KALI_PREPARATION_BEFORE)
+        with mock.patch.object(P, 'ROOT', self.root):
+            for arch, artifact in P.POC25_RETAINED_EMBEDDINGS.items():
+                self.assertTrue(P.component_recipe_matches(
+                    original, P.KALI_PREPARATION_AFTER, 'embeddings', arch, artifact))
+                for commitment, current, role, provided in (
+                    (dict(original, sha256='d' * 64), P.KALI_PREPARATION_AFTER, 'embeddings', artifact),
+                    (original, 'e' * 64, 'embeddings', artifact),
+                    (original, P.KALI_PREPARATION_AFTER, 'documents', artifact),
+                    (original, P.KALI_PREPARATION_AFTER, 'embeddings', 'e' * 64),
+                    (dict(original, path='scripts/build-linux-ml-component.py'),
+                     P.KALI_PREPARATION_AFTER, 'embeddings', artifact),
+                ):
+                    self.assertFalse(P.component_recipe_matches(commitment, current, role, arch, provided))
+            version_file.write_text('0.1.0-poc.26\n')
+            self.assertFalse(P.component_recipe_matches(
+                original, P.KALI_PREPARATION_AFTER, 'embeddings', 'amd64',
+                P.POC25_RETAINED_EMBEDDINGS['amd64']))
+            self.assertTrue(P.component_recipe_matches(
+                original, P.KALI_PREPARATION_BEFORE, 'documents', 'amd64', 'e' * 64))
+
     def test_local_package_dynamic_escape_and_link_fail_closed(self):
         self.fixture()
         package = self.root / 'Packages/TractandaEmbeddings'

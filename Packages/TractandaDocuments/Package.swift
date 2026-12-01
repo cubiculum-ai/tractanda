@@ -101,5 +101,8 @@ let package = Package(
 #endif
 package.targets.append(
     .testTarget(
-        name: "DoclingRasterTests", dependencies: ["DoclingRaster", "DoclingRGB"],
+        name: "DoclingRasterTests",
+        dependencies: [
+            "DoclingRaster", "DoclingRGB", .product(name: "TractandaClient", package: "TractandaClient"),
+        ],
         resources: [.copy("Fixtures")]))

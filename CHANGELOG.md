@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-poc.25 — dense document pages and reproducible Linux OCR
+
+- Durable document jobs use the available model context for each page. When generation fills that context, the converter can divide the page at whitespace and reconstruct up to four regions in page coordinates. Regions that cannot be reconciled are reported in job coverage. For a workgroup, install the new reader on every member before enabling `tractanda.document-contextual-pages.v1`.
+- The shared Codex and Claude skill explains how to map an existing OKF wiki and how collaborating agents can share decisions, sources, views and task checkpoints.
+
+- Linux CPU document extraction now uses FP32 arithmetic with the existing Granite Docling weights. The converter records `tractanda.docling-native.v4-linux-fp32` in newly extracted pages. Readers retain the text and provenance of previously saved pages. On the 300-page Linux evaluation, full FP32 produced identical DocTags on ARM64 and amd64 for all 300 pages.
+
 ## 0.1.0-poc.24 — rolling cluster features and search recovery
 
 - Peers can install new readers while continuing to write the existing format. Enabling a cluster feature requires support from every current member. Its minimum reader requirement survives a restart or index rebuild.

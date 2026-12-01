@@ -25,7 +25,24 @@ final class PeerDocumentVerification {
         var pages: Int64 = 0
         var encodedBytes: Int64 = 0
         var coverage = [Int64](repeating: 0, count: 5)
+        // Keep the poc.24 encoding for an ordinary or extended-DocTags-only cursor.
+        // Verification from another epoch is always walked again.
         var requiresExtendedDocTags: Bool? = nil
+        var requiresContextualPages: Bool? = nil
+        var requiredFeatures: Set<String> {
+            get {
+                var features: Set<String> = []
+                if requiresExtendedDocTags == true { features.insert(CanonicalFormatSupport.extendedDocTags) }
+                if requiresContextualPages == true { features.insert(CanonicalFormatSupport.contextualPages) }
+                return features
+            }
+            set {
+                requiresExtendedDocTags =
+                    newValue.contains(CanonicalFormatSupport.extendedDocTags) ? true : nil
+                requiresContextualPages =
+                    newValue.contains(CanonicalFormatSupport.contextualPages) ? true : nil
+            }
+        }
         // Scalar bounds for one hydrated proof/semantic step, retained after DFS frames empty.
         // Inspection must not spin forever if the caller lowers its window after freezing.
         var minimumReadBytes: UInt64? = nil
@@ -317,7 +334,7 @@ final class PeerDocumentVerification {
                     current.pages = 0
                     current.encodedBytes = 0
                     current.coverage = [Int64](repeating: 0, count: 5)
-                    current.requiresExtendedDocTags = nil
+                    current.requiredFeatures = []
                     current.corpusUnits = 0
                     current.corpusBytes = 0
                     let node = PeerPackage.Object(
@@ -327,7 +344,11 @@ final class PeerDocumentVerification {
                     current.frames = [.init(object: node, firstPage: 1, lastPage: manifest.pageCount)]
                 }
             }
+            let incoming: Bool
+            if case .incoming = source { incoming = true } else { incoming = false }
             if current.phase == "published" || (current.phase == "ready" && !publish) {
+                try contents.requireVerifiedTreeFeatures(
+                    current.requiredFeatures, incoming: incoming && current.phase != "published")
                 removeJob(jobKey)
                 try index.peerDocumentSave(scope: scope, content: root.id, state: JSON.encode(current))
                 try index.execute("RELEASE SAVEPOINT peer_document_step")
@@ -379,8 +400,9 @@ final class PeerDocumentVerification {
                         current.pages = pages.partialValue
                         current.encodedBytes = total.partialValue
                         current.coverage[status] += 1
-                        if page.page?.parsed.requiresExtendedDocTags == true {
-                            current.requiresExtendedDocTags = true
+                        let features = page.requiredDocumentFeatures
+                        if !features.isEmpty {
+                            current.requiredFeatures.formUnion(features)
                         }
                         if let token = current.corpus, corpusOwner != nil, !token.reusable,
                             let unit = try PageCorpusEmitter.documentUnit(
@@ -442,6 +464,7 @@ final class PeerDocumentVerification {
                     current.encodedBytes == reference.totalEncodedBytes,
                     coverage == reference.coverage
                 else { throw TractandaError("peerObjectCollision", "Document totals/outcomes differ.") }
+                try contents.requireVerifiedTreeFeatures(current.requiredFeatures, incoming: incoming)
                 if case .incoming(let package, let transfer) = source {
                     try transfer.freeze(packageID: package, reference: reference, budget: budget)
                 }
@@ -490,7 +513,7 @@ final class PeerDocumentVerification {
                     complete = try contents.stepFrozenPeerPublication(
                         stage: tree.stage, reference: reference,
                         manifestBytes: manifestBytes, inspection: inspection, expectedParts: current.parts,
-                        requiresExtendedDocTags: current.requiresExtendedDocTags == true,
+                        requiredFeatures: current.requiredFeatures,
                         budget: budget,
                         inspect: inspect, beforePublication: beforePublication)
                 } else {

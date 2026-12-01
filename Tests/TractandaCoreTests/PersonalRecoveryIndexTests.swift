@@ -153,7 +153,9 @@ final class PersonalRecoveryIndexTests: XCTestCase {
         return result
     }
 
-    private func documentPage(_ number: Int, source: AttachmentDocumentSource, text: String) throws
+    private func documentPage(
+        _ number: Int, source: AttachmentDocumentSource, text: String, contextual: Bool = false
+    ) throws
         -> DocumentStoredPage
     {
         let parsed = try DoclingDocTagsParser.parse(Data(("<doctag><text>" + text + "</text></doctag>").utf8))
@@ -163,13 +165,13 @@ final class PersonalRecoveryIndexTests: XCTestCase {
             contentLeft: 0, contentTop: 0, contentWidth: 2048, contentHeight: 1024)
         let page = try AttachmentDocumentPage(
             pageNumber: number, geometry: geometry, rasterSHA256: String(repeating: "b", count: 64),
-            parsed: parsed, generatedTokens: 16, stopReason: "stop")
+            parsed: parsed, generatedTokens: 16, stopReason: "stop", regionBreaks: contextual ? [512] : nil)
         return try DocumentStoredPage(pageNumber: Int64(number), sourceSHA256: source.sha256, page: page)
     }
 
     private func savedDocument(
         _ root: URL, pages: Int, inline: Bool = false, token: String,
-        permission: ItemValue? = nil
+        permission: ItemValue? = nil, contextual: Bool = false
     ) throws -> SavedDocumentFixture {
         // Each typed page is bounded below 4 KiB. Estimate before any document stage writes;
         // at 137 pages, metadata and even a duplicate stage fit comfortably under 4 MiB.
@@ -206,7 +208,9 @@ final class PersonalRecoveryIndexTests: XCTestCase {
             for number in 1...pages {
                 try AttachmentFixtureCapacity.requireFree(at: root)
                 let page = try documentPage(
-                    number, source: source, text: number == pages ? token : "bounded synthetic page \(number)"
+                    number, source: source,
+                    text: number == pages ? token : "bounded synthetic page \(number)",
+                    contextual: contextual && number == pages
                 )
                 guard try JSON.encode(page).count <= 4096 else {
                     throw TractandaError("resourceLimit", "Typed page fixture estimate exceeded.")
@@ -477,6 +481,32 @@ final class PersonalRecoveryIndexTests: XCTestCase {
                     XCTAssertEqual(try reader.candidates(), [ordinary])
                 }
                 XCTAssertEqual(try fingerprint(root), before)
+            }
+        }
+    }
+
+    func testSelectedContextualPageAdoptionDerivesItsStandaloneReaderFloor() throws {
+        try fixture { root, _, accounts in
+            let document = try savedDocument(root, pages: 2, token: "contextualadoption", contextual: true)
+            let marker = root.appendingPathComponent(CanonicalReaderRequirement.fileName)
+            try FileManager.default.removeItem(at: marker)
+            let pageURL = root.appendingPathComponent(try XCTUnwrap(document.documentPath))
+                .appendingPathComponent("pages/0/2.json")
+            let bytes = try Data(contentsOf: pageURL)
+            let policy = ItemValue.object([
+                "profile": .text(AccessConfiguration.profile),
+                "users": .list([.text("alice"), .text("bob")]),
+            ])
+            let store = try ItemStore.activatePersonalWorkgroupContent(
+                root: root, accounts: accounts, accessConfiguration: policy)
+            let feature = PersonalFeatureState.contextualPages
+            XCTAssertEqual(try store.personalFeatureStatus().enabled, [feature.id])
+            let floor = try XCTUnwrap(CanonicalReaderRequirement.load(root: root, ownerUID: getuid()))
+            XCTAssertTrue(floor.capabilities.contains(feature.id))
+            XCTAssertFalse(floor.capabilities.contains(feature.readerFence))
+            XCTAssertEqual(try Data(contentsOf: pageURL), bytes)
+            try store.withAccess(forUID: accounts.alice) {
+                XCTAssertEqual(try store.candidates(text: "contextualadoption"), [document.saved])
             }
         }
     }

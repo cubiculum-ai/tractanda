@@ -179,17 +179,20 @@ final class SetupPackageLifecycleTests: XCTestCase {
             try engine.install(options(name, selection: .standalone))
         }
         /// A data-only package descriptor is available before mocked dpkg overwrites the manifest.
-        func next(_ version: String) throws -> (SetupPackageCompatibility, Data) {
+        func next(_ version: String, support: CanonicalFormatSupport? = nil)
+            throws -> (SetupPackageCompatibility, Data)
+        {
             let old = try JSONDecoder().decode(BundleManifest.self, from: Data(contentsOf: manifestURL))
+            let formats = try support ?? XCTUnwrap(old.canonicalFormats)
             let manifest = BundleManifest(
                 version: version, platform: old.platform, arch: old.arch,
-                files: old.files, canonicalFormats: old.canonicalFormats)
+                files: old.files, canonicalFormats: formats)
             let bytes = try JSONEncoder().encode(manifest)
             return (
                 .init(
                     manifestSHA256: Self.digest(bytes), version: version, arch: old.arch,
                     canonicalFormats: try SetupCanonicalPublishing.initialPackageSupport(
-                        XCTUnwrap(old.canonicalFormats), version: version)), bytes
+                        formats, version: version)), bytes
             )
         }
         func canonicalBytes(_ name: String = "a") throws -> [String: Data] {
@@ -527,6 +530,9 @@ final class SetupPackageLifecycleTests: XCTestCase {
     func testUnconfiguredInstalledPackagePreflightAndUpgradeRequireNoInstance() throws {
         let f = try fixture()
         try f.configureFresh()
+        let beforeAbort = try f.engine.readPackageState()
+        XCTAssertTrue(try f.hook(.abortUpgrade).contains("No service action"))
+        XCTAssertEqual(try f.engine.readPackageState(), beforeAbort)
         XCTAssertNil(try f.engine.readReceipt("a"))
         let original = try f.engine.installedPackageCompatibility()
         XCTAssertEqual(try f.engine.compatibilityOfInstalledUpgradeSource(), original)
@@ -538,6 +544,64 @@ final class SetupPackageLifecycleTests: XCTestCase {
         XCTAssertNil(try f.engine.readReceipt("a"))
         XCTAssertEqual(try f.engine.readPackageState()?.incoming, incoming)
         XCTAssertEqual(try f.engine.readPackageState()?.phase, .committed)
+    }
+
+    func testPoc24ToPoc25PackageHooksPreserveEmptyAndConfiguredStoreIntent() throws {
+        let current = CanonicalFormatSupport.current
+        let contextual = CanonicalFormatSupport.contextualPages
+        let fence = CanonicalFormatSupport.contextualPagesReaderFence
+        let priorSupport = CanonicalFormatSupport(
+            readerLevel: current.readerLevel, writerLevel: current.writerLevel, read: current.read,
+            write: current.write,
+            capabilities: current.capabilities.filter { $0 != contextual && $0 != fence },
+            writeCapabilities: current.writeCapabilities.filter { $0 != contextual })
+        for configured in [false, true] {
+            let f = try fixture()
+            let (prior, priorBytes) = try f.next("0.1.0-poc.24", support: priorSupport)
+            try priorBytes.write(to: f.manifestURL)
+            try f.configureFresh()
+            XCTAssertEqual(try f.engine.readPackageState()?.incoming, prior)
+            if configured {
+                try f.install()
+                let receipt = try XCTUnwrap(f.engine.readReceipt("a"))
+                let root = URL(fileURLWithPath: receipt.store)
+                try CanonicalReaderRequirement.withWriterLock(root: root, ownerUID: getuid()) {
+                    try CanonicalReaderRequirement.beforeDocumentPlacementPublication(
+                        root: root, ownerUID: getuid(),
+                        requiredFeatures: [CanonicalFormatSupport.extendedDocTags],
+                        support: priorSupport)
+                }
+            }
+            let before = try configured ? f.canonicalBytes() : [:]
+            _ = try f.hook(.prermUpgrade)
+            let (incoming, bytes) = try f.next("0.1.0-poc.25", support: current)
+            XCTAssertTrue(incoming.canonicalFormats.capabilities.contains(contextual))
+            XCTAssertFalse(incoming.canonicalFormats.writeCapabilities.contains(contextual))
+            _ = try f.hook(.preinst, incoming)
+            XCTAssertEqual(try f.engine.readPackageState()?.phase, .awaitingUnpack)
+            try bytes.write(to: f.manifestURL)
+            let result = try f.hook(.configure, incoming)
+            XCTAssertTrue(result.contains(configured ? "1 verified restart" : "0 verified restart"))
+            XCTAssertEqual(try f.engine.readPackageState()?.incoming, incoming)
+            XCTAssertEqual(try f.engine.readPackageState()?.phase, .committed)
+            if configured {
+                XCTAssertEqual(try f.canonicalBytes(), before)
+            } else {
+                XCTAssertNil(try f.engine.readReceipt("a"))
+                XCTAssertTrue(f.runner.running.isEmpty)
+            }
+        }
+    }
+
+    func testFreshPoc25PackageLeavesContextualSupportAvailableBeforeInstanceSetup() throws {
+        let f = try fixture()
+        let (incoming, bytes) = try f.next("0.1.0-poc.25")
+        try bytes.write(to: f.manifestURL)
+        try f.configureFresh()
+        XCTAssertEqual(try f.engine.readPackageState()?.incoming, incoming)
+        XCTAssertEqual(try f.engine.readPackageState()?.phase, .committed)
+        XCTAssertFalse(f.engine.exists(f.engine.roots.data))
+        XCTAssertTrue(f.runner.running.isEmpty)
     }
 
     func testConfigureConsumesBoundEmptyPoc20UpgradeOnlyWithNoInstances() throws {

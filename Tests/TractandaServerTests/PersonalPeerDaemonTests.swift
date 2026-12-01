@@ -448,11 +448,13 @@ final class PersonalPeerDaemonTests: XCTestCase, @unchecked Sendable {
     func testHotEnrollmentBridgePreservesCurrentDataButNotRevokedPeersAndReportsRealCuts() async throws {
         try await daemonPairFixture(revisionCount: 8, hotEnrollment: true)
     }
-    func testFirstPullAfterRestartRecoversDurableFeatureDecisionAndCopiesExtendedPage() async throws {
+    func testFirstPullAfterRestartRecoversDurableFeatureDecisionAndCopiesContextualCodePage() async throws {
         try await daemonPairFixture(revisionCount: 1, recoverFeatureDecision: true)
     }
 
-    private func saveExtendedPage(_ store: ItemStore, base: Revision) throws -> AttachmentDocumentReadResult {
+    private func saveContextualCodePage(_ store: ItemStore, base: Revision) throws
+        -> AttachmentDocumentReadResult
+    {
         let payload = Data([137, 80, 78, 71, 13, 10, 26, 10])
         let upload = try store.beginAttachment(
             .init(
@@ -476,7 +478,7 @@ final class PersonalPeerDaemonTests: XCTestCase, @unchecked Sendable {
             pageNumber: 1, geometry: geometry, rasterSHA256: String(repeating: "b", count: 64),
             parsed: DoclingDocTagsParser.parse(
                 "<doctag><code>let ready = true</code></doctag>", profile: .codeBlocks),
-            generatedTokens: 16, stopReason: "stop")
+            generatedTokens: 1100, stopReason: "stop", regionBreaks: [512])
         let receipt = try store.finishAttachmentDocument(snapshot, pages: [page])
         return try store.readAttachmentDocument(
             itemID: base.itemID, revisionID: receipt.revisionID, attachmentID: attachmentID, pageNumber: 1)
@@ -729,7 +731,10 @@ final class PersonalPeerDaemonTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(copiedSeed.fields["subject"], .text("seed"))
             if recoverFeatureDecision {
                 let uid = tractanda_uid()
-                let feature = CanonicalFormatSupport.extendedDocTags
+                let feature = CanonicalFormatSupport.contextualPages
+                _ = try await leftNetwork.admin(
+                    .init("features.enable", ["feature": .text(CanonicalFormatSupport.extendedDocTags)]),
+                    forUID: uid)
                 let sourceCoordinator = await left!.coordinatorForTesting()
                 let targetCoordinator = await right!.coordinatorForTesting()
                 let proposal = try await sourceCoordinator.personalFeatureProposal(feature, forUID: uid)
@@ -742,7 +747,7 @@ final class PersonalPeerDaemonTests: XCTestCase, @unchecked Sendable {
                 await left!.close()
                 left = nil
 
-                let descriptor = PersonalFeatureState.extendedDocTags
+                let descriptor = PersonalFeatureState.contextualPages
                 let pending = try PersonalFeatureState.load(
                     descriptor, root: rightRoot, ownerUID: uid, storeID: proposal.storeID, replicaID: rightID)
                 XCTAssertEqual(pending.record?.proposal, proposal)
@@ -752,7 +757,7 @@ final class PersonalPeerDaemonTests: XCTestCase, @unchecked Sendable {
                 do {
                     let store = try ItemStore.openInitialized(root: leftRoot, accounts: accounts)
                     XCTAssertEqual(try store.personalFeatureDecision(feature), decision)
-                    expected = try saveExtendedPage(store, base: seed)
+                    expected = try saveContextualCodePage(store, base: seed)
                 }
                 // A serves authenticated state and inventory but will not initiate a pull.
                 // B must recover the decision during its own first pull after restart.
@@ -779,7 +784,7 @@ final class PersonalPeerDaemonTests: XCTestCase, @unchecked Sendable {
                     })
                 let restartedTargetRuntime = await right!.personalPeerRuntimeForTesting()
                 let restartedTarget = try XCTUnwrap(restartedTargetRuntime)
-                try await eventually("First pull must activate and copy the exact extended document") {
+                try await eventually("First pull must activate and copy the exact contextual code page") {
                     let completed = await restartedTarget.completedCutsForTesting(remoteReplicaID: leftID)
                     let copied = try? await self.item(rightSocket, seed.itemID)
                     guard completed >= 1, copied?.revisionID == expected.revisionID else { return false }

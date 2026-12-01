@@ -66,14 +66,18 @@ final class SetupLayout17IntegrationTests: XCTestCase {
             try FileManager.default.removeItem(at: store.appendingPathComponent("canonical-layout.json"))
             let prior = try JSON.decode(BundleManifest.self, Data(contentsOf: base.manifestURL))
             let compiled = CanonicalFormatSupport.current
+            let laterFeatures = Set([
+                SetupCanonicalPublishing.readerFence, CanonicalFormatSupport.extendedDocTags,
+                CanonicalFormatSupport.contextualPagesReaderFence, CanonicalFormatSupport.contextualPages,
+            ])
             let currentSupport = CanonicalFormatSupport(
                 readerLevel: compiled.readerLevel, writerLevel: compiled.writerLevel,
                 read: compiled.read, write: compiled.write,
                 capabilities: compiled.capabilities.filter {
-                    $0 != SetupCanonicalPublishing.readerFence && $0 != CanonicalFormatSupport.extendedDocTags
+                    !laterFeatures.contains($0)
                 },
                 writeCapabilities: compiled.writeCapabilities.filter {
-                    $0 != CanonicalFormatSupport.extendedDocTags
+                    !laterFeatures.contains($0)
                 })
             let oldSupport = CanonicalFormatSupport(
                 readerLevel: 18, writerLevel: 18, read: currentSupport.read,

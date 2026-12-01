@@ -12,6 +12,8 @@ MARKER_PROFILE = 'tractanda.canonical-reader.v1'
 MARKER_NAME = 'canonical-reader.json'
 DOCTAGS = 'tractanda.document-doctags-code.v1'
 FEATURE_FENCE = 'tractanda.personal-feature-fence.v1'
+CONTEXTUAL_PAGES = 'tractanda.document-contextual-pages.v1'
+CONTEXTUAL_FENCE = 'tractanda.personal-feature-contextual-pages-fence.v1'
 FROZEN_DOCTAGS_RELEASE = '0.1.0-poc.22'
 LEGACY = {'profile': PROFILE, 'readerLevel': 1, 'writerLevel': 1, 'read': [1], 'write': [1],
           'capabilities': [], 'writeCapabilities': []}
@@ -100,13 +102,21 @@ def support_from_manifest(manifest):
 
 def initial_package_support(support, version):
     """Keep full reader support in the v1 transport and project its initial writer."""
-    if FEATURE_FENCE not in support.get('capabilities', []):
+    readers = support.get('capabilities', [])
+    writers = support.get('writeCapabilities', [])
+    contextual = CONTEXTUAL_PAGES in readers
+    if (contextual != (CONTEXTUAL_FENCE in readers) or contextual != (CONTEXTUAL_PAGES in writers)
+            or CONTEXTUAL_FENCE in writers or (contextual and version == FROZEN_DOCTAGS_RELEASE)):
+        raise ValueError('Invalid contextual page reader-first package profile.')
+    gated = {CONTEXTUAL_PAGES} if contextual else set()
+    if FEATURE_FENCE in readers:
+        if version == FROZEN_DOCTAGS_RELEASE or DOCTAGS not in writers or FEATURE_FENCE in writers:
+            raise ValueError('Invalid reader-first package profile or frozen .22 version.')
+        gated.add(DOCTAGS)
+    if not gated:
         return support
     validate_support(support)
-    if (version == FROZEN_DOCTAGS_RELEASE or DOCTAGS not in support['writeCapabilities']
-            or FEATURE_FENCE in support['writeCapabilities']):
-        raise ValueError('Invalid reader-first package profile or frozen .22 version.')
-    return dict(support, writeCapabilities=[value for value in support['writeCapabilities'] if value != DOCTAGS])
+    return dict(support, writeCapabilities=[value for value in writers if value not in gated])
 
 
 def validate_requirement(value):

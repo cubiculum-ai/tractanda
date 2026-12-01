@@ -277,6 +277,7 @@ final class DocumentContentStore: @unchecked Sendable {
         let page = try DocumentValue.strictDecode(DocumentStoredPage.self, data: data)
         try validate(page, source: manifest.source, identity: manifest.identity)
         guard page.pageNumber == pageNumber else { throw integrity("Saved page identity changed.") }
+        try requireVerifiedTreeFeatures(page.requiredDocumentFeatures, incoming: false)
         counterLock.lock()
         pageReadCount += 1
         counterLock.unlock()
@@ -287,16 +288,14 @@ final class DocumentContentStore: @unchecked Sendable {
         identity: DocumentConverterIdentity, extractedAt: String, boundary: () throws -> Void = {},
         progress: (Int64) throws -> Void = { _ in }
     ) throws {
-        var extended = false
+        var features: Set<String> = []
         try validateStoredContent(
             reference, source: source, identity: identity, extractedAt: extractedAt,
             base: directory(reference.contentID), boundary: boundary, progress: progress,
             visit: { page, _ in
-                extended = extended || page.page?.parsed.requiresExtendedDocTags == true
+                features.formUnion(page.requiredDocumentFeatures)
             })
-        if personalFeatureGuard && extended {
-            try PersonalFeatureState.requireRetainedExtendedDocument(root: root, ownerUID: ownerUID)
-        }
+        try requireVerifiedTreeFeatures(features, incoming: false)
     }
     /// A complete proposal remains private until its current item authority is accepted.
     func validatePersonalIncomingStage(_ stage: [String], representation: AttachmentDocumentRepresentation)
@@ -307,16 +306,14 @@ final class DocumentContentStore: @unchecked Sendable {
         else {
             throw TractandaError("documentIntegrity", "Invalid private personal document closure.")
         }
-        var extended = false
+        var features: Set<String> = []
         try validateStoredContent(
             reference, source: representation.source,
             identity: representation.identity, extractedAt: representation.extractedAt, base: stage,
             visit: { page, _ in
-                extended = extended || page.page?.parsed.requiresExtendedDocTags == true
+                features.formUnion(page.requiredDocumentFeatures)
             })
-        if personalFeatureGuard && extended {
-            try PersonalFeatureState.requireIncomingExtendedDocument(root: root, ownerUID: ownerUID)
-        }
+        try requireVerifiedTreeFeatures(features, incoming: true)
     }
 
     /// Startup checks the immutable proof nodes and page custody/length without reading page
@@ -575,10 +572,16 @@ final class DocumentContentStore: @unchecked Sendable {
         let rootEntry = DocumentHashEntry(
             ordinal: 0, firstPage: 1, lastPage: manifest.pageCount,
             byteCount: manifest.rootByteCount, sha256: manifest.rootSHA256)
+        var verified: Set<String> = []
         try visitClosure(
             base: directory(reference.contentID), rootEntry: rootEntry, level: manifest.rootLevel,
-            source: manifest.source, identity: manifest.identity, boundary: boundary,
-            visit: visit)
+            source: manifest.source, identity: manifest.identity, boundary: boundary
+        ) { page, byteCount in
+            let missing = page.requiredDocumentFeatures.subtracting(verified)
+            try requireVerifiedTreeFeatures(missing, incoming: false)
+            verified.formUnion(missing)
+            try visit(page, byteCount)
+        }
     }
     private func visitClosure(
         base: [String], rootEntry: DocumentHashEntry, level: Int,
@@ -848,17 +851,16 @@ final class DocumentContentStore: @unchecked Sendable {
                 guard raw == manifestBytes else {
                     throw integrity("Document identity already names different bytes.")
                 }
-                if try validateTree(base: destination, reference: reference, synchronize: true) {
-                    try beforeCanonicalDocumentPublication(requiresExtendedDocTags: true)
-                }
+                let features = try validateTree(base: destination, reference: reference, synchronize: true)
+                try requireVerifiedTreeFeatures(features, incoming: false)
                 try files.synchronizePublication(stage, to: destination)
             } else {
                 guard
                     try files.read(path: stage + ["manifest.json"], maximumBytes: Self.maximumNodeBytes)
                         == manifestBytes
                 else { throw integrity("Exact stage manifest differs.") }
-                let extended = try validateTree(base: stage, reference: reference, synchronize: true)
-                try beforeCanonicalDocumentPublication(requiresExtendedDocTags: extended)
+                let features = try validateTree(base: stage, reference: reference, synchronize: true)
+                try beforeCanonicalDocumentPublication(requiredFeatures: features)
                 try beforeDirectoryPublicationForTesting?()
                 try files.publishDirectory(stage, to: destination)
             }
@@ -993,7 +995,7 @@ final class DocumentContentStore: @unchecked Sendable {
     func stepFrozenPeerPublication(
         stage: [String], reference: DocumentContentReference, manifestBytes: Data,
         inspection: DocumentContentFiles.PeerTreeInspection, expectedParts: Int64,
-        requiresExtendedDocTags: Bool,
+        requiredFeatures: Set<String>,
         budget: PeerOriginalReadBudget, inspect: ([String], PeerOriginalFile) throws -> Void,
         beforePublication: () throws -> Void
     ) throws -> Bool {
@@ -1030,12 +1032,11 @@ final class DocumentContentStore: @unchecked Sendable {
                 readBudget: budget.charge)
             guard raw == manifestBytes else { throw integrity("Closed peer manifest changed.") }
             try inspection.checkRoot()
-            if requiresExtendedDocTags || !existing {
-                try beforeCanonicalDocumentPublication(requiresExtendedDocTags: requiresExtendedDocTags)
-            }
+            try requireVerifiedTreeFeatures(requiredFeatures, incoming: !existing)
             if existing {
                 try files.synchronizePublication(stage, to: destination)
             } else {
+                try beforeCanonicalDocumentPublication(requiredFeatures: requiredFeatures)
                 try beforeDirectoryPublicationForTesting?()
                 try beforePublication()
                 try files.publishDirectory(
@@ -1045,35 +1046,59 @@ final class DocumentContentStore: @unchecked Sendable {
         return true
     }
 
-    private func beforeCanonicalDocumentPublication(requiresExtendedDocTags: Bool) throws {
-        if personalFeatureGuard && requiresExtendedDocTags {
-            try PersonalFeatureState.beforeExtendedDocumentPublication(
-                root: root, ownerUID: ownerUID, support: canonicalFormatSupport)
+    func permitsContextualPages() throws -> Bool {
+        let feature = PersonalFeatureState.contextualPages
+        if personalFeatureGuard {
+            return try PersonalFeatureState.permitsDocumentPublication(
+                feature, root: root, ownerUID: ownerUID, support: canonicalFormatSupport)
+        }
+        return feature.isInstalled(in: canonicalFormatSupport)
+    }
+
+    private func beforeCanonicalDocumentPublication(requiredFeatures: Set<String>) throws {
+        if personalFeatureGuard && !requiredFeatures.isEmpty {
+            try PersonalFeatureState.beforeDocumentPublication(
+                requiredFeatures, root: root, ownerUID: ownerUID, support: canonicalFormatSupport)
         } else {
             try CanonicalReaderRequirement.beforeDocumentPlacementPublication(
-                root: root, ownerUID: ownerUID, requiresExtendedDocTags: requiresExtendedDocTags,
+                root: root, ownerUID: ownerUID, requiredFeatures: requiredFeatures,
                 support: canonicalFormatSupport)
         }
     }
 
+    func requireVerifiedTreeFeatures(_ required: Set<String>, incoming: Bool) throws {
+        guard !required.isEmpty else { return }
+        if personalFeatureGuard {
+            try PersonalFeatureState.requireDocumentFeatures(
+                required, root: root, ownerUID: ownerUID, incoming: incoming)
+        } else if !incoming {
+            guard let marker = try CanonicalReaderRequirement.load(root: root, ownerUID: ownerUID),
+                required.isSubset(of: marker.capabilities)
+            else { throw integrity("Published pages lack their retained reader requirement.") }
+            try canonicalFormatSupport.require(marker)
+        }
+    }
+
     private func requireRetainedTreeFeatures(in base: [String], reference: DocumentContentReference) throws {
-        let extended = try validateTree(base: base, reference: reference, synchronize: true)
-        if personalFeatureGuard && extended {
-            try PersonalFeatureState.reconcileRecoveredExtendedDocument(
-                root: root, ownerUID: ownerUID, support: canonicalFormatSupport)
+        let required = try validateTree(base: base, reference: reference, synchronize: true)
+        if personalFeatureGuard {
+            try PersonalFeatureState.reconcileRecoveredDocument(
+                required, root: root, ownerUID: ownerUID, support: canonicalFormatSupport)
+        } else {
+            try requireVerifiedTreeFeatures(required, incoming: false)
         }
     }
 
     private func validateTree(
         base: [String], reference: DocumentContentReference, synchronize: Bool
-    ) throws -> Bool {
+    ) throws -> Set<String> {
         let data = try files.read(path: base + ["manifest.json"], maximumBytes: Self.maximumNodeBytes)
         let manifest = try decodeManifest(data, reference: reference)
         var parts: Int64 = 1
         var pages: Int64 = 0
         var bytes: Int64 = 0
         var counts = [Int64](repeating: 0, count: 5)
-        var requiresExtendedDocTags = false
+        var features: Set<String> = []
         try visitClosure(
             base: base,
             rootEntry: .init(
@@ -1094,7 +1119,7 @@ final class DocumentContentStore: @unchecked Sendable {
                 pages = next.partialValue
                 bytes = total.partialValue
                 counts[try statusIndex(page.status)] += 1
-                if page.page?.parsed.requiresExtendedDocTags == true { requiresExtendedDocTags = true }
+                features.formUnion(page.requiredDocumentFeatures)
             })
         let coverage = try DocumentCoverage(
             converted: counts[0], unsupported: counts[1], truncated: counts[2], timedOut: counts[3],
@@ -1103,7 +1128,7 @@ final class DocumentContentStore: @unchecked Sendable {
             coverage == reference.coverage,
             try files.inspectDocumentTree(base, synchronize: synchronize) == parts
         else { throw integrity("Complete document tree differs from its canonical closure.") }
-        return requiresExtendedDocTags
+        return features
     }
 
     func preparePlacement() throws {
@@ -1220,6 +1245,16 @@ final class DocumentContentStore: @unchecked Sendable {
     }
     private func integrity(_ message: String) -> TractandaError {
         TractandaError("documentIntegrity", message)
+    }
+}
+
+extension DocumentStoredPage {
+    var requiredDocumentFeatures: Set<String> {
+        guard let page else { return [] }
+        var features: Set<String> = []
+        if page.parsed.requiresExtendedDocTags { features.insert(CanonicalFormatSupport.extendedDocTags) }
+        if page.requiresContextualPages { features.insert(CanonicalFormatSupport.contextualPages) }
+        return features
     }
 }
 
@@ -1372,7 +1407,7 @@ extension DocumentContentStore {
             intent: intent, original: original, configuration: configuration,
             expectedExecutableSHA256: executableSHA256, files: files, root: root, budgets: budgets,
             cancellation: cancellation, expectedPageCount: expectedPageCount,
-            runtimeVerifier: runtimeVerifier, pool: pool)
+            runtimeVerifier: runtimeVerifier, pool: pool, contextualPage: try permitsContextualPages())
     }
 }
 

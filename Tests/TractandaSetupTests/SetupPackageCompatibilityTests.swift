@@ -11,7 +11,9 @@ final class SetupPackageCompatibilityTests: XCTestCase {
     private static let initial = CanonicalFormatSupport(
         readerLevel: installed.readerLevel, writerLevel: installed.writerLevel,
         read: installed.read, write: installed.write, capabilities: installed.capabilities,
-        writeCapabilities: installed.writeCapabilities.filter { $0 != CanonicalFormatSupport.extendedDocTags }
+        writeCapabilities: installed.writeCapabilities.filter {
+            $0 != CanonicalFormatSupport.extendedDocTags && $0 != CanonicalFormatSupport.contextualPages
+        }
     )
 
     private func declaration(
@@ -258,8 +260,16 @@ final class SetupPackageCompatibilityTests: XCTestCase {
     }
 
     func testReaderFirstPackageRollsBeforeActivationWithoutRelaxingRetainedReaderFence() throws {
-        let full = Self.installed
-        let initial = Self.initial
+        let current = Self.installed
+        let contextual = CanonicalFormatSupport.contextualPages
+        let contextualFence = CanonicalFormatSupport.contextualPagesReaderFence
+        let full = CanonicalFormatSupport(
+            readerLevel: current.readerLevel, writerLevel: current.writerLevel, read: current.read,
+            write: current.write,
+            capabilities: current.capabilities.filter {
+                $0 != contextual && $0 != contextualFence
+            }, writeCapabilities: current.writeCapabilities.filter { $0 != contextual })
+        let initial = try SetupCanonicalPublishing.initialPackageSupport(full, version: "0.1.0-poc.24")
         let feature = CanonicalFormatSupport.extendedDocTags
         let fence = SetupCanonicalPublishing.readerFence
         let predecessor = CanonicalFormatSupport(
@@ -267,7 +277,7 @@ final class SetupPackageCompatibilityTests: XCTestCase {
             capabilities: full.capabilities.filter { $0 != feature && $0 != fence },
             writeCapabilities: initial.writeCapabilities)
         let old = declaration(support: predecessor, version: SetupDocTagsPackageTransition.source)
-        let development = declaration()
+        let development = declaration(support: initial)
         XCTAssertFalse(initial.writeCapabilities.contains(feature))
         XCTAssertTrue(initial.capabilities.contains(feature))
         XCTAssertTrue(full.writeCapabilities.contains(feature))
@@ -298,5 +308,34 @@ final class SetupPackageCompatibilityTests: XCTestCase {
         XCTAssertThrowsError(try coordinated.canonicalFormats.require(after))
         XCTAssertThrowsError(
             try SetupCanonicalPublishing.initialPackageSupport(full, version: coordinated.version))
+    }
+
+    func testPoc25PackageProjectsContextualWritesAndKeepsPoc24DocTagsReadable() throws {
+        let full = Self.installed
+        let contextual = CanonicalFormatSupport.contextualPages
+        let fence = CanonicalFormatSupport.contextualPagesReaderFence
+        let retained = [CanonicalFormatSupport.extendedDocTags, SetupCanonicalPublishing.readerFence].sorted()
+        let predecessorSupport = CanonicalFormatSupport(
+            readerLevel: full.readerLevel, writerLevel: full.writerLevel, read: full.read, write: full.write,
+            capabilities: full.capabilities.filter { $0 != contextual && $0 != fence },
+            writeCapabilities: Self.initial.writeCapabilities)
+        let predecessor = declaration(support: predecessorSupport, version: "0.1.0-poc.24")
+        let newer = declaration(version: "0.1.0-poc.25")
+        XCTAssertEqual(
+            try SetupCanonicalPublishing.initialPackageSupport(full, version: "0.1.0-poc.25"),
+            newer.canonicalFormats)
+        XCTAssertEqual(try SetupPackageCompatibility.decode(newer.encoded()), newer)
+        try newer.requireRollingUpgrade(from: predecessor)
+        try predecessor.requireRollingUpgrade(from: newer)
+        let before = CanonicalReaderRequirement(
+            storeID: storeID, minimumReaderLevel: full.readerLevel, recordFormats: full.write,
+            capabilities: retained)
+        try predecessorSupport.require(before)
+        try newer.canonicalFormats.require(before)
+        let after = CanonicalReaderRequirement(
+            storeID: storeID, minimumReaderLevel: full.readerLevel, recordFormats: full.write,
+            capabilities: (retained + [contextual, fence]).sorted())
+        XCTAssertThrowsError(try predecessorSupport.require(after))
+        try newer.canonicalFormats.require(after)
     }
 }

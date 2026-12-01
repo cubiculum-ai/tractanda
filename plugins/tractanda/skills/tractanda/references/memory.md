@@ -2,6 +2,17 @@
 
 Use this guidance when an agent needs to preserve or revisit useful context in a connected Tractanda store. Discover the instance's categories and saved views first. Use ordinary `Item`s, categories, references and views; read the served item/query references for exact fields, query grammar, and current capabilities.
 
+## If you are coming from another memory system
+
+| What you want to carry over | What to use in Tractanda |
+| --- | --- |
+| An OKF wiki of Markdown concepts | Preview the `okf` CLI adapter against the selected directory. One concept becomes an Item. Keep the same namespace on later imports so an edited concept can be matched again. Inspect unresolved links before applying the plan. |
+| OKF tags, sources, freshness or verification | Read the imported fields and their provenance. A proposed tag can become a local category assignment after review. An imported verification claim keeps its source. |
+| A shared memory several agents can discover, as in Fulcra | Save a decision or observation once as an Item. Give the intended collaborators read access, classify it under the relevant project or topic, and let each agent query that category or saved view. Use full-text or semantic search when you know the content but not its label. |
+| Continuity across machines or agents | Record the outcome, evidence and next action in a task checkpoint. On the other machine, recall from the same StoreID and retrieve the referenced revision. Check the revision arrived before relying on the handoff. |
+
+For example, if one agent learns why a deployment was deferred, save the decision and its source under the project. A second agent can retrieve it from the project view without copying a transcript. For an existing OKF wiki, use the importer so that concept identities, source files and links travel together.
+
 ## Capture useful context
 
 Record decisions, preferences, evidence, open questions and handoffs with their source, date and confidence where useful. Keep provenance clear: distinguish a user's decision from an observation, inference or imported claim. Prefer a concise durable record over a transcript dump. Avoid duplicates, low-value activity logs, and repeating facts already maintained in a canonical item. Do not create duplicate status/priority fields when the instance already represents those concepts with categories. For tracked project tasks, follow the project's established human-readable reference-label convention and preserve existing aliases. Ordinary knowledge notes do not need task numbers.
@@ -29,6 +40,8 @@ The service retains bounded derived metadata, not a durable audit ledger or exac
 ## Portable memory workflow
 
 The explicit directory-import workflow accepts a selected directory using the `directory`, `okf`, `codex` or `claude` adapter, writes an inspectable local plan, and supports journaled apply/resume/report plus a namespace-scoped readable export. Use the [memory migration guide](https://github.com/cubiculum-ai/tractanda/blob/main/docs/memory-migration.md) for exact CLI arguments and format limitations. Confirm the installed client exposes these commands before relying on them.
+
+Treat source compatibility as a staged check. `tractanda_info` and the served MCP references describe the connected server's tools and protocol; the `memory`, `import` and `export-memory` workflows are local CLI commands, not MCP tools such as `tractanda_recall` or `tractanda_remember`. Check the installed CLI's command surface, then preview only a user-selected source directory and inspect its plan and diagnostics before applying anything. An OKF v0.2 or selected Markdown/text adapter is not proof of compatibility with another agent's native database, transcript store, skills, or automatic writer. For an unsupported source format, preserve the original and use a supported generic directory projection only when that limited interpretation is useful; do not claim semantic equivalence. A source from another agent-memory product (including a future Fulcra-style export) needs its own format-specific adapter or verified conversion before its fields can be treated as understood.
 
 This workflow does not scan Codex or Claude home directories, import a user's private corpus without selection, or redirect native memory writers. Keep source files and existing memory settings through the real Raven-to-Starlet fresh-session handoff. Resume uncertain writes from the same private journal and destination account; a fresh preview is not an exact retry. Review `incomplete`, `duplicate`, `conflict` and `tombstone` outcomes explicitly. Default portable recall includes selected OKF status, freshness, links and provenance claims without bulk raw import metadata. Recall omits recognized incomplete source imports, counts them in `skippedIncompleteImports` and reports truncation; an incomplete imported profile or checkpoint fails recall. Imported author and verification fields are claims, not Tractanda identity or permissions. OKF tags are retained as data/category proposals; they do not automatically create categories or assign Items. Computation declarations remain inert and are not executed.
 
