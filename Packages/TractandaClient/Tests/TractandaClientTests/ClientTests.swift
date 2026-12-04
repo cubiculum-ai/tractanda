@@ -613,13 +613,16 @@ func object(_ value: some Encodable) throws -> Any {
     let bytes = try JSON.encode(status)
     #expect(bytes.count < 4096)
     let value = try JSONSerialization.jsonObject(with: bytes)
+    var quiet = status
+    quiet.noProgressWarning = true
+    let quietValue = try JSONSerialization.jsonObject(with: JSON.encode(quiet))
     let transport = ScriptedTransport([
-        try reply("TractandaStore/rebuild", value), try reply("TractandaStore/rebuildStatus", value),
+        try reply("TractandaStore/rebuild", value), try reply("TractandaStore/rebuildStatus", quietValue),
         try reply("TractandaStore/rebuildCancel", value),
     ])
     let client = ItemClient(transport: transport)
     #expect(try await client.beginStoreRebuild(operationID: "rebuild-intent") == status)
-    #expect(try await client.storeRebuildStatus(jobID: status.jobID) == status)
+    #expect(try await client.storeRebuildStatus(jobID: status.jobID) == quiet)
     #expect(try await client.cancelStoreRebuild(jobID: status.jobID) == status)
     let sent = await transport.requests
     let begin = try JSONSerialization.jsonObject(with: sent[0]) as! [String: Any]

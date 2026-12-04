@@ -158,33 +158,39 @@ final class RebuildJournal: @unchecked Sendable {
 final class RebuildControl: @unchecked Sendable {
     private let lock = NSLock()
     private let journal: RebuildJournal
+    private let uptime: @Sendable () -> TimeInterval
     private let publicationAuthority: @Sendable () throws -> Void
     private var value: StoreRebuildStatus
-    private var lastProgress = ProcessInfo.processInfo.systemUptime
-    private var lastPersistence = ProcessInfo.processInfo.systemUptime
-    private var cancellation: String?
+    private var lastProgress: TimeInterval
+    private var lastPersistence: TimeInterval
+    private var cancellationRequested = false
     init(
         status: StoreRebuildStatus, journal: RebuildJournal,
+        uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         publicationAuthority: @escaping @Sendable () throws -> Void = {}
     ) throws {
         value = status
         self.journal = journal
+        self.uptime = uptime
         self.publicationAuthority = publicationAuthority
+        let started = uptime()
+        lastProgress = started
+        lastPersistence = started
         try journal.save(status)
     }
     var status: StoreRebuildStatus {
         lock.lock()
         defer { lock.unlock() }
-        return value
+        var observed = value
+        if observed.state == "queued" || observed.state == "running" {
+            observed.noProgressWarning = uptime() - lastProgress >= observed.noProgressTimeoutSeconds
+        }
+        return observed
     }
     private func checkLocked() throws {
-        if let cancellation {
+        if cancellationRequested {
             throw TractandaError(
-                cancellation, "Rebuild stopped; incomplete indexes require completed recovery.")
-        }
-        if ProcessInfo.processInfo.systemUptime - lastProgress > value.noProgressTimeoutSeconds {
-            cancellation = "rebuildNoProgress"
-            throw TractandaError("rebuildNoProgress", "Rebuild exceeded its configured no-progress interval.")
+                "cancelled", "Rebuild stopped; incomplete indexes require completed recovery.")
         }
     }
     func authorizePublication() throws {
@@ -196,18 +202,12 @@ final class RebuildControl: @unchecked Sendable {
         defer { lock.unlock() }
         try checkLocked()
     }
-    /// Actual graph VM/page/queue work advances liveness without pretending it projected items.
+    /// Actual graph VM/page/queue work updates activity without changing item and record counts.
     func graphProgress() throws {
         lock.lock()
         defer { lock.unlock() }
         try checkLocked()
-        let now = ProcessInfo.processInfo.systemUptime
-        lastProgress = now
-        if now - lastPersistence >= 1 {
-            value.updatedAt = Timestamp.now()
-            try journal.save(value)
-            lastPersistence = now
-        }
+        try recordProgressLocked()
     }
     func pulse(
         phase: String? = nil, records: Int64 = 0, originalBytes: Int64 = 0, pages: Int64 = 0,
@@ -216,14 +216,6 @@ final class RebuildControl: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         try checkLocked()
-        let advanced =
-            (phase != nil && phase != value.phase) || records > 0 || originalBytes > 0 || pages > 0
-            || items > 0 || durabilityEntries > 0
-        if let phase { value.phase = phase }
-        if phase == "verifyingCanonicalClosure" {
-            value.indexTrusted = false
-            value.requiresRecovery = true
-        }
         for (current, delta) in [
             (value.recordsVerified, records), (value.originalBytesVerified, originalBytes),
             (value.documentPagesVerified, pages), (value.itemsProjected, items),
@@ -233,31 +225,40 @@ final class RebuildControl: @unchecked Sendable {
                 throw TractandaError("resourceLimit", "Rebuild progress count overflowed.")
             }
         }
+        let phaseChanged = phase.map { $0 != value.phase } ?? false
+        guard
+            phaseChanged || records > 0 || originalBytes > 0 || pages > 0
+                || items > 0 || durabilityEntries > 0
+        else { return }
+        if let phase { value.phase = phase }
+        if phase == "verifyingCanonicalClosure" {
+            value.indexTrusted = false
+            value.requiresRecovery = true
+        }
         value.durabilityEntriesChecked += durabilityEntries
         value.itemsProjected += items
         value.recordsVerified += records
         value.originalBytesVerified += originalBytes
         value.documentPagesVerified += pages
-        value.updatedAt = Timestamp.now()
-        if advanced { lastProgress = ProcessInfo.processInfo.systemUptime }
         if value.state == "queued", phase != nil { value.state = "running" }
-        if phase != nil || lastProgress - lastPersistence >= 1 {
+        try recordProgressLocked(phaseChanged: phaseChanged)
+    }
+    private func recordProgressLocked(phaseChanged: Bool = false) throws {
+        let now = uptime()
+        lastProgress = now
+        if phaseChanged || now - lastPersistence >= 1 {
+            value.updatedAt = Timestamp.now()
             try journal.save(value)
-            lastPersistence = lastProgress
+            lastPersistence = now
         }
     }
-    func cancel(code: String = "cancelled", onlyIfStalled: Bool = false) throws {
+    func cancel() throws {
         lock.lock()
         defer { lock.unlock() }
         guard !value.isTerminal else { return }
-        if onlyIfStalled,
-            ProcessInfo.processInfo.systemUptime - lastProgress <= value.noProgressTimeoutSeconds
-        {
-            return
-        }
-        cancellation = code
+        cancellationRequested = true
         value.state = "stopping"
-        value.errorCode = code
+        value.errorCode = "cancelled"
         value.updatedAt = Timestamp.now()
         try journal.save(value)
     }
@@ -271,14 +272,17 @@ final class RebuildControl: @unchecked Sendable {
     func finish(error: Error?, indexTrusted: Bool) throws {
         lock.lock()
         defer { lock.unlock() }
+        let errorCode = error.map { error in
+            if error is CancellationError { return "cancelled" }
+            return (error as? TractandaError)?.code ?? "rebuildFailed"
+        }
         value.state =
-            error == nil
-            ? "completed" : ((error as? TractandaError)?.code == "cancelled" ? "cancelled" : "failed")
+            errorCode == nil ? "completed" : (errorCode == "cancelled" ? "cancelled" : "failed")
         value.phase =
             error == nil ? "complete" : (indexTrusted ? "stoppedWithTrustedIndex" : "recoveryRequired")
         value.indexTrusted = indexTrusted
         value.requiresRecovery = !indexTrusted
-        value.errorCode = error.map { ($0 as? TractandaError)?.code ?? "rebuildFailed" }
+        value.errorCode = errorCode
         value.updatedAt = Timestamp.now()
         try journal.save(value)
     }

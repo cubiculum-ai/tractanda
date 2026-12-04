@@ -33,11 +33,11 @@ public enum DoclingBlockKind: String, Codable, Sendable {
     case table = "otsl"
 }
 
-/// Only a rectangular grid without OTSL span tokens is supported by this prototype.
 public enum DoclingTableCellKind: String, Codable, Sendable {
     case data = "fcel"
     case columnHeader = "ched"
     case rowHeader = "rhed"
+    case cornerHeader = "corn"
     case sectionRow = "srow"
     case empty = "ecel"
 }
@@ -45,15 +45,22 @@ public enum DoclingTableCellKind: String, Codable, Sendable {
 public struct DoclingTableCell: Codable, Equatable, Sendable {
     public let kind: DoclingTableCellKind
     public let text: String
+    public let rowSpan: Int?
+    public let columnSpan: Int?
 
-    public init(kind: DoclingTableCellKind, text: String) throws {
+    public init(kind: DoclingTableCellKind, text: String, rowSpan: Int? = nil, columnSpan: Int? = nil) throws
+    {
         self.kind = kind
         self.text = text
+        self.rowSpan = rowSpan
+        self.columnSpan = columnSpan
         try validate()
     }
 
     public func validate() throws {
         guard text.utf8.count <= DoclingParsedPage.maximumTextBytes,
+            rowSpan.map({ (2...32).contains($0) }) ?? true,
+            columnSpan.map({ (2...32).contains($0) }) ?? true,
             kind != .empty || text.isEmpty
         else { throw TractandaError("invalidDocumentOutput", "Invalid document table cell.") }
     }
@@ -97,7 +104,36 @@ public struct DoclingBlock: Codable, Equatable, Sendable {
                 let columns = table.first?.count, (1...32).contains(columns),
                 table.allSatisfy({ $0.count == columns })
             else { throw TractandaError("unsupportedDocumentOutput", "Unsupported document table grid.") }
-            for row in table { for cell in row { try cell.validate() } }
+            for row in table {
+                for cell in row { try cell.validate() }
+            }
+            var covered = Set<Int>()
+            for (r, row) in table.enumerated() {
+                for (c, cell) in row.enumerated() {
+                    let key = r * columns + c
+                    if covered.contains(key) {
+                        guard cell.kind == .empty, cell.text.isEmpty, cell.rowSpan == nil,
+                            cell.columnSpan == nil
+                        else {
+                            throw TractandaError("invalidDocumentOutput", "Overlapping document table spans.")
+                        }
+                        continue
+                    }
+                    let height = cell.rowSpan ?? 1
+                    let width = cell.columnSpan ?? 1
+                    guard height <= table.count - r, width <= columns - c else {
+                        throw TractandaError("invalidDocumentOutput", "Document table span is out of bounds.")
+                    }
+                    for rowIndex in r..<(r + height) {
+                        for columnIndex in c..<(c + width) where rowIndex != r || columnIndex != c {
+                            guard covered.insert(rowIndex * columns + columnIndex).inserted else {
+                                throw TractandaError(
+                                    "invalidDocumentOutput", "Overlapping document table spans.")
+                            }
+                        }
+                    }
+                }
+            }
             let rendered = table.map { $0.map(\.text).joined(separator: "\t") }.joined(separator: "\n")
             guard text.utf8.elementsEqual(rendered.utf8) else {
                 throw TractandaError("invalidDocumentOutput", "Document table text does not match cells.")
@@ -115,18 +151,55 @@ public struct DoclingParsedPage: Codable, Equatable, Sendable {
     public static let maximumTextBytes = 64 * 1024
     public static let maximumBlocks = 512
     public let rawDocTags: String
+    public let rawDocLang: String?
     public let blocks: [DoclingBlock]
     public let text: String
 
     public init(rawDocTags: String, blocks: [DoclingBlock], text: String) throws {
         self.rawDocTags = rawDocTags
+        self.rawDocLang = nil
         self.blocks = blocks
         self.text = text
         try validate()
     }
 
+    public init(rawDocLang: String, blocks: [DoclingBlock], text: String) throws {
+        self.rawDocTags = ""
+        self.rawDocLang = rawDocLang
+        self.blocks = blocks
+        self.text = text
+        try validate()
+    }
+
+    private enum CodingKeys: String, CodingKey { case rawDocTags, rawDocLang, blocks, text }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard c.contains(.rawDocTags) != c.contains(.rawDocLang) else {
+            throw TractandaError("invalidDocumentOutput", "A parsed page requires one transcript format.")
+        }
+        let blocks = try c.decode([DoclingBlock].self, forKey: .blocks)
+        let text = try c.decode(String.self, forKey: .text)
+        if c.contains(.rawDocLang) {
+            try self.init(rawDocLang: c.decode(String.self, forKey: .rawDocLang), blocks: blocks, text: text)
+        } else {
+            try self.init(rawDocTags: c.decode(String.self, forKey: .rawDocTags), blocks: blocks, text: text)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if let rawDocLang {
+            try c.encode(rawDocLang, forKey: .rawDocLang)
+        } else {
+            try c.encode(rawDocTags, forKey: .rawDocTags)
+        }
+        try c.encode(blocks, forKey: .blocks)
+        try c.encode(text, forKey: .text)
+    }
+
     public func validate() throws {
-        guard rawDocTags.utf8.count <= Self.maximumRawBytes,
+        guard (rawDocLang ?? rawDocTags).utf8.count <= Self.maximumRawBytes,
             text.utf8.count <= Self.maximumTextBytes, blocks.count <= Self.maximumBlocks
         else { throw TractandaError("resourceLimit", "Document page exceeds its output budget.") }
         var expectedOffset = 0
@@ -193,9 +266,9 @@ public struct DocumentPageGeometry: Codable, Equatable, Sendable {
 
     /// Current extraction removes synthetic fit margins with outward rounding.
     /// At most one fractional edge sample remains on each side of the content.
-    public func validateContentCrop() throws {
+    public func validateContentCrop(requireMaximumEdge: Bool = true) throws {
         try validate()
-        guard max(canvasWidth, canvasHeight) == 2048, contentLeft < 1, contentTop < 1,
+        guard !requireMaximumEdge || max(canvasWidth, canvasHeight) == 2048, contentLeft < 1, contentTop < 1,
             Double(canvasWidth) - contentLeft - contentWidth < 1,
             Double(canvasHeight) - contentTop - contentHeight < 1
         else { throw TractandaError("invalidDocumentOutput", "Document canvas is not the content crop.") }

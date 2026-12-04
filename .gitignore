@@ -52,6 +52,7 @@ node_modules/
 *.pdf
 *.PDF
 !/Packages/TractandaDocuments/Tests/DoclingRasterTests/Fixtures/three-pages.pdf
+!/Packages/TractandaDocuments/Tests/DoclingRasterTests/Fixtures/trial-inline.pdf
 
 # The Docling raster suite uses one generated three-page vector PDF fixture.
 # Keep all other PDFs ignored as private/reference inputs.

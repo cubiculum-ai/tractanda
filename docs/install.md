@@ -166,23 +166,9 @@ A new release uses a new directory. Reinstalling the same release pauses registe
 
 ## Bundled native document extraction
 
-A configured macOS arm64 release includes `tractanda-document-converter` and the pinned artifact
-metadata for `ibm-granite/granite-docling-258M-mlx` at revision
-`a8b999991fe8c521a0cec749973414eaaf823731`. Standard packages omit its 14 weights/metadata
-files (640,444,815 bytes total, about 610.8 MiB). On first configured use, the worker fetches
-missing files from that fixed revision and checks the manifest's exact sizes and SHA-256 hashes.
-The optional full/offline package can carry all 14 files and verifies them against the same
-manifest. Build scripts never download model weights. Pinned SwiftPM source dependency
-resolution remains part of the normal explicitly requested release build.
+New instances with document extraction default to Granite Docling V2 500M. Use `--document-profile v2-2b` with Setup to select the larger model, or `--document-profile 258m` for the older DocTags producer. Package upgrades preserve the instance’s existing choice. The service downloads its selected model and verifies every file against the pinned catalog. See [model selection and migration](attachment-cli.md#selecting-a-document-model) for the commands to change an existing instance and inspect readiness.
 
-The data-only `documentExtraction` descriptor records converter identity, worker protocol,
-model revision/manifest hash and exact runtime source provenance. Source-based helpers
-use the selected vmlx/MLX identities and reviewed qualification; older packages retain their
-GELU patch identity/hash. See [runtime source selection](runtime-sources.md). The shared `models/manifest.json` lists both models' fixed-revision files;
-the ordinary bundle inventory hashes that manifest and any weights included in a full package.
-Shared MLX resource bundle names must have identical contents and modes;
-assembly rejects collisions. The converter uses the same dependency, signing, installer,
-notarization and verification pipeline as the other executables. Model Apache 2.0 attribution,
+The bundle records the exact model and runtime provenance for each supported producer. The installed `models/manifest.json` lists embeddings, 258M and both V2 checkpoints. A saved page read from a peer needs reader support for its format; the recipient can use the saved text without fetching the producing model. Model Apache 2.0 attribution,
 runtime notices and Pillow licensing accompany the payload.
 
 The installer owns the daemon's converter/model paths inside the immutable release. Each
@@ -209,6 +195,8 @@ cluster, install a compatible reader on every member before enabling
 `tractanda.document-contextual-pages.v1` with `tractanda cluster enable-feature`. Until
 activation the cluster writes pages using the earlier 1,024-token budget. Each page of a
 multipage document has its own budget.
+
+The separate cluster feature `tractanda.document-searchable-blocks.v1` enables PDF text-layer extraction and partially readable OCR pages. Install a supporting reader on every member before enabling it. An upgraded standalone store can use it directly. Existing extractions keep their saved output until a new extraction is requested.
 
 Current Debian
 packages include the local document runtime and pinned model manifest. Standard packages download

@@ -528,15 +528,12 @@ struct PeerExchangeCompatibility: Sendable {
             requirement.storeID == storeID
         else { throw invalid() }
         let current = CanonicalFormatSupport.current
-        if requirement.capabilities.contains(CanonicalFormatSupport.contextualPages) {
-            return try .init(support: current, requirement: requirement)
-        }
+        let gated = CanonicalFormatSupport.readerFirstPageFeatures.map(\.id)
+        let inactive = Set(gated).subtracting(requirement.capabilities)
         let initial = CanonicalFormatSupport(
             readerLevel: current.readerLevel, writerLevel: current.writerLevel,
             read: current.read, write: current.write, capabilities: current.capabilities,
-            writeCapabilities: current.writeCapabilities.filter {
-                $0 != CanonicalFormatSupport.contextualPages
-            })
+            writeCapabilities: current.writeCapabilities.filter { !inactive.contains($0) })
         return try .init(support: initial, requirement: requirement)
     }
     static func invalid() -> TractandaError {

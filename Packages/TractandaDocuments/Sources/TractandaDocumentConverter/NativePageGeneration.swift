@@ -55,11 +55,10 @@ struct NativePageGeneration {
     }
 
     func convert(
-        _ raster: DocumentRasterPage, context: ModelContext,
+        _ raster: DocumentRasterPage, context: ModelContext, allowPartialBlocks: Bool = false,
         progress: (String, Int64, Int64) throws -> Void
     ) async throws -> Outcome {
-        let eos = 100257
-        try require(context.configuration.eosTokenIds == [eos], "Pinned document EOS differs.")
+        let eos = PinnedDocumentAssets.eosToken
         let processor = NativeDocumentInput(
             tokenizer: context.tokenizer, traceDirectory: nil, comparisonDirectory: nil)
         let height = raster.rgb.height
@@ -138,10 +137,16 @@ struct NativePageGeneration {
 
         let whole = try await attempt(DoclingPageRegions.wholePage(height: height))
         var result: (raw: String, tokens: Int, breaks: [Int]?)?
+        var partialBlocks: Bool?
         var failureCode = "truncatedDocumentOutput"
         if whole.stoppedNormally, whole.rawDocTags.contains("</doctag>") {
             if (try? DoclingDocTagsParser.parse(whole.rawDocTags)) != nil {
                 result = (whole.rawDocTags, whole.generatedTokens, nil)
+            } else if allowPartialBlocks,
+                (try? DoclingDocTagsParser.parseReadableBlocks(whole.rawDocTags)) != nil
+            {
+                result = (whole.rawDocTags, whole.generatedTokens, nil)
+                partialBlocks = true
             } else {
                 failureCode = "unsupportedDocumentOutput"
             }
@@ -157,7 +162,7 @@ struct NativePageGeneration {
                 pageNumber: raster.pageNumber, geometry: raster.geometry,
                 rasterSHA256: sha256(raster.rgb.bytes),
                 rawDocTags: recovered.raw, generatedTokens: recovered.tokens, stopReason: "stop",
-                regionBreaks: recovered.breaks)
+                regionBreaks: recovered.breaks, partialBlocks: partialBlocks)
         }
         return Outcome(page: page, failureCode: page == nil ? failureCode : nil, attempts: attempted)
     }

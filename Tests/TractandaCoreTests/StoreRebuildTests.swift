@@ -5,6 +5,14 @@ import XCTest
 @testable import TractandaCore
 
 final class StoreRebuildTests: XCTestCase, @unchecked Sendable {
+    private final class Uptime: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seconds: TimeInterval = 0
+
+        func now() -> TimeInterval { lock.withLock { seconds } }
+        func advance(by interval: TimeInterval) { lock.withLock { seconds += interval } }
+    }
+
     private actor Gate {
         var entered = false
         var released = false
@@ -264,23 +272,122 @@ final class StoreRebuildTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(copied)
         await coordinator.close()
     }
-    func testDurabilityEntriesAdvanceBeyondNoProgressInterval() throws {
+    func testOnlineRebuildCompletesAfterLongCanonicalSync() async throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = try ItemStore(root: root)
-        _ = try store.commit(CommitRequest(classID: "Item", operationID: "item"))
-        let journal = RebuildJournal(root: root, ownerUID: getuid())
-        let initial = StoreRebuildStatus(
-            jobID: try UUID.makeVersion1().uuidString.lowercased(),
-            operationID: "sync-progress", updatedAt: Timestamp.now(), noProgressTimeoutSeconds: 0.2)
-        let control = try RebuildControl(status: initial, journal: journal)
-        store.afterCanonicalSyncEntryForTesting = { Thread.sleep(forTimeInterval: 0.03) }
-        let started = ProcessInfo.processInfo.systemUptime
-        try store.rebuildIndex(control: control)
-        XCTAssertGreaterThan(ProcessInfo.processInfo.systemUptime - started, 0.2)
-        XCTAssertGreaterThan(control.status.durabilityEntriesChecked, 5)
-        XCTAssertTrue(store.isCanonicalTrusted)
+        _ = try ItemStore.initializeFresh(root: root)
+        do {
+            let store = try ItemStore.openInitialized(root: root)
+            _ = try store.commit(CommitRequest(classID: "Item", operationID: "item"))
+        }
+        let clock = Uptime()
+        let coordinator = try await ServiceCoordinator(
+            opening: root, embeddingProviderForTesting: nil, requireInitializedStore: true,
+            rebuildUptime: { clock.now() })
+        let entered = expectation(description: "Canonical synchronization is in progress")
+        let release = DispatchSemaphore(value: 0)
+        let once = NSLock()
+        nonisolated(unsafe) var didEnter = false
+        try await coordinator.setCanonicalSyncHookForTesting {
+            let first = once.withLock {
+                let first = !didEnter
+                didEnter = true
+                return first
+            }
+            if first {
+                entered.fulfill()
+                _ = release.wait(timeout: .now() + 5)
+            }
+        }
+        let begin = try request(root, "TractandaStore/rebuild", ["operationID": "sync-progress"])
+        let started = try status(await coordinator.handle(begin, forUID: getuid()))
+        await fulfillment(of: [entered], timeout: 3)
+        let query = try request(root, "TractandaStore/rebuildStatus", ["jobID": started.jobID])
+        let before = try status(await coordinator.handle(query, forUID: getuid()))
+        XCTAssertEqual(before.phase, "synchronizingCanonicalDurability")
+        XCTAssertEqual(before.noProgressTimeoutSeconds, 120)
+        XCTAssertEqual(before.noProgressWarning, false)
+        clock.advance(by: 121)
+        let quiet = try status(await coordinator.handle(query, forUID: getuid()))
+        XCTAssertEqual(quiet.state, "running")
+        XCTAssertEqual(quiet.noProgressWarning, true)
+        XCTAssertEqual(quiet.updatedAt, before.updatedAt)
+        XCTAssertEqual(quiet.durabilityEntriesChecked, before.durabilityEntriesChecked)
+        XCTAssertNil(quiet.errorCode)
+        release.signal()
+        let final = try await finished(coordinator, root: root, uid: getuid())
+        XCTAssertEqual(final.state, "completed")
+        XCTAssertNil(final.noProgressWarning)
+        XCTAssertGreaterThan(final.durabilityEntriesChecked, before.durabilityEntriesChecked)
+        XCTAssertTrue(final.indexTrusted)
+        XCTAssertFalse(StoreCheckpoint.isDirty(root: root))
+        await coordinator.close()
     }
+
+    func testLongCanonicalSyncFailurePreservesItsCause() async throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try ItemStore.initializeFresh(root: root)
+        let clock = Uptime()
+        let coordinator = try await ServiceCoordinator(
+            opening: root, embeddingProviderForTesting: nil, requireInitializedStore: true,
+            rebuildUptime: { clock.now() })
+        try await coordinator.setCanonicalSyncHookForTesting {
+            clock.advance(by: 121)
+            throw TractandaError("injectedSyncFailure", "Canonical synchronization failed.")
+        }
+        _ = try await coordinator.handle(
+            request(root, "TractandaStore/rebuild", ["operationID": "sync-failure"]), forUID: getuid())
+        let final = try await finished(coordinator, root: root, uid: getuid())
+        XCTAssertEqual(final.state, "failed")
+        XCTAssertEqual(final.errorCode, "injectedSyncFailure")
+        XCTAssertNil(final.noProgressWarning)
+        XCTAssertTrue(final.requiresRecovery)
+        XCTAssertTrue(StoreCheckpoint.isDirty(root: root))
+        await coordinator.close()
+    }
+
+    func testCoordinatorCloseRequestsStopBeforeWaitingForStoreQueue() async throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try ItemStore.initializeFresh(root: root)
+        let coordinator = try await ServiceCoordinator(opening: root)
+        let entered = expectation(description: "Canonical synchronization is in progress")
+        let release = DispatchSemaphore(value: 0)
+        let once = NSLock()
+        nonisolated(unsafe) var didEnter = false
+        try await coordinator.setCanonicalSyncHookForTesting {
+            let first = once.withLock {
+                let first = !didEnter
+                didEnter = true
+                return first
+            }
+            if first {
+                entered.fulfill()
+                _ = release.wait(timeout: .now() + 5)
+            }
+        }
+        _ = try await coordinator.handle(
+            request(root, "TractandaStore/rebuild", ["operationID": "close"]), forUID: getuid())
+        await fulfillment(of: [entered], timeout: 3)
+        let closing = Task { await coordinator.close() }
+        let journal = RebuildJournal(root: root, ownerUID: getuid())
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        var state = try journal.load()?.state
+        while state != "stopping", ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+            state = try journal.load()?.state
+        }
+        XCTAssertEqual(state, "stopping")
+        release.signal()
+        await closing.value
+        let final = try XCTUnwrap(journal.load())
+        XCTAssertEqual(final.state, "cancelled")
+        XCTAssertEqual(final.errorCode, "cancelled")
+        XCTAssertTrue(final.requiresRecovery)
+        XCTAssertTrue(StoreCheckpoint.isDirty(root: root))
+    }
+
     func testSessionAuthorizationStatusAndCancellationBypassOccupiedQueue() async throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -289,7 +396,10 @@ final class StoreRebuildTests: XCTestCase, @unchecked Sendable {
             let store = try ItemStore.openInitialized(root: root)
             _ = try store.commit(CommitRequest(classID: "Item", operationID: "item"))
         }
-        let coordinator = try await ServiceCoordinator(opening: root)
+        let clock = Uptime()
+        let coordinator = try await ServiceCoordinator(
+            opening: root, embeddingProviderForTesting: nil, requireInitializedStore: true,
+            rebuildUptime: { clock.now() })
         let sessions = SessionAuthority(coordinator: coordinator)
         let session = try await sessions.issue(forUID: getuid())
         let entered = expectation(description: "Canonical fsync holds Store queue")
@@ -310,6 +420,7 @@ final class StoreRebuildTests: XCTestCase, @unchecked Sendable {
             await coordinator.handle(
                 request(root, "TractandaStore/rebuild", ["operationID": "http-auth"]), forUID: getuid()))
         await fulfillment(of: [entered], timeout: 3)
+        clock.advance(by: 121)
         let responded = expectation(description: "HTTP session dispatch bypasses occupied Store queue")
         let authenticated = Task {
             let result = try await sessions.dispatch(
@@ -320,6 +431,7 @@ final class StoreRebuildTests: XCTestCase, @unchecked Sendable {
         await fulfillment(of: [responded], timeout: 1)
         let current = try await authenticated.value
         XCTAssertGreaterThan(current.durabilityEntriesChecked, 0)
+        XCTAssertEqual(current.noProgressWarning, true)
         let cancelResponded = expectation(description: "HTTP session cancel is available")
         let cancelling = Task {
             let result = try await sessions.dispatch(
@@ -330,6 +442,7 @@ final class StoreRebuildTests: XCTestCase, @unchecked Sendable {
         await fulfillment(of: [cancelResponded], timeout: 1)
         let cancelled = try await cancelling.value
         XCTAssertEqual(cancelled.state, "stopping")
+        XCTAssertNil(cancelled.noProgressWarning)
         released.signal()
         let final = try await finished(coordinator, root: root, uid: getuid())
         XCTAssertEqual(final.state, "cancelled")
@@ -337,32 +450,48 @@ final class StoreRebuildTests: XCTestCase, @unchecked Sendable {
         await sessions.close()
         await coordinator.close()
     }
-    func testNoTotalDeadlineMeaningfulProgressAndInterruptedJournalRecovery() throws {
+    func testLongSilenceIsAdvisoryAndOnlyMeaningfulProgressClearsIt() throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }
         do { _ = try ItemStore(root: root) }
         let journal = RebuildJournal(root: root, ownerUID: getuid())
-        let status = StoreRebuildStatus(
+        let initial = StoreRebuildStatus(
             jobID: try UUID.makeVersion1().uuidString.lowercased(), operationID: "progress",
-            updatedAt: Timestamp.now(), noProgressTimeoutSeconds: 0.08)
-        let control = try RebuildControl(status: status, journal: journal)
-        for _ in 0..<8 {
-            Thread.sleep(forTimeInterval: 0.02)
-            try control.pulse(records: 1)
-        }
-        XCTAssertEqual(
-            control.status.recordsVerified, 8, "Total duration may exceed the no-progress interval")
-        Thread.sleep(forTimeInterval: 0.04)
-        try control.pulse()  // An unchanged heartbeat is not meaningful progress.
-        Thread.sleep(forTimeInterval: 0.05)
-        XCTAssertThrowsError(try control.check()) {
-            XCTAssertEqual(($0 as? TractandaError)?.code, "rebuildNoProgress")
-        }
-        try journal.save(status)
+            updatedAt: Timestamp.now())
+        let clock = Uptime()
+        let control = try RebuildControl(status: initial, journal: journal, uptime: { clock.now() })
+        XCTAssertEqual(control.status.noProgressWarning, false)
+        clock.advance(by: 120)
+        try control.check()
+        try control.pulse()
+        try control.pulse(phase: "draining")
+        XCTAssertEqual(control.status.noProgressWarning, true)
+        XCTAssertEqual(control.status.updatedAt, initial.updatedAt)
+        XCTAssertEqual(try journal.load(), initial)
+        try control.pulse(phase: "verifyingCanonicalClosure", records: 1)
+        XCTAssertEqual(control.status.noProgressWarning, false)
+        XCTAssertEqual(try journal.load()?.recordsVerified, 1)
+        XCTAssertNil(try journal.load()?.noProgressWarning)
+        clock.advance(by: 121)
+        XCTAssertEqual(control.status.noProgressWarning, true)
+        try control.pulse(originalBytes: 16)
+        XCTAssertEqual(control.status.noProgressWarning, false)
+        XCTAssertEqual(try journal.load()?.originalBytesVerified, 16)
+
         let restored = try XCTUnwrap(journal.recoverInterrupted(indexTrusted: true))
         XCTAssertEqual(restored.state, "interruptedRecovered")
         XCTAssertEqual(restored.phase, "startupRecoveryCompleted")
         XCTAssertFalse(restored.requiresRecovery)
+        XCTAssertNil(restored.noProgressWarning)
+
+        var historicalFailure = initial
+        historicalFailure.state = "failed"
+        historicalFailure.errorCode = "rebuildNoProgress"
+        try journal.save(historicalFailure)
+        let recovered = try XCTUnwrap(journal.recoverInterrupted(indexTrusted: true))
+        XCTAssertEqual(recovered.state, "failed")
+        XCTAssertEqual(recovered.errorCode, "rebuildNoProgress")
+        XCTAssertTrue(recovered.indexTrusted)
     }
 
     func testNativeCancellationDuringGraphWorkSurvivesGCDBoundary() async throws {
@@ -408,25 +537,22 @@ final class StoreRebuildTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(recovered.isCanonicalTrusted)
     }
 
-    func testGraphWorkAdvancesLivenessWithoutFakingProjectionCounters() throws {
+    func testGraphWorkClearsActivityWarningWithoutIncreasingProjectionCounters() throws {
         let root = try root()
         defer { try? FileManager.default.removeItem(at: root) }
         do { _ = try ItemStore(root: root) }
         let initial = StoreRebuildStatus(
             jobID: try UUID.makeVersion1().uuidString.lowercased(), operationID: "graph-progress",
-            updatedAt: Timestamp.now(), noProgressTimeoutSeconds: 0.08)
+            updatedAt: Timestamp.now())
+        let clock = Uptime()
         let control = try RebuildControl(
-            status: initial, journal: RebuildJournal(root: root, ownerUID: getuid()))
+            status: initial, journal: RebuildJournal(root: root, ownerUID: getuid()), uptime: { clock.now() })
         try control.pulse(phase: "validatingRevisionGraph")
-        for _ in 0..<8 {
-            Thread.sleep(forTimeInterval: 0.02)
-            try control.graphProgress()
-        }
+        clock.advance(by: 121)
+        XCTAssertEqual(control.status.noProgressWarning, true)
+        try control.graphProgress()
+        XCTAssertEqual(control.status.noProgressWarning, false)
         XCTAssertEqual(control.status.itemsProjected, 0)
         XCTAssertEqual(control.status.recordsVerified, 0)
-        Thread.sleep(forTimeInterval: 0.10)
-        XCTAssertThrowsError(try control.graphProgress()) {
-            XCTAssertEqual(($0 as? TractandaError)?.code, "rebuildNoProgress")
-        }
     }
 }

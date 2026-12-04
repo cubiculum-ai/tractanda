@@ -42,7 +42,8 @@
             let backend: String
             let runtimeBaseRevision: String
             let runtimeSource: RuntimeSource?
-            let modelAssetsSHA256: String
+            let modelAssetsSHA256: String?
+            let modelProfiles: [String: ModelProfile]?
             let preprocessing: String
             let parser: String
             let sourceRevisions: [String: String]
@@ -52,11 +53,13 @@
             let privateDependencies: [PrivateDependency]
             let osDependencies: [OSDependency]
         }
+        struct ModelProfile: Decodable {
+            let assetsPath: String
+            let assetsSHA256: String
+            let identity: DocumentConverterIdentity
+        }
         static let relativePath = "lib/tractanda/document-native-closure.json"
-        static func active() throws -> String {
-            guard let expected = ApprovedLinuxDocumentClosure.activeSHA256 else {
-                throw TractandaError("documentConverter", "Linux native document closure is not admitted")
-            }
+        static func active(profile: DocumentModelProfile = .granite258M) throws -> String {
             #if arch(x86_64)
                 let architecture = "amd64"
             #elseif arch(arm64)
@@ -64,6 +67,28 @@
             #else
                 throw TractandaError("documentConverter", "Unsupported Linux document architecture")
             #endif
+            if profile.isDocLang
+                || RuntimeBuildIdentity.runtimeCodeSHA256
+                    == DocumentConverterIdentity.graniteV2RuntimeCodeSHA256
+            {
+                guard
+                    let expected = LinuxDocLangClosureCommitments.digest(
+                        architecture: architecture, baseline: .compiled)
+                else {
+                    throw TractandaError("documentConverter", "Linux DocLang closure is not admitted")
+                }
+                let prefix = LinuxDocLangClosureCommitments.installPrefix
+                let executable = try FileManager.default.destinationOfSymbolicLink(atPath: "/proc/self/exe")
+                try require(
+                    executable == prefix + "/bin/tractanda-document-converter",
+                    "Linux DocLang converter is outside its compiled prefix")
+                return try verify(
+                    prefix: prefix, expected: expected, architecture: architecture,
+                    owner: 0, multiProfile: true)
+            }
+            guard let expected = ApprovedLinuxDocumentClosure.activeSHA256 else {
+                throw TractandaError("documentConverter", "Linux native document closure is not admitted")
+            }
             // Core must verify the same closure before launching the worker and add
             // this actual verified digest to its existing job configuration hash.
             let verified = try verify(
@@ -74,7 +99,10 @@
                 "Linux converter identity has not been admitted")
             return verified
         }
-        static func verify(prefix: String, expected: String, architecture: String, owner: UInt32) throws
+        static func verify(
+            prefix: String, expected: String, architecture: String, owner: UInt32,
+            multiProfile: Bool = false
+        ) throws
             -> String
         {
             try require(
@@ -112,6 +140,10 @@
                 "modelAssetsSHA256", "preprocessing", "parser", "sourceRevisions", "patchSHA256s",
                 "buildProvenanceSHA256", "files", "privateDependencies", "osDependencies",
             ]
+            if multiProfile {
+                keys.remove("modelAssetsSHA256")
+                keys.insert("modelProfiles")
+            }
             if object?["runtimeSource"] != nil { keys.insert("runtimeSource") }
             try require(Set(object?.keys.map { $0 } ?? []) == keys, "Unknown native closure fields")
             let rawFiles = object?["files"] as? [[String: Any]]
@@ -120,19 +152,32 @@
                     && rawFiles!.allSatisfy { Set($0.keys) == ["path", "sha256", "size", "mode"] },
                 "Unknown native file fields")
             let descriptor = try JSONDecoder().decode(Descriptor.self, from: data)
-            let identity = selectedDocumentIdentity()
-            let manifest = try Data(
-                contentsOf: Bundle.module.url(forResource: "ModelAssets", withExtension: "json")!)
             try require(
-                descriptor.schema == "tractanda.document-native-closure.v2"
+                descriptor.schema
+                    == (multiProfile
+                        ? LinuxDocLangClosureCommitments.schema
+                        : "tractanda.document-native-closure.v2")
                     && descriptor.operatingSystem == "linux"
                     && descriptor.architecture == architecture
                     && descriptor.backend == "tractanda.linux-raster.v1-pdfium-agg-srgb"
                     && descriptor.runtimeBaseRevision == RuntimeBuildIdentity.vmlxRevision
-                    && descriptor.modelAssetsSHA256 == sha256(manifest)
-                    && descriptor.preprocessing == identity.preprocessing
-                    && descriptor.parser == identity.parser && isHash(descriptor.buildProvenanceSHA256),
+                    && isHash(descriptor.buildProvenanceSHA256),
                 "Native profile/provenance differs")
+            let identity = selectedDocumentIdentity(multiProfile ? .granite500mV2 : .granite258M)
+            try require(
+                descriptor.preprocessing == identity.preprocessing && descriptor.parser == identity.parser,
+                "Native preprocessing or parser differs")
+            if multiProfile {
+                try verifySharedProfiles(descriptor)
+            } else {
+                guard let url = Bundle.module.url(forResource: "ModelAssets", withExtension: "json") else {
+                    throw TractandaError("documentConverter", "Pinned model manifest is missing")
+                }
+                let manifest = try Data(contentsOf: url)
+                try require(
+                    descriptor.modelAssetsSHA256 == sha256(manifest),
+                    "Native model manifest differs")
+            }
             guard let source = descriptor.runtimeSource else {
                 throw TractandaError(
                     "documentConverter", "Selected native closure lacks runtime source provenance")
@@ -148,6 +193,19 @@
                     && descriptor.files.contains {
                         $0.path == source.sourceManifestPath && $0.sha256 == source.sourceManifestSHA256
                     }, "Selected native source provenance differs from the compiled source")
+            if multiProfile {
+                #if !TRACTANDA_DOCLING_V2_LINUX_CANDIDATE
+                    try require(
+                        source.qualificationSHA256 != String(repeating: "0", count: 64),
+                        "Linux DocLang closure requires qualification")
+                #endif
+                try require(
+                    descriptor.files.contains {
+                        $0.path == "licenses/Docling/linux-build-provenance.json"
+                            && $0.sha256 == descriptor.buildProvenanceSHA256
+                    },
+                    "Private qualification closure provenance differs")
+            }
             try require(
                 !descriptor.files.isEmpty && descriptor.files.count <= 256
                     && Set(descriptor.files.map(\.path)).count == descriptor.files.count,
@@ -187,6 +245,36 @@
                 try require(bytes.digest == file.sha256, "Private native file hash differs")
             }
             return expected
+        }
+        private static func verifySharedProfiles(_ descriptor: Descriptor) throws {
+            let expected: [DocumentModelProfile: String] = [
+                .granite258M: "ModelAssets.json",
+                .granite500mV2: "DocLang500MAssets.json", .granite2bV2: "DocLang2BAssets.json",
+            ]
+            guard let models = descriptor.modelProfiles,
+                Set(models.keys) == Set(expected.keys.map(\.rawValue))
+            else {
+                throw TractandaError("documentConverter", "Private DocLang profile set differs")
+            }
+            for (profile, filename) in expected {
+                guard let model = models[profile.rawValue],
+                    model.identity == profile.identityOnDocLangRuntime,
+                    model.identity == selectedDocumentIdentity(profile),
+                    model.assetsPath == "bin/TractandaDocuments_TractandaDocumentConverter.resources/"
+                        + filename,
+                    descriptor.files.contains(where: {
+                        $0.path == model.assetsPath && $0.sha256 == model.assetsSHA256
+                    })
+                else {
+                    throw TractandaError("documentConverter", "Private DocLang model manifest differs")
+                }
+                if profile == .granite258M {
+                    try require(
+                        model.assetsSHA256
+                            == "64894c93726b0b76d2eb5c20f001c61d6fc2eea1ef848b23773ba60cae9e00ef",
+                        "Shared runtime 258M model manifest differs")
+                }
+            }
         }
         private static func isHash(_ value: String) -> Bool {
             value.utf8.count == 64

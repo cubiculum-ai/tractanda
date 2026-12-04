@@ -20,7 +20,7 @@ SOURCES = {'public': ('https://github.com/cubiculum-ai/vmlx-swift.git', 'shared'
 SCHEMA = 'tractanda.vmlx-source.v1'
 RESERVE = 10 * 1024**3
 MANIFEST_RUNTIME_DECLARATION = '// Source policy is shared by both optional helpers. Local builds are run by\n// scripts/build-vmlx-helper.py, which holds the shared lock for the whole build.\nlet runtimeDependency: Package.Dependency = {\n    switch Context.environment["TRACTANDA_VMLX_SOURCE"] ?? "local" {\n    case "local":\n        guard\n            Context.environment["TRACTANDA_VMLX_LOCK_HELD"] == "1"\n                || Context.environment["TRACTANDA_VMLX_SNAPSHOT"] == "1"\n        else {\n            fatalError("Local vmlx requires scripts/build-vmlx-helper.py under the shared lock")\n        }\n        guard let path = Context.environment["TRACTANDA_VMLX_PATH"], path.hasPrefix("/") else {\n            fatalError("Local vmlx requires an injected absolute TRACTANDA_VMLX_PATH")\n        }\n        return .package(path: path)\n    case "public":\n        return .package(url: "https://github.com/cubiculum-ai/vmlx-swift.git", branch: "shared")\n    case "upstream":\n        return .package(url: "https://github.com/osaurus-ai/vmlx-swift.git", branch: "main")\n    default:\n        fatalError("Unknown TRACTANDA_VMLX_SOURCE; choose local, public or upstream explicitly")\n    }\n}()\n'
-TEMPLATE_DECLARATIONS = {'TractandaDocuments': 'import TractandaClient\n\n// Unstamped source is deliberately unusable for model execution.\n// scripts/build-vmlx-helper.py replaces this only in a disposable consumer snapshot.\nenum RuntimeBuildIdentity {\n    static let vmlxRevision = "unqualified"\n    static let mlxRevision = "unqualified"\n    static let receiptSHA256 = "unqualified"\n    static let runtimeCodeSHA256 = "unqualified"\n    static let qualified = false\n}\n\nfunc selectedDocumentIdentity() -> DocumentConverterIdentity {\n    DocumentConverterIdentity(\n        runtimeRevision: RuntimeBuildIdentity.runtimeCodeSHA256,\n        converter: DocumentConverterIdentity.currentConverterName)\n}\n', 'TractandaEmbeddings': '// Unstamped source is deliberately unusable for model execution.\n// scripts/build-vmlx-helper.py replaces this only in a disposable consumer snapshot.\nenum RuntimeBuildIdentity {\n    static let vmlxRevision = "unqualified"\n    static let mlxRevision = "unqualified"\n    static let receiptSHA256 = "unqualified"\n    static let runtimeCodeSHA256 = "unqualified"\n    static let qualified = false\n}\n'}
+TEMPLATE_DECLARATIONS = {'TractandaDocuments': 'import TractandaClient\n\n// Unstamped source is deliberately unusable for model execution.\n// scripts/build-vmlx-helper.py replaces this only in a disposable consumer snapshot.\nenum RuntimeBuildIdentity {\n    static let vmlxRevision = "unqualified"\n    static let mlxRevision = "unqualified"\n    static let receiptSHA256 = "unqualified"\n    static let runtimeCodeSHA256 = "unqualified"\n    static let qualified = false\n}\n\nfunc selectedDocumentIdentity(_ profile: DocumentModelProfile = .granite258M) -> DocumentConverterIdentity {\n    DocumentConverterIdentity(profile: profile, runtimeRevision: RuntimeBuildIdentity.runtimeCodeSHA256)\n}\n', 'TractandaEmbeddings': '// Unstamped source is deliberately unusable for model execution.\n// scripts/build-vmlx-helper.py replaces this only in a disposable consumer snapshot.\nenum RuntimeBuildIdentity {\n    static let vmlxRevision = "unqualified"\n    static let mlxRevision = "unqualified"\n    static let receiptSHA256 = "unqualified"\n    static let runtimeCodeSHA256 = "unqualified"\n    static let qualified = false\n}\n'}
 
 
 def run(*command, cwd=None):
@@ -231,6 +231,17 @@ def execution_sha256(receipt):
     return hashlib.sha256(canonical(execution_identity(receipt))).hexdigest()
 
 
+def configure_document_features(environment, role, checkout):
+    """Compile the V2 adapter when the captured dependency provides both APIs.
+    Exact runtime identity and behavior qualification are checked separately.
+    """
+    environment.pop('TRACTANDA_DOCLING_V2', None)
+    if role == 'documents':
+        models = Path(checkout) / 'Libraries/MLXVLM/Models'
+        if all((models / name).is_file() for name in ('GraniteDocling.swift', 'GraniteDoclingProcessor.swift')):
+            environment['TRACTANDA_DOCLING_V2'] = '1'
+
+
 def expected_stamp(package, receipt):
     validate_receipt(receipt)
     package = Path(package)
@@ -244,10 +255,8 @@ def expected_stamp(package, receipt):
              '    static let qualified = false // Behavior qualification is a separate gate.\n}\n')
     if package.name == 'TractandaDocuments':
         value = ('import TractandaClient\n\n' + value + '\n'
-                 'func selectedDocumentIdentity() -> DocumentConverterIdentity {\n'
-                 '    DocumentConverterIdentity(\n'
-                 '        runtimeRevision: RuntimeBuildIdentity.runtimeCodeSHA256,\n'
-                 '        converter: DocumentConverterIdentity.currentConverterName)\n}\n')
+                 'func selectedDocumentIdentity(_ profile: DocumentModelProfile = .granite258M) -> DocumentConverterIdentity {\n'
+                 '    DocumentConverterIdentity(profile: profile, runtimeRevision: RuntimeBuildIdentity.runtimeCodeSHA256)\n}\n')
     return value
 
 

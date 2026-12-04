@@ -24,6 +24,7 @@ final class DocumentWorkerPool: @unchecked Sendable {
         let executable: String
         let executableSHA256: String
         let modelDirectory: String
+        let profile: DocumentModelProfile
     }
 
     static func validateIdleSeconds(_ seconds: Double) throws {
@@ -53,7 +54,7 @@ final class DocumentWorkerPool: @unchecked Sendable {
             try cancellation.check()
             let requested = Key(
                 executable: configuration.executablePath, executableSHA256: executableSHA256,
-                modelDirectory: configuration.modelDirectory)
+                modelDirectory: configuration.modelDirectory, profile: configuration.selectedProfile)
             timer?.cancel()
             timer = nil
             generation &+= 1
@@ -62,7 +63,7 @@ final class DocumentWorkerPool: @unchecked Sendable {
             if process == nil {
                 process = try DocumentOwnedProcess(
                     executable: configuration.executablePath,
-                    arguments: ["pool-v1", configuration.modelDirectory],
+                    arguments: configuration.workerPrefix + ["pool-v1", configuration.modelDirectory],
                     cancellation: cancellation, graceSeconds: graceSeconds)
                 do {
                     guard

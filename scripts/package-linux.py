@@ -51,7 +51,7 @@ digest = MAC.digest
 
 
 def run(arguments, *, timeout_seconds=60, **kwargs):
-    if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
+    if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
             or not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 2**31 - 1):
         raise ValueError('Tool timeout must be finite, positive and addressable.')
     environment = {key: value for key, value in os.environ.items() if key not in {'LD_LIBRARY_PATH', 'LD_PRELOAD', 'LD_AUDIT'}}
@@ -309,9 +309,10 @@ def system_library(soname, arch):
         raise ValueError('OS library escaped Debian system directories.')
     packages = set()
     # Debian usr-merge aliases can differ from the spelling retained in dpkg's file list.
+    # Each query can scan the entire installed package database on a cold disk.
     for alias in sorted({path, *[p for p in candidates if p.exists() and p.resolve() == path]}):
         answer = subprocess.run(['dpkg-query', '--search', str(alias)], capture_output=True, text=True,
-                                timeout=15, env=dict(os.environ, LC_ALL='C'))
+                                env=dict(os.environ, LC_ALL='C'))
         if answer.returncode not in (0, 1):
             raise ValueError('Debian ownership query failed.')
         # dpkg-query --search also emits free-form "diversion by ..." rows.
@@ -447,7 +448,8 @@ def global_isa_flags(flags, arch):
 def validate_spec(value, arch):
     required = {'profile', 'version', 'arch', 'buildOS', 'minimumCPU', 'sourceInputsSHA256', 'buildFlags',
                 'semanticProfile', 'documentExtraction', 'dynamicLoads', 'runtimeNotices'}
-    if (not isinstance(value, dict) or set(value) != required or value['profile'] != 'tractanda.linux-bundle-input.v2'
+    if (not isinstance(value, dict) or set(value) - {'documentProfiles'} != required
+            or value['profile'] != 'tractanda.linux-bundle-input.v2'
             or value['buildOS'] not in GLIBC_LIMITS
             or value['arch'] != arch or value['minimumCPU'] != ARCH[arch][2]
             or not re.fullmatch(r'[0-9][A-Za-z0-9._+\-]{0,79}', value['version'])
@@ -489,8 +491,55 @@ def public_assets(root):
             raise ValueError('Missing/changed reviewed macOS-parity public asset: ' + relative)
 
 
+# Old published receipts still describe these files. Selected-source packages carry the runtime receipt instead.
+RETIRED_DOCUMENT_RUNTIME_FILES = frozenset({
+    'licenses/Docling/runtime-patches.json',
+    'licenses/Docling/vmlx-61a4b20-idefics3-gelu-f32.patch',
+    'licenses/Docling/vmlx-61a4b20-linux-docling.patch',
+})
+def verify_document_profiles(root, spec, names, document, artifacts, runner):
+    if 'documentProfiles' not in spec:
+        return
+    profiles = spec['documentProfiles']
+    if not isinstance(profiles, dict) or profiles.keys() != MAC.DOCLANG_PROFILES.keys():
+        raise ValueError('Linux package must provide the complete Granite DocLang profile set.')
+    closure = read_json(root / 'lib/tractanda/document-native-closure.json')
+    if (closure.get('schema') != 'tractanda.document-native-closure.doclang.v1'
+            or closure.get('runtimeSource') != document['runtimeSource']
+            or set(closure.get('modelProfiles', {})) != {'258m', *MAC.DOCLANG_PROFILES}
+            or closure['modelProfiles']['258m']['identity'] != document['identity']
+            or closure['modelProfiles']['258m']['assetsSHA256'] != document['modelManifestSHA256']):
+        raise ValueError('Linux Granite DocLang descriptors require the reviewed native closure.')
+    converter = root / document['converterPath']
+    run_helper = run if runner is None else lambda args: runner(*map(str, args))
+    for profile, (identifier, filename, asset_sha) in MAC.DOCLANG_PROFILES.items():
+        descriptor = profiles[profile]
+        artifact = artifacts[identifier]
+        manifest_path = 'licenses/Docling/' + filename
+        assets = closure['modelProfiles'][profile]
+        expected = dict(document, modelDirectory='models/' + identifier, modelManifestPath=manifest_path,
+                        modelManifestSHA256=asset_sha, identity={
+                            'converter': 'tractanda.docling-native.v5-granite-doclang-linux-fp32',
+                            'runtimeRevision': document['runtimeSource']['runtimeCodeSHA256'],
+                            'model': artifact['repository'], 'modelRevision': artifact['revision'],
+                            'parser': 'doclang-v1', 'preprocessing': 'upright-content-raster-doclang512-v1',
+                        })
+        if (descriptor != expected or manifest_path not in names
+                or assets['assetsPath'] != ('bin/TractandaDocuments_TractandaDocumentConverter.resources/' + filename)
+                or assets['assetsPath'] not in names or assets['identity'] != expected['identity']
+                or assets['assetsSHA256'] != asset_sha
+                or digest(root / manifest_path) != expected['modelManifestSHA256']
+                or digest(root / assets['assetsPath']) != expected['modelManifestSHA256']
+                or json.loads(run_helper([converter, '--document-profile', profile, '--document-identity-v1']))
+                != expected['identity']):
+            raise ValueError('Packaged Linux Granite DocLang profile differs from its converter or catalog.')
+        MAC.validate_docling_source_artifact(artifact, root / manifest_path)
+
+
 def full_components(root, spec, rows, embedding_runner=None, arch=None):
     names = {v['path'] for v in rows}
+    if names & RETIRED_DOCUMENT_RUNTIME_FILES:
+        raise ValueError('Selected-source payload contains retired Docling runtime patch files.')
     if not any(v.startswith('bin/Tractanda_TractandaWeb.resources/') or v.startswith('bin/Tractanda_TractandaWeb.bundle/') for v in names):
         raise ValueError('The web resource bundle is mandatory.')
     artifacts = MAC.model_artifacts()
@@ -502,9 +551,9 @@ def full_components(root, spec, rows, embedding_runner=None, arch=None):
         raise ValueError('Offline packages must include both pinned model artifacts or neither.')
     allowed_model_paths = set()
     if has_embedding:
-        for identifier, artifact in artifacts.items():
+        for identifier in ('granite-embedding-311m-multilingual-r2', 'granite-docling-258m-mlx'):
             allowed_model_paths.update(
-                'models/' + identifier + '/' + row['path'] for row in artifact['files'])
+                'models/' + identifier + '/' + row['path'] for row in artifacts[identifier]['files'])
     unexpected_models = {name for name in names if name.startswith('models/')
                          and name != 'models/manifest.json' and name not in allowed_model_paths}
     if unexpected_models:
@@ -519,8 +568,8 @@ def full_components(root, spec, rows, embedding_runner=None, arch=None):
             or document.get('modelDirectory') != 'models/granite-docling-258m-mlx'
             or document.get('workerPoolProtocol') != 'tractanda.native-document-pool.v1'
             or document.get('modelManifestSHA256') != MAC.MODEL_MANIFEST_SHA
-            or (document.get('runtimeSource') is None
-                and document.get('runtimePatchManifestSHA256') != MAC.PATCH_MANIFEST_SHA)):
+            or not isinstance(document.get('runtimeSource'), dict)
+            or any(key.startswith('runtimePatch') for key in document)):
         raise ValueError('Complete pinned local document descriptor is mandatory.')
     if digest(ROOT / MAC.MODEL_MANIFEST) != MAC.MODEL_MANIFEST_SHA:
         raise ValueError('Pinned Docling source model manifest changed.')
@@ -530,20 +579,19 @@ def full_components(root, spec, rows, embedding_runner=None, arch=None):
         MAC.validate_docling_model(document_dir)
     required = list(spec['runtimeNotices']) + list(document.get('noticePaths', [])) + [
         'licenses/Granite/' + v for v in ('LICENSE', 'README.md', 'NOTICE', 'Gemma-Terms.html', 'Gemma-Prohibited-Use-Policy.html')]
-    provenance_files = [('modelManifestPath', MAC.MODEL_MANIFEST_SHA)]
-    if document.get('runtimeSource') is not None:
-        summary = document['runtimeSource']
-        receipt = MAC.selected_runtime_receipt(root / safe_path(summary['sourceManifestPath']))
-        if summary != MAC.runtime_source_payload(receipt, 'documents', 'linux', ARCH[arch][0]):
-            raise ValueError('Document selected runtime source/admission differs.')
-        MAC.verify_selected_runtime_candidate(root / 'bin/tractanda-document-converter', receipt, embedding_runner)
-    else:
-        provenance_files += [('runtimePatchManifestPath', MAC.PATCH_MANIFEST_SHA),
-                             ('runtimePatchPath', document.get('runtimePatchSHA256'))]
-    for key, expected in provenance_files:
-        path = safe_path(document[key])
-        if path not in names or not re.fullmatch(r'[0-9a-f]{64}', expected or '') or digest(root / path) != expected:
-            raise ValueError('Document model/runtime provenance bytes differ: ' + path)
+    model_manifest = safe_path(document['modelManifestPath'])
+    if model_manifest not in names or digest(root / model_manifest) != MAC.MODEL_MANIFEST_SHA:
+        raise ValueError('Document model manifest bytes differ.')
+    summary = document['runtimeSource']
+    receipt_path = 'licenses/RuntimeSources/documents.json'
+    if summary.get('sourceManifestPath') != receipt_path or receipt_path not in names:
+        raise ValueError('Missing selected document runtime source receipt.')
+    receipt = MAC.selected_runtime_receipt(root / receipt_path)
+    if (summary != MAC.runtime_source_payload(receipt, 'documents', 'linux', ARCH[arch][0])
+            or digest(root / receipt_path) != summary['sourceManifestSHA256']):
+        raise ValueError('Document selected runtime source/admission differs.')
+    MAC.verify_selected_runtime_candidate(root / 'bin/tractanda-document-converter', receipt, embedding_runner)
+    verify_document_profiles(root, spec, names, document, artifacts, embedding_runner)
     for path in required:
         safe_path(path)
         if path not in names:
@@ -597,7 +645,8 @@ def assemble(payload, spec_path, output, arch, maximum, embedding_runner=None, i
         raise ValueError('Input payload must not carry a stale generated bundle manifest.')
     if any(v['path'] == 'models/manifest.json' for v in rows):
         raise ValueError('Model catalog is generated from the checked-in pinned source, not the producer payload.')
-    model_dirs = [payload / 'models' / identifier for identifier in MAC.model_artifacts()]
+    model_dirs = [payload / 'models' / identifier for identifier in
+                  ('granite-embedding-311m-multilingual-r2', 'granite-docling-258m-mlx')]
     any_model_dirs = any(path.exists() for path in model_dirs)
     all_model_dirs = all(path.exists() for path in model_dirs)
     if any_model_dirs != all_model_dirs or include_model_weights != all_model_dirs:
@@ -637,6 +686,8 @@ def assemble(payload, spec_path, output, arch, maximum, embedding_runner=None, i
                     files=inventory(output), canonicalFormats=formats, embedding=embedding, documentExtraction=document,
                     modelProvisioningManifestPath='models/manifest.json',
                     modelProvisioningManifestSHA256=digest(catalog))
+    if 'documentProfiles' in spec:
+        manifest['documentProfiles'] = spec['documentProfiles']
     snapshot = ManifestSnapshot(canonical(manifest) + b'\n')
     (output / 'bundle-manifest.json').write_bytes(snapshot.raw)
     (output / 'bundle-manifest.json').chmod(0o644)

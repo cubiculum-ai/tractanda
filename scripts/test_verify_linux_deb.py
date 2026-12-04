@@ -198,7 +198,7 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(V.artifact(p, 'slim')['serverSHA256'], 'a' * 64)
         receipt['inventory'].append({'path': 'opt/tractanda/current/models/granite-docling-258m-mlx/partial', 'sha256': 'c' * 64})
         Path(str(p) + '.inventory.json').write_text(json.dumps(receipt))
-        with self.assertRaisesRegex(ValueError, 'omit both'): V.artifact(p, 'slim')
+        with self.assertRaisesRegex(ValueError, 'omit model files'): V.artifact(p, 'slim')
 
     def test_explicit_guest_and_bound_manifest_baseline_are_not_interchangeable(self):
         V.require_guest_baseline('kali-rolling', {'ID': 'kali', 'VERSION_ID': '2026.3', 'VERSION_CODENAME': 'kali-rolling'})

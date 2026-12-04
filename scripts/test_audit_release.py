@@ -85,12 +85,15 @@ class ReleaseAuditTests(unittest.TestCase):
             self.assertEqual((len(data), hashlib.sha256(data).hexdigest()), expected, relative)
         actual_pdf = (ROOT / PDF_PATH).read_bytes()
         self.assertEqual(synthetic_three_page_pdf(), actual_pdf)
-        raster_tests = (ROOT / 'Packages/TractandaDocuments/Tests/DoclingRasterTests/RasterTests.swift').read_text()
+        raster_tests = '\n'.join(path.read_text() for path in FIXTURE_DIR.parent.glob('*.swift'))
         self.assertIn('fixture("three-pages.pdf")', raster_tests)
         for relative in reviewed:
             path = Path(relative)
             if path.parent == Path(PDF_PATH).parent and relative != PDF_PATH:
-                self.assertIn(f'"{path.name}"', raster_tests)
+                self.assertTrue(
+                    f'"{path.name}"' in raster_tests
+                    or f'forResource: "{path.stem}", withExtension: "{path.suffix[1:]}"' in raster_tests,
+                    f'No raster test reads {path.name}')
 
     def test_debian_source_and_exact_fixtures_pass_but_cache_is_ignored(self):
         root = self.audit_fixture_repo()

@@ -1,12 +1,8 @@
 import DoclingRaster
 import Foundation
 import MLX
-import MLXHuggingFace
 import MLXLMCommon
-import MLXNN
-import MLXVLM
 import TractandaClient
-import VMLXTokenizers
 
 #if os(Linux)
     import Glibc
@@ -45,14 +41,14 @@ private final class ProtocolWriter {
 
 /// One trusted Core-bound descriptor and model context; durable state belongs to Core.
 enum NativeDocumentWorker {
-    static func main(_ args: [String]) async {
+    static func main(_ args: [String], profile: DocumentModelProfile) async {
         #if os(Linux)
-            await Device.withDefaultDevice(.cpu) { await run(args) }
+            await Device.withDefaultDevice(.cpu) { await run(args, profile: profile) }
         #else
-            await run(args)
+            await run(args, profile: profile)
         #endif
     }
-    private static func run(_ args: [String]) async {
+    private static func run(_ args: [String], profile: DocumentModelProfile) async {
         // Reserve protocol stdout first, before any runtime operations can print.
         let protocolFD = dup(STDOUT_FILENO)
         guard protocolFD >= 0, fcntl(protocolFD, F_SETFD, FD_CLOEXEC) == 0,
@@ -65,6 +61,7 @@ enum NativeDocumentWorker {
         let reader = NativeWorkerLineReader(file: .standardInput)
         var context: ModelContext?
         var generation: NativePageGeneration?
+        var docLang: NativeDocLangGeneration?
         if pooled {
             do {
                 let greeting = try JSONSerialization.data(
@@ -99,7 +96,7 @@ enum NativeDocumentWorker {
                 }
                 if inspect { inspectOutput = URL(fileURLWithPath: args[4]) }
                 let binding = try NativeWorkerProtocol.binding(try boundedBinding(bindingPath))
-                guard binding.identity == selectedDocumentIdentity() else {
+                guard binding.identity == selectedDocumentIdentity(profile) else {
                     throw NativeWorkerProtocol.invalid()
                 }
                 let mediaType = binding.source.mediaType
@@ -114,7 +111,7 @@ enum NativeDocumentWorker {
                 defer { session.close() }
                 let hello: [String: Any] = [
                     "type": "hello", "pageCount": session.pageCount,
-                    "modelLoaded": context != nil, "modelForwardCalls": 0,
+                    "modelLoaded": context != nil || docLang != nil, "modelForwardCalls": 0,
                 ]
                 if let inspectOutput {
                     try saveInspection(
@@ -137,27 +134,53 @@ enum NativeDocumentWorker {
                         break
                     }
                     try session.validateSource()
+                    var inspectedRaster: DocumentRasterPage?
+                    if request.searchableBlocks == true && mediaType == "application/pdf" {
+                        try writer!.progress("inspectText", request: request, pageCount: session.pageCount)
+                        if case .candidate(let candidate) = try session.inspectPDFText(
+                            pageNumber: request.pageNumber!)
+                        {
+                            inspectedRaster = try? session.render(pageNumber: request.pageNumber!)
+                            try session.validateSource()
+                            if let inspectedRaster,
+                                let result = embeddedPDFPage(candidate, raster: inspectedRaster)
+                            {
+                                try writer!.frame(
+                                    [
+                                        "type": "page", "requestID": request.requestID,
+                                        "pageNumber": request.pageNumber!, "status": "converted",
+                                        "page": try JSONSerialization.jsonObject(with: JSON.encode(result)),
+                                    ], request: request, pageCount: session.pageCount)
+                                continue
+                            }
+                        }
+                    }
+                    if request.embeddedTextOnly == true {
+                        throw TractandaError("modelUnavailable", "This page needs the provisioned OCR model.")
+                    }
                     if !verifiedForDocument {
                         try writer!.progress("modelVerify", request: request, pageCount: session.pageCount)
                         do {
                             let model = URL(fileURLWithPath: args[1], isDirectory: true)
-                            try verifyModel(model) { done, total in
+                            try verifyModel(model, profile: profile) { done, total in
                                 try writer!.progress(
                                     "modelVerify", completed: done, total: total, request: request,
                                     pageCount: session.pageCount)
                             }
-                            if context == nil {
+                            if profile.isDocLang {
+                                if docLang == nil {
+                                    try writer!.progress(
+                                        "modelLoad", request: request, pageCount: session.pageCount)
+                                    docLang = try await NativeDocLangGeneration.load(
+                                        from: model, profile: profile)
+                                }
+                            } else if context == nil {
                                 generation = try NativePageGeneration(modelDirectory: model)
                                 let expected = try expectedWeights(model)
                                 try writer!.progress(
                                     "modelLoad", request: request, pageCount: session.pageCount)
-                                var loaded = try await VLMModelFactory.shared.load(
-                                    from: model, using: #huggingFaceTokenizerLoader())
-                                try NativeDocumentModel.configure(loaded.model, expectedWeights: expected)
-                                loaded.processor = NativeDocumentInput(
-                                    tokenizer: loaded.tokenizer, traceDirectory: nil, comparisonDirectory: nil
-                                )
-                                context = loaded
+                                context = try await NativeDocumentModel.load(
+                                    from: model, expectedWeights: expected)
                             }
                             verifiedForDocument = true
                             try writer!.progress("modelReady", request: request, pageCount: session.pageCount)
@@ -170,33 +193,66 @@ enum NativeDocumentWorker {
                     let fields: [String: Any]
                     do {
                         try writer!.progress("render", request: request, pageCount: session.pageCount)
-                        let raster = try session.render(pageNumber: request.pageNumber!)
-                        var active = context!
-                        let result: DocumentGeneratedPage?
+                        let raster =
+                            try inspectedRaster
+                            ?? session.render(
+                                pageNumber: request.pageNumber!, preserveImageSize: profile.isDocLang)
+                        let evidence: (page: Data, isPartial: Bool)?
                         let failureCode: String
-                        if request.contextualPage == true {
-                            let outcome = try await generation!.convert(raster, context: active) {
+                        if let docLang {
+                            let outcome = try await docLang.convert(raster) { phase, done, total in
+                                try writer!.progress(
+                                    phase, completed: done, total: total, request: request,
+                                    pageCount: session.pageCount)
+                            }
+                            evidence = try outcome.page.map { (try JSON.encode($0), outcome.isPartial) }
+                            failureCode = outcome.failureCode ?? "truncatedDocumentOutput"
+                        } else if request.contextualPage == true {
+                            let outcome = try await generation!.convert(
+                                raster, context: context!,
+                                allowPartialBlocks: request.searchableBlocks == true
+                            ) {
                                 phase, done, total in
                                 try writer!.progress(
                                     phase, completed: done, total: total, request: request,
                                     pageCount: session.pageCount)
                             }
-                            result = outcome.page
+                            evidence = try outcome.page.map {
+                                (try JSON.encode($0), $0.partialBlocks == true)
+                            }
                             failureCode = outcome.failureCode ?? "truncatedDocumentOutput"
                         } else {
-                            result = try await convertPage(
+                            var active = context!
+                            let legacy = try await convertPage(
                                 raster, context: &active, writer: writer!, request: request,
                                 pageCount: session.pageCount)
-                            failureCode = "truncatedDocumentOutput"
+                            context = active
+                            let result: DocumentGeneratedPage?
+                            if request.searchableBlocks == true, let legacy,
+                                (try? DoclingDocTagsParser.parse(legacy.rawDocTags)) == nil
+                            {
+                                result = (try? DoclingDocTagsParser.parseReadableBlocks(legacy.rawDocTags))
+                                    .map { _ in
+                                        DocumentGeneratedPage(
+                                            pageNumber: legacy.pageNumber, geometry: legacy.geometry,
+                                            rasterSHA256: legacy.rasterSHA256, rawDocTags: legacy.rawDocTags,
+                                            generatedTokens: legacy.generatedTokens,
+                                            stopReason: legacy.stopReason, partialBlocks: true)
+                                    }
+                                failureCode = "unsupportedDocumentOutput"
+                            } else {
+                                result = legacy
+                                failureCode = "truncatedDocumentOutput"
+                            }
+                            evidence = try result.map { (try JSON.encode($0), $0.partialBlocks == true) }
                         }
-                        context = active
                         try session.validateSource()
-                        if let result {
+                        if let evidence {
                             fields = [
                                 "type": "page", "requestID": request.requestID,
                                 "pageNumber": request.pageNumber!,
-                                "status": "converted",
-                                "page": try JSONSerialization.jsonObject(with: JSON.encode(result)),
+                                "status": evidence.isPartial ? "partial" : "converted",
+                                "page": try JSONSerialization.jsonObject(with: evidence.page),
                             ]
                         } else {
                             let status =
@@ -225,7 +281,7 @@ enum NativeDocumentWorker {
                     if fields["status"] as? String == "failed" { return }
                 }
                 // Only model/tokenizer context survives. Source/raster and request state are scoped
-                // to this iteration; every generation uses a fresh processor and nil KV cache.
+                // to this iteration; every generation prepares a fresh input and uses nil KV cache.
             } catch {
                 let code: String
                 if let error = error as? DoclingRasterError {
@@ -237,7 +293,8 @@ enum NativeDocumentWorker {
                     }
                 } else if let error = error as? TractandaError {
                     code =
-                        ["pinnedModelMismatch", "invalidNativeProtocol"].contains(error.code)
+                        ["pinnedModelMismatch", "invalidNativeProtocol", "modelUnavailable"].contains(
+                            error.code)
                         ? error.code : "nativeWorkerFailed"
                 } else {
                     code = "nativeWorkerFailed"

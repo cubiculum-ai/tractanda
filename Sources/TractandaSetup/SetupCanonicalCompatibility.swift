@@ -9,27 +9,27 @@ import TractandaCore
 
 enum SetupCanonicalPublishing {
     static let readerFence = "tractanda.personal-feature-fence.v1"
-    static let contextualReaderFence = CanonicalFormatSupport.contextualPagesReaderFence
 
     /// The pre-unpack peer contract describes formats a binary upgrade authorizes
     /// immediately. Its manifest separately retains every format it can ever publish.
     static func initialPackageSupport(
         _ installed: CanonicalFormatSupport, version: String
     ) throws -> CanonicalFormatSupport {
-        let contextual = CanonicalFormatSupport.contextualPages
-        let readsContextual = installed.capabilities.contains(contextual)
-        guard readsContextual == installed.capabilities.contains(contextualReaderFence),
-            readsContextual == installed.writeCapabilities.contains(contextual),
-            !installed.writeCapabilities.contains(contextualReaderFence)
-        else { throw SetupError("Invalid contextual page reader-first package profile.") }
+        var gated: Set<String> = []
+        for (feature, fence) in CanonicalFormatSupport.readerFirstPageFeatures {
+            let readable = installed.capabilities.contains(feature)
+            guard readable == installed.capabilities.contains(fence),
+                readable == installed.writeCapabilities.contains(feature),
+                !installed.writeCapabilities.contains(fence)
+            else { throw SetupError("Invalid document reader-first package profile.") }
+            if readable { gated.insert(feature) }
+        }
         if version == SetupDocTagsPackageTransition.target {
-            guard !readsContextual, !installed.capabilities.contains(readerFence),
+            guard gated.isEmpty, !installed.capabilities.contains(readerFence),
                 installed.writeCapabilities.contains(CanonicalFormatSupport.extendedDocTags)
             else { throw SetupError("The frozen .22 package requires its full DocTags reader and writer.") }
             return installed
         }
-        var gated: Set<String> = []
-        if readsContextual { gated.insert(contextual) }
         if installed.capabilities.contains(readerFence) {
             guard installed.writeCapabilities.contains(CanonicalFormatSupport.extendedDocTags),
                 !installed.writeCapabilities.contains(readerFence)
@@ -146,14 +146,13 @@ extension SetupEngine {
             throw SetupError("Runtime canonical format support differs from the signed bundle.")
         }
         let current = CanonicalFormatSupport.personalWorkgroup
-        let absentContextual = Set([
-            CanonicalFormatSupport.contextualPages, CanonicalFormatSupport.contextualPagesReaderFence,
-        ]).subtracting(expected.capabilities)
+        let pageCapabilities = CanonicalFormatSupport.readerFirstPageFeatures.flatMap { [$0.id, $0.fence] }
+        let absentPageCapabilities = Set(pageCapabilities).subtracting(expected.capabilities)
         let active = CanonicalFormatSupport(
             readerLevel: current.readerLevel, writerLevel: current.writerLevel,
             read: current.read, write: current.write,
-            capabilities: current.capabilities.filter { !absentContextual.contains($0) },
-            writeCapabilities: current.writeCapabilities.filter { !absentContextual.contains($0) })
+            capabilities: current.capabilities.filter { !absentPageCapabilities.contains($0) },
+            writeCapabilities: current.writeCapabilities.filter { !absentPageCapabilities.contains($0) })
         guard info["persistenceProfile"] as? String == "personal-workgroup",
             let clustering = info["clustering"] as? [String: Any],
             let clusteringState = clustering["state"] as? String,

@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <fpdf_edit.h>
+#include <fpdf_text.h>
 #include <fpdf_transformpage.h>
 #include <fpdfview.h>
 #include <limits.h>
@@ -93,6 +94,30 @@ static int placement(tdr_geometry *g) {
     g->left = (TDR_DIM - g->width) / 2;
     g->top = (TDR_DIM - g->height) / 2;
     return TDR_OK;
+}
+static int pdf_geometry(FPDF_PAGE page, tdr_geometry *g) {
+    int e = TDR_OK;
+    float l = 0, b = 0, r = 0, t = 0;
+    if (!FPDFPage_GetCropBox(page, &l, &b, &r, &t) && !FPDFPage_GetMediaBox(page, &l, &b, &r, &t))
+        e = TDR_GEOMETRY;
+    int rotation = FPDFPage_GetRotation(page);
+    if (rotation < 0 || rotation > 3)
+        e = TDR_GEOMETRY;
+    g->source_x = l;
+    g->source_y = b;
+    g->source_width = (double)r - l;
+    g->source_height = (double)t - b;
+    g->rotation = rotation * 90;
+    g->pdf = 1;
+    if (!isfinite(l) || !isfinite(b) || fabs(l) > 100000 || fabs(b) > 100000 ||
+        g->source_width <= 0 || g->source_height <= 0 || g->source_width > 100000 ||
+        g->source_height > 100000)
+        e = TDR_GEOMETRY;
+    g->display_width = (rotation & 1) ? g->source_height : g->source_width;
+    g->display_height = (rotation & 1) ? g->source_width : g->source_height;
+    if (!e)
+        e = placement(g);
+    return e;
 }
 /* Separable Catmull-Rom high-quality renderer interpolation. This is raster
  * backend behavior; model-facing Pillow Lanczos/normalization stays unchanged.
@@ -188,26 +213,7 @@ int tdr_render(tdr_session *s, int64_t number, unsigned char *rgb, size_t bytes,
         pthread_mutex_unlock(&pdf_lock);
         return TDR_MALFORMED;
     }
-    float l = 0, b = 0, r = 0, t = 0;
-    if (!FPDFPage_GetCropBox(page, &l, &b, &r, &t) && !FPDFPage_GetMediaBox(page, &l, &b, &r, &t))
-        e = TDR_GEOMETRY;
-    int rotation = FPDFPage_GetRotation(page);
-    if (rotation < 0 || rotation > 3)
-        e = TDR_GEOMETRY;
-    g->source_x = l;
-    g->source_y = b;
-    g->source_width = (double)r - l;
-    g->source_height = (double)t - b;
-    g->rotation = rotation * 90;
-    g->pdf = 1;
-    if (!isfinite(l) || !isfinite(b) || fabs(l) > 100000 || fabs(b) > 100000 ||
-        g->source_width <= 0 || g->source_height <= 0 || g->source_width > 100000 ||
-        g->source_height > 100000)
-        e = TDR_GEOMETRY;
-    g->display_width = (rotation & 1) ? g->source_height : g->source_width;
-    g->display_height = (rotation & 1) ? g->source_width : g->source_height;
-    if (!e)
-        e = placement(g);
+    e = pdf_geometry(page, g);
     unsigned char *pixels = NULL;
     FPDF_BITMAP bitmap = NULL;
     if (!e) {
@@ -257,4 +263,196 @@ int tdr_render(tdr_session *s, int64_t number, unsigned char *rgb, size_t bytes,
     FPDF_ClosePage(page);
     pthread_mutex_unlock(&pdf_lock);
     return e;
+}
+
+static int text_is_painted(FPDF_PAGEOBJECT object) {
+    unsigned int red, green, blue, alpha;
+    FPDF_TEXT_RENDERMODE mode = FPDFTextObj_GetTextRenderMode(object);
+    int fill = mode == FPDF_TEXTRENDERMODE_FILL || mode == FPDF_TEXTRENDERMODE_FILL_STROKE ||
+               mode == FPDF_TEXTRENDERMODE_FILL_CLIP ||
+               mode == FPDF_TEXTRENDERMODE_FILL_STROKE_CLIP;
+    int stroke = mode == FPDF_TEXTRENDERMODE_STROKE || mode == FPDF_TEXTRENDERMODE_FILL_STROKE ||
+                 mode == FPDF_TEXTRENDERMODE_STROKE_CLIP ||
+                 mode == FPDF_TEXTRENDERMODE_FILL_STROKE_CLIP;
+    return (fill && FPDFPageObj_GetFillColor(object, &red, &green, &blue, &alpha) && alpha > 12) ||
+           (stroke && FPDFPageObj_GetStrokeColor(object, &red, &green, &blue, &alpha) && alpha > 12);
+}
+
+typedef struct {
+    double fixed, lower, upper;
+} pdf_rule;
+typedef struct {
+    pdf_rule horizontal[256], vertical[256];
+    int horizontal_count, vertical_count;
+} pdf_rules;
+typedef struct { double x, y; } pdf_point;
+
+static int rule_junction(pdf_rule horizontal, pdf_rule vertical) {
+    const double t = .5;
+    const double x = vertical.fixed, y = horizontal.fixed;
+    return x >= horizontal.lower - t && x <= horizontal.upper + t &&
+           y >= vertical.lower - t && y <= vertical.upper + t &&
+           ((x > horizontal.lower + t && x < horizontal.upper - t) ||
+            (y > vertical.lower + t && y < vertical.upper - t));
+}
+
+static int append_rule(pdf_rules *rules, const tdr_geometry *geometry, pdf_point a, pdf_point b) {
+    if (fabs(a.y - b.y) <= .5 && a.y >= geometry->source_y &&
+        a.y <= geometry->source_y + geometry->source_height) {
+        pdf_rule horizontal = {a.y, fmax(geometry->source_x, fmin(a.x, b.x)),
+                               fmin(geometry->source_x + geometry->source_width, fmax(a.x, b.x))};
+        if (horizontal.upper - horizontal.lower >= fmax(10, geometry->source_width * .03)) {
+            if (rules->horizontal_count + rules->vertical_count >= 256)
+                return 1;
+            for (int i = 0; i < rules->vertical_count; ++i)
+                if (rule_junction(horizontal, rules->vertical[i]))
+                    return 1;
+            rules->horizontal[rules->horizontal_count++] = horizontal;
+        }
+    }
+    if (fabs(a.x - b.x) <= .5 && a.x >= geometry->source_x &&
+        a.x <= geometry->source_x + geometry->source_width) {
+        pdf_rule vertical = {a.x, fmax(geometry->source_y, fmin(a.y, b.y)),
+                             fmin(geometry->source_y + geometry->source_height, fmax(a.y, b.y))};
+        if (vertical.upper - vertical.lower >= fmax(10, geometry->source_height * .03)) {
+            if (rules->horizontal_count + rules->vertical_count >= 256)
+                return 1;
+            for (int i = 0; i < rules->horizontal_count; ++i)
+                if (rule_junction(rules->horizontal[i], vertical))
+                    return 1;
+            rules->vertical[rules->vertical_count++] = vertical;
+        }
+    }
+    return 0;
+}
+
+/* Painted T junctions and grid crossings make a column-major text guess unsafe:
+ * the paths may divide table cells. Plain rectangular corners are insufficient. */
+static int has_rule_junction(FPDF_PAGEOBJECT object, const tdr_geometry *geometry, pdf_rules *rules) {
+    const int count = FPDFPath_CountSegments(object);
+    FS_MATRIX transform;
+    if (count < 0 || count > 4096 || !FPDFPageObj_GetMatrix(object, &transform))
+        return 1;
+    pdf_point start = {0, 0}, previous = {0, 0};
+    int has_point = 0;
+    for (int i = 0; i < count; ++i) {
+        FPDF_PATHSEGMENT segment = FPDFPath_GetPathSegment(object, i);
+        float x, y;
+        if (!FPDFPathSegment_GetPoint(segment, &x, &y))
+            return 1;
+        pdf_point point = {
+            (double)transform.a * x + (double)transform.c * y + transform.e,
+            (double)transform.b * x + (double)transform.d * y + transform.f
+        };
+        if (!isfinite(point.x) || !isfinite(point.y))
+            return 1;
+        const int type = FPDFPathSegment_GetType(segment);
+        if (type == FPDF_SEGMENT_MOVETO) {
+            start = point;
+            has_point = 1;
+        } else if (has_point && type == FPDF_SEGMENT_LINETO &&
+                   append_rule(rules, geometry, previous, point)) {
+            return 1;
+        }
+        if (has_point && FPDFPathSegment_GetClose(segment)) {
+            if (append_rule(rules, geometry, point, start))
+                return 1;
+            point = start;
+        }
+        previous = point;
+    }
+    return 0;
+}
+
+static int classify_page_objects(FPDF_PAGE page, const tdr_geometry *g) {
+    double image_area = 0;
+    int paths = 0, text = 0, uncertain = 0;
+    pdf_rules rules = {0};
+    const int count = FPDFPage_CountObjects(page);
+    if (count < 0 || count > 150000)
+        return TDR_TEXT_UNAVAILABLE;
+    for (int i = 0; i < count; ++i) {
+        FPDF_PAGEOBJECT object = FPDFPage_GetObject(page, i);
+        const int type = FPDFPageObj_GetType(object);
+        if (type == FPDF_PAGEOBJ_TEXT) {
+            ++text;
+            if (!text_is_painted(object))
+                return TDR_TEXT_INVISIBLE;
+        } else if (type == FPDF_PAGEOBJ_PATH) {
+            ++paths;
+            if (!uncertain && (paths > 64 || has_rule_junction(object, g, &rules)))
+                uncertain = 1;
+        } else if (type == FPDF_PAGEOBJ_IMAGE) {
+            float l, b, r, t;
+            if (!FPDFPageObj_GetBounds(object, &l, &b, &r, &t)) {
+                uncertain = 1;
+                continue;
+            }
+            double w = fmin(r, g->source_x + g->source_width) - fmax(l, g->source_x);
+            double h = fmin(t, g->source_y + g->source_height) - fmax(b, g->source_y);
+            if (w > 0 && h > 0)
+                image_area += w * h / (g->source_width * g->source_height);
+        } else {
+            // Forms and shadings can carry visible content absent from the
+            // page's text stream, including nested image or transparency groups.
+            uncertain = 1;
+        }
+    }
+    if (uncertain)
+        return TDR_TEXT_MIXED;
+    if (!text)
+        return image_area > 0 ? TDR_TEXT_IMAGE_ONLY : TDR_TEXT_EMPTY;
+    return image_area >= .12 ? TDR_TEXT_MIXED : TDR_TEXT_CANDIDATE;
+}
+
+static int read_text_characters(FPDF_PAGE page, tdr_text_character *buffer, size_t capacity,
+                                size_t *characters) {
+    FPDF_TEXTPAGE text = FPDFText_LoadPage(page);
+    if (!text)
+        return TDR_TEXT_UNMAPPABLE;
+    const int count = FPDFText_CountChars(text);
+    int result = TDR_TEXT_UNMAPPABLE;
+    if (count > 0 && (size_t)count <= capacity) {
+        result = TDR_TEXT_CANDIDATE;
+        for (int i = 0; i < count; ++i) {
+            uint32_t scalar = FPDFText_GetUnicode(text, i);
+            int generated = FPDFText_IsGenerated(text, i);
+            double l = 0, b = 0, r = 0, t = 0;
+            if (scalar == 0 || generated < 0 ||
+                (!generated && (FPDFText_HasUnicodeMapError(text, i) != 0 ||
+                                !FPDFText_GetCharBox(text, i, &l, &r, &b, &t)))) {
+                result = TDR_TEXT_UNMAPPABLE;
+                break;
+            }
+            buffer[i] = (tdr_text_character){scalar, (float)l, (float)b, (float)r, (float)t};
+        }
+        if (result == TDR_TEXT_CANDIDATE)
+            *characters = (size_t)count;
+    }
+    FPDFText_ClosePage(text);
+    return result;
+}
+
+int tdr_read_text(tdr_session *session, int64_t number, tdr_text_character *buffer,
+                  size_t capacity, size_t *characters, tdr_geometry *geometry) {
+    if (!session || session->media != 1 || !buffer || !capacity || !characters || !geometry ||
+        number < 1 || number > session->pages)
+        return TDR_TEXT_UNAVAILABLE;
+    *characters = 0;
+    memset(geometry, 0, sizeof(*geometry));
+    pthread_mutex_lock(&pdf_lock);
+    FPDF_PAGE page = FPDF_LoadPage(session->document, (int)(number - 1));
+    int result = TDR_TEXT_UNAVAILABLE;
+    if (page) {
+        if (!pdf_geometry(page, geometry) &&
+            fabs(FPDF_GetPageWidthF(page) - geometry->display_width) < .001 &&
+            fabs(FPDF_GetPageHeightF(page) - geometry->display_height) < .001) {
+            result = classify_page_objects(page, geometry);
+            if (result == TDR_TEXT_CANDIDATE)
+                result = read_text_characters(page, buffer, capacity, characters);
+        }
+        FPDF_ClosePage(page);
+    }
+    pthread_mutex_unlock(&pdf_lock);
+    return result;
 }

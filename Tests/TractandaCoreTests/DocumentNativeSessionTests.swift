@@ -72,6 +72,8 @@ final class DocumentNativeSessionTests: XCTestCase {
                 base={'requestID':request['requestID'],'pageNumber':request['pageNumber']}
                 if '\(mode)'=='reported-timeout':
                     emit({'type':'error','failureCode':'documentTimeout'});continue
+                if request.get('searchableBlocks'):
+                    emit(dict(base,type='progress',phase='inspectText',completed=0,total=0))
                 if '\(mode)'=='load-timeout':
                     emit(dict(base,type='progress',phase='modelLoad',completed=0,total=0));time.sleep(10)
                 if not loaded:
@@ -104,7 +106,7 @@ final class DocumentNativeSessionTests: XCTestCase {
         _ fixture: (
             URL, ItemStore, DocumentJobMaterialWork, DocumentConverterConfiguration, DocumentContentFiles
         ), budgets: DocumentWorkerBudgets? = nil, pool: DocumentWorkerPool? = nil,
-        cancellation: DocumentConversionCancellation = .init()
+        cancellation: DocumentConversionCancellation = .init(), searchableBlocks: Bool = false
     ) throws -> DocumentNativeSession {
         let original = try fixture.2.verifyOriginal(cancellation: .init())
         return try DocumentNativeSession(
@@ -112,7 +114,7 @@ final class DocumentNativeSessionTests: XCTestCase {
             expectedExecutableSHA256: DocumentProcess.executableSHA256(fixture.3.executablePath),
             files: fixture.4,
             root: fixture.1.root, budgets: budgets ?? DocumentWorkerBudgets(), cancellation: cancellation,
-            runtimeVerifier: { _ in }, pool: pool)
+            runtimeVerifier: { _ in }, pool: pool, searchableBlocks: searchableBlocks)
     }
     func testReadableWorkerBuildProvenanceCannotReplaceRequestedResultIdentity() throws {
         let f = try fixture(mode: "unexpected-build")
@@ -475,14 +477,16 @@ final class DocumentNativeSessionTests: XCTestCase {
         XCTAssertTrue(fresh.ended)
     }
     func testTimeoutBeforeModelReadyIsDistinctFromPageSpecificTimeout() throws {
-        for (mode, expectedStarted) in [("load-timeout", false), ("page-timeout", true)] {
+        for (mode, searchableBlocks, expectedStarted) in [
+            ("load-timeout", false, false), ("load-timeout", true, false), ("page-timeout", true, true),
+        ] {
             let fixture = try fixture(mode: mode)
             defer { try? FileManager.default.removeItem(at: fixture.0) }
             let session = try session(
                 fixture,
                 budgets: DocumentWorkerBudgets(
                     inspect: 5, modelLoad: 0.05,
-                    page: 0.05, noProgress: 1, terminationGrace: 0.02))
+                    page: 0.05, noProgress: 1, terminationGrace: 0.02), searchableBlocks: searchableBlocks)
             XCTAssertThrowsError(try session.convert(1)) {
                 let failure = $0 as? DocumentNativeSessionFailure
                 XCTAssertEqual(failure?.failure.code, "documentTimeout")

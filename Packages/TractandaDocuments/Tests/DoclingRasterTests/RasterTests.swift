@@ -2,6 +2,14 @@ import DoclingRaster
 import Foundation
 import XCTest
 
+#if TRACTANDA_DOCLING_V2 || !os(Linux)
+    #if os(Linux)
+        import Crypto
+    #else
+        import CryptoKit
+    #endif
+#endif
+
 final class RasterTests: XCTestCase {
     private func fixture(_ name: String) throws -> URL {
         try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Fixtures"))
@@ -55,6 +63,61 @@ final class RasterTests: XCTestCase {
         let center = (page.rgb.height / 2 * page.rgb.width + page.rgb.width / 2) * 3
         for channel in 0..<3 { XCTAssertTrue((185...190).contains(page.rgb.bytes[center + channel])) }
     }
+
+    #if TRACTANDA_DOCLING_V2 || !os(Linux)
+        func testNativePNGGeometryAndDescriptorMatchOriginal() throws {
+            let original = try fixture("native-size.png")
+            let data = try Data(contentsOf: original)
+            XCTAssertEqual(
+                SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+                "74a13d0e7dfc2bec93a0f9816f20c1d398aad3e446a4cb4c20590da51c67de89")
+            let page = try XCTUnwrap(
+                DoclingRasterizer.rasterize(data, mediaType: "image/png", preserveImageSize: true).first)
+            XCTAssertEqual(page.geometry.sourceWidth, 768)
+            XCTAssertEqual(page.geometry.sourceHeight, 1024)
+            XCTAssertEqual(page.geometry.canvasWidth, 768)
+            XCTAssertEqual(page.geometry.canvasHeight, 1024)
+            XCTAssertEqual(page.geometry.scale, 1)
+            XCTAssertEqual(page.geometry.contentLeft, 0)
+            XCTAssertEqual(page.geometry.contentTop, 0)
+            XCTAssertEqual(page.geometry.contentWidth, 768)
+            XCTAssertEqual(page.geometry.contentHeight, 1024)
+            XCTAssertEqual([page.rgb.width, page.rgb.height], [768, 1024])
+            XCTAssertEqual(page.renderedCropBounds, [0, 0, 768, 1024])
+            XCTAssertEqual(
+                page.renderedCanvasSHA256,
+                "7b2761758741c08b0abc5cee3a6c6aa27348bfdc145a6b20a8f510ff55feb6eb")
+            let session = try DoclingFileRasterSession.open(
+                at: original, mediaType: "image/png", expected: nil)
+            defer { session.close() }
+            XCTAssertEqual(session.fileIdentity.byteCount, Int64(data.count))
+            XCTAssertEqual(try session.render(pageNumber: 1, preserveImageSize: true), page)
+            let legacy = try session.render(pageNumber: 1)
+            XCTAssertEqual([legacy.rgb.width, legacy.rgb.height], [1536, 2048])
+            XCTAssertEqual(try DoclingRasterizer.rasterize(data, mediaType: "image/png").first, legacy)
+        }
+
+        func testNativeJPEGAndPNGStillApplyAdmissionAndOpaqueColor() throws {
+            let jpeg = try XCTUnwrap(
+                DoclingRasterizer.rasterize(
+                    Data(contentsOf: fixture("gray.jpg")), mediaType: "image/jpeg", preserveImageSize: true
+                ).first)
+            XCTAssertEqual(jpeg.renderedCropBounds, [0, 0, 1, 1])
+            XCTAssertEqual(jpeg.rgb.bytes.count, 3)
+            XCTAssertTrue(jpeg.rgb.bytes.allSatisfy { (127...129).contains($0) })
+            let alpha = try XCTUnwrap(
+                DoclingRasterizer.rasterize(
+                    Data(contentsOf: fixture("alpha.png")), mediaType: "image/png", preserveImageSize: true
+                ).first)
+            XCTAssertEqual(Array(alpha.rgb.bytes), [255, 255, 255])
+            for (name, media) in [("orientation.jpg", "image/jpeg"), ("animated.png", "image/png")] {
+                XCTAssertThrowsError(
+                    try DoclingRasterizer.rasterize(
+                        Data(contentsOf: fixture(name)), mediaType: media, preserveImageSize: true))
+            }
+        }
+    #endif
+
     func testUnsupportedFramesOrientationAndMedia() throws {
         for (name, media) in [
             ("orientation.png", "image/png"), ("orientation.jpg", "image/jpeg"),
@@ -75,6 +138,10 @@ final class RasterTests: XCTestCase {
         let third = try session.render(pageNumber: 3)
         let second = try session.render(pageNumber: 2)
         let first = try session.render(pageNumber: 1)
+        let file = try DoclingFileRasterSession.open(
+            at: fixture("three-pages.pdf"), mediaType: "application/pdf", expected: nil)
+        defer { file.close() }
+        XCTAssertEqual(try file.render(pageNumber: 1, preserveImageSize: true), first)
         XCTAssertEqual(first.geometry.sourceOriginX, 10)
         XCTAssertEqual(first.geometry.sourceOriginY, 20)
         XCTAssertEqual(first.renderedCropBounds, [512, 0, 1536, 2048])

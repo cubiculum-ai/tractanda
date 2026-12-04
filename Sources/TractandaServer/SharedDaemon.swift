@@ -292,7 +292,7 @@ public actor SharedDaemon {
                     peerPort: peer?.port, processID: getpid()))
             if let provisioning = configuration.modelProvisioning {
                 try await daemon.startModelProvisioning(
-                    provisioning, resumeDocumentJobs: configuration.documentConverter?.modelIsReady == false,
+                    provisioning, documentConverter: configuration.documentConverter,
                     originForTesting: modelProvisioningOriginForTesting)
             }
             return daemon
@@ -372,13 +372,16 @@ public actor SharedDaemon {
     }
 
     private func startModelProvisioning(
-        _ configuration: ModelProvisioningConfiguration, resumeDocumentJobs: Bool, originForTesting: URL?
+        _ configuration: ModelProvisioningConfiguration, documentConverter: DocumentConverterConfiguration?,
+        originForTesting: URL?
     ) async throws {
         let coordinator = self.coordinator
+        let waitingFor = documentConverter?.modelIsReady == false ? documentConverter?.modelArtifact : nil
         let runtime = try ModelProvisioningRuntime(
-            configuration: configuration, testingOrigin: originForTesting
+            configuration: configuration, selectedDocumentProfile: documentConverter?.selectedProfile,
+            testingOrigin: originForTesting
         ) { artifact in
-            if resumeDocumentJobs && artifact.identifier == "granite-docling-258m-mlx" {
+            if artifact == waitingFor {
                 await coordinator.documentModelDidBecomeReady()
             }
         }
@@ -433,16 +436,16 @@ public actor SharedDaemon {
         closing = true
         await readiness.deactivate()
         maintenance?.cancel()
-        await modelProvisioning?.close()
         await personalEnrollment?.beginClose()
         await personalPeerRuntime?.deactivate()
         await peerRuntime?.deactivate()
+        await coordinator.requestBackgroundStop()
+        await modelProvisioning?.close()
         await synchronization?.close()
         try? await peer?.close()
         await personalPeerRuntime?.close()
         await personalEnrollment?.finishClose()
         await peerRuntime?.close()
-        await coordinator.requestBackgroundStop()
         await peerClockMonitor.close()
         _ = await maintenance?.result
         try? await publicHTTP?.close()

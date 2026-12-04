@@ -129,6 +129,90 @@
           "sha256": "e2bad0ce74e6ddfece426ef99e18067f4a6c3d4e65bb6dd9cfd638450cca0142"
         }
       ]
+    },
+    {
+      "identifier": "granite-docling-v2-500m-mlx",
+      "repository": "ibm-granite/granite-docling-v2-500m-mlx",
+      "revision": "e3039ddaed7428f7ce76cc17b6f55c116fd273fe",
+      "files": [
+        {
+          "path": "chat_template.jinja",
+          "size": 588,
+          "sha256": "a4b0bf4348b014acca131da664d05b61e39d5dc8af980f1913846a57ccc6d289"
+        },
+        {
+          "path": "config.json",
+          "size": 2242,
+          "sha256": "7d28f137c5bdff9d2677b9f42115d2bd666afed9b8a33f934ba682722acadc59"
+        },
+        {
+          "path": "generation_config.json",
+          "size": 122,
+          "sha256": "a9841f04a9bdc454da2b014adabe9af0e2a8fa7b6a2672db28b61748628badc0"
+        },
+        {
+          "path": "model.safetensors",
+          "size": 1087121744,
+          "sha256": "26ec996ed1a8790482751d935280d6c5e9cb19644032558a9abd213059d2e62f"
+        },
+        {
+          "path": "processor_config.json",
+          "size": 758,
+          "sha256": "cf36736a8c0cdc9cb2e357f293747d8d777e7b96b01c952e5eb569834ef259cd"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 13385514,
+          "sha256": "15021f1dcf6a15acdd41da0894165be39af26e75ca96b0bcd9db9a444fa62461"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 118544,
+          "sha256": "a8a0bf02f3fdfde227f0365b65c9a6cd32f69fb69eec0903504267e1d943cca5"
+        }
+      ]
+    },
+    {
+      "identifier": "granite-docling-v2-2b",
+      "repository": "ibm-granite/granite-docling-v2-2b",
+      "revision": "1a542535d21bf6cc423f9b0fa96e94641b65217a",
+      "files": [
+        {
+          "path": "chat_template.jinja",
+          "size": 588,
+          "sha256": "a4b0bf4348b014acca131da664d05b61e39d5dc8af980f1913846a57ccc6d289"
+        },
+        {
+          "path": "config.json",
+          "size": 1798,
+          "sha256": "ad0c99844d84df604a80283fbeedead0f77c10d29694e5e462229f1aa1df208d"
+        },
+        {
+          "path": "generation_config.json",
+          "size": 236,
+          "sha256": "5505d350f4d2e97546fa75b6e41f167eec6b68f72274af6e7456c6c5e583526a"
+        },
+        {
+          "path": "model.safetensors",
+          "size": 5367138000,
+          "sha256": "c2b92b0eb8d8d94b839f186d4fc6a622dca4e512ca893b5b191439db56cb86a3"
+        },
+        {
+          "path": "processor_config.json",
+          "size": 789,
+          "sha256": "b3a681c77881e9281d68d3e88f525f48242f2eec4cb311b73a4686507c1a5437"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 13385514,
+          "sha256": "15021f1dcf6a15acdd41da0894165be39af26e75ca96b0bcd9db9a444fa62461"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 118519,
+          "sha256": "bd6d42822612120f084dfedaf9774a6ea66df8ad262e90ec3a0855c87cde56ca"
+        }
+      ]
     }
   ]
 }

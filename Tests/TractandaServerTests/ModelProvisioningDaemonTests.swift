@@ -13,6 +13,28 @@ import XCTest
 #endif
 
 final class ModelProvisioningDaemonTests: XCTestCase {
+    func testDisabledExtractionSkipsAllDocumentDownloads() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("disabled-extraction-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let artifacts = DocumentModelProfile.allCases.map { profile in
+            ModelArtifactManifest(
+                identifier: profile.artifactIdentifier, repository: profile.modelRepository,
+                revision: profile.modelRevision,
+                files: [.init(path: "config.json", size: 2, sha256: String(repeating: "a", count: 64))])
+        }
+        let manifest = root.appendingPathComponent("catalog.json")
+        try JSONEncoder().encode(ModelProvisioningCatalog(artifacts: artifacts)).write(to: manifest)
+        let models = root.appendingPathComponent("models")
+        let runtime = try ModelProvisioningRuntime(
+            configuration: .init(manifestPath: manifest.path, storageDirectory: models.path),
+            selectedDocumentProfile: nil)
+        XCTAssertTrue(runtime.workers.isEmpty)
+        await runtime.close()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: models.path))
+    }
+
     func testHeldModelTransferLeavesDaemonActorsStatusWritesAndFTSUsable() async throws {
         let outsideTask = try await ModelProvisioningRuntime.runBlocking {
             withUnsafeCurrentTask { $0 == nil }

@@ -72,9 +72,12 @@ public final class SetupEngine {
         ).validate()
         try validateRoots()
         let manifest = try verifyBundle(at: options.bundle)
-        let release = releaseURL(
-            options, manifest: manifest,
-            digest: try sha256(options.bundle.appendingPathComponent("bundle-manifest.json")))
+        let digest = try sha256(options.bundle.appendingPathComponent("bundle-manifest.json"))
+        // A plan describes a new install unless the caller can read a retained receipt.
+        let previous = rootCheck() ? try readReceipt(options.name) : nil
+        let document = try manifest.selectedDocument(
+            options.documentProfile, preserving: previous, digest: digest)
+        let release = releaseURL(options, manifest: manifest, digest: digest)
         return SetupPlan(
             instance: options.name, store: roots.data.appendingPathComponent(options.name).path,
             indexDirectory: roots.indexes.appendingPathComponent(options.name).path,
@@ -82,6 +85,7 @@ public final class SetupEngine {
                 .path,
             definition: definitionURL(options.name).path,
             executable: release.appendingPathComponent("bin/tractanda").path,
+            documentProfile: document?.modelProfile,
             actions: roots.platform == .macos
                 ? [
                     "Verify the release and protected parent directories",
@@ -242,6 +246,13 @@ public final class SetupEngine {
             if let previous, previous.state == .active, previous.manifestSHA256 != digest, !upgrade {
                 throw SetupError("This instance already has another release. Use upgrade.")
             }
+            if let previous, previous.state == .active, let requested = options.documentProfile,
+                requested != previous.documentExtraction?.modelProfile, !upgrade
+            {
+                throw SetupError("Use upgrade to change the document profile of a configured instance.")
+            }
+            let document = try manifest.selectedDocument(
+                options.documentProfile, preserving: previous, digest: digest)
             let coordinatedMacUpgrade = try admitMacCoordinatedUpgrade(
                 previous: previous, manifest: manifest, digest: digest, bundle: options.bundle)
             let layout17Original = try layout17MacOriginal(previous, manifest: manifest, digest: digest)
@@ -270,9 +281,6 @@ public final class SetupEngine {
                 throw SetupError(
                     "This installation needs its existing embedding payload; this bundled embedding transition requires an explicit reconfiguration."
                 )
-            }
-            if previous?.documentExtraction != nil && manifest.documentExtraction == nil {
-                throw SetupError("An upgrade cannot silently remove the configured document payload.")
             }
             if manifest.embedding != nil && (previous?.port ?? options.port) == 65535 {
                 throw SetupError(
@@ -322,7 +330,10 @@ public final class SetupEngine {
                 roots.software, roots.launchDefinitions, dataParent, indexParent, roots.runtime,
                 roots.logs,
             ] { try ensureRootDirectory(path) }
-            if previous == nil { try writeReceipt(receipt) }
+            if previous == nil {
+                receipt.documentExtraction = document
+                try writeReceipt(receipt)
+            }
             try installRelease(manifest, from: options.bundle, to: release, digest: digest)
             if var tracked = previous {
                 tracked.releases[release.path] = digest
@@ -352,7 +363,7 @@ public final class SetupEngine {
                     return isSupportedBundledEmbeddingTransition(from: old, to: manifest.embedding)
                 } ?? false
             if embeddingUpgrade { try prepareBundledEmbeddingUpgrade(&receipt) }
-            receipt.documentExtraction = manifest.documentExtraction
+            receipt.documentExtraction = document
             try prepareDocumentState(&receipt, uid: account.uid)
             receipt.embedding = manifest.embedding
             receipt.release = release.path
@@ -974,16 +985,19 @@ public final class SetupEngine {
             }
         }
         if let document = receipt.documentExtraction {
-            guard document.supportedReceipt else { throw SetupError("Unsupported document receipt.") }
+            guard document.supportedReceipt, let profile = document.modelProfile else {
+                throw SetupError("Unsupported document receipt.")
+            }
             let scratch = try documentStatePaths(receipt)
             let release = URL(fileURLWithPath: receipt.release)
             arguments += [
                 "--document-converter", release.appendingPathComponent(document.converterPath).path,
                 "--document-model-directory",
-                try modelArtifact("granite-docling-258m-mlx", release: release)?.directory(in: roots.models)
+                try modelArtifact(profile.artifactIdentifier, release: release)?.directory(in: roots.models)
                     .path ?? release.appendingPathComponent(document.modelDirectory).path,
                 "--document-scratch-directory", scratch,
             ]
+            if profile.isDocLang { arguments += ["--document-profile", profile.rawValue] }
         }
         if let project = receipt.board["projectID"], let projects = receipt.board["projectRootID"],
             let status = receipt.board["statusRootID"]

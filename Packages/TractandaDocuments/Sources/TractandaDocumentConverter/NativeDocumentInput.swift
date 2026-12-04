@@ -1,4 +1,5 @@
 import DoclingRGB
+import DoclingRaster
 import Foundation
 import MLX
 import MLXLMCommon
@@ -16,6 +17,15 @@ func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
 
 func sha256(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
+func embeddedPDFPage(
+    _ candidate: PDFEmbeddedTextPage, raster: DocumentRasterPage
+) -> DocumentGeneratedPage? {
+    guard let blocks = candidate.verifiedBlocks(in: raster) else { return nil }
+    return DocumentGeneratedPage(
+        pageNumber: raster.pageNumber, geometry: raster.geometry, rasterSHA256: sha256(raster.rgb.bytes),
+        rawDocTags: "", generatedTokens: 0, stopReason: "embeddedText", pdfTextBlocks: blocks)
 }
 
 func writeJSON(_ object: Any, _ url: URL) throws {
@@ -82,22 +92,24 @@ struct NativeDocumentInput: UserInputProcessor {
         let expectedTemplate =
             "<|start_of_role|>user<|end_of_role|><image>\(task)<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
         try require(template == expectedTemplate, "Pinned model template changed.")
+        let imageSequenceLength = PinnedDocumentAssets.imageSequenceLength
+        let imageTokens = String(repeating: "<image>", count: imageSequenceLength)
         var imageRun = ""
         for row in 1...page.rows {
             for column in 1...page.columns {
                 imageRun +=
                     "<fake_token_around_image><row_\(row)_col_\(column)>"
-                    + String(repeating: "<image>", count: 64)
+                    + imageTokens
             }
             imageRun += "\n"
         }
         imageRun +=
-            "\n<fake_token_around_image><global-img>" + String(repeating: "<image>", count: 64)
+            "\n<fake_token_around_image><global-img>" + imageTokens
             + "<fake_token_around_image>"
         let expanded = template.replacingOccurrences(of: "<image>", with: imageRun)
         let ids = tokenizer.encode(text: expanded, addSpecialTokens: false)
         try require(
-            ids.count <= 1142 && ids.filter { $0 == 100270 }.count == page.tiles.count * 64,
+            ids.count <= 1142 && ids.filter { $0 == 100270 }.count == page.tiles.count * imageSequenceLength,
             "Invalid pinned prompt geometry.")
         try require(ids.allSatisfy { (0..<100352).contains($0) }, "Prompt token outside model vocabulary.")
         let tokens = MLXArray(ids).expandedDimensions(axis: 0)

@@ -155,7 +155,7 @@ enum DocumentContentExport {
         else { throw integrity("Export manifest differs from its selected representation.") }
         var totalBytes: Int64 = 0
         var pageCount: Int64 = 0
-        var counts = [Int64](repeating: 0, count: 5)
+        var counts = [Int64](repeating: 0, count: DocumentCoverage.statuses.count)
         func visit(_ entry: DocumentHashEntry, level: Int) throws {
             let path = ["nodes", String(level), String(entry.ordinal / 128), String(entry.ordinal) + ".json"]
             let bytes = try read(
@@ -183,7 +183,7 @@ enum DocumentContentExport {
                         throw integrity("Export page identity or source changed.")
                     }
                     if let output = page.page {
-                        try output.parsed.validateStoredDocTags()
+                        try output.validateStoredExtraction(identity: manifest.identity)
                         guard
                             output.geometry.sourceUnit
                                 == (manifest.source.mediaType == "application/pdf" ? "pdfPoint" : "pixel")
@@ -193,7 +193,7 @@ enum DocumentContentExport {
                         }
                     }
                     guard
-                        let status = ["converted", "unsupported", "truncated", "timeout", "failed"]
+                        let status = DocumentCoverage.statuses
                             .firstIndex(of: page.status)
                     else { throw integrity("Unknown export page outcome.") }
                     let nextBytes = totalBytes.addingReportingOverflow(Int64(pageBytes.count))
@@ -211,9 +211,7 @@ enum DocumentContentExport {
             DocumentHashEntry(
                 ordinal: 0, firstPage: 1, lastPage: manifest.pageCount,
                 byteCount: manifest.rootByteCount, sha256: manifest.rootSHA256), level: manifest.rootLevel)
-        let coverage = try DocumentCoverage(
-            converted: counts[0], unsupported: counts[1], truncated: counts[2], timedOut: counts[3],
-            failed: counts[4])
+        let coverage = try DocumentCoverage(statusCounts: counts)
         guard pageCount == reference.pageCount, totalBytes == reference.totalEncodedBytes,
             coverage == reference.coverage
         else { throw integrity("Export document closure or coverage is incomplete.") }

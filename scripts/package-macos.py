@@ -17,14 +17,22 @@ import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL_MANIFEST = "Packages/TractandaDocuments/Sources/TractandaDocumentConverter/Resources/ModelAssets.json"
+DOCUMENT_RESOURCES = Path('Packages/TractandaDocuments/Sources/TractandaDocumentConverter/Resources')
+MODEL_MANIFEST = str(DOCUMENT_RESOURCES / 'ModelAssets.json')
 MAX_CMLX_METALLIB_BYTES = 64 * 1024 * 1024
 MODEL_MANIFEST_SHA = "64894c93726b0b76d2eb5c20f001c61d6fc2eea1ef848b23773ba60cae9e00ef"
-PATCH_MANIFEST_SHA = "732b8d020e258b8ab5de5875f53bc3756143b089d9a1d7619f311ccbe4674635"
 DOCUMENT_PROTOCOLS = {'workerProtocol': 'tractanda.native-document-worker.v1',
                       'workerPoolProtocol': 'tractanda.native-document-pool.v1'}
+DOCLANG_RUNTIME_SHA = '59aaa96c65aef345f30fbba2e36278f7e51baf8fbb48cb4e1fd7f71fd78f3c20'
+DOCLANG_CONVERTER_PATH = 'libexec/tractanda/documents/tractanda-document-converter'
+DOCLANG_PROFILES = {
+    'v2-500m': ('granite-docling-v2-500m-mlx', 'DocLang500MAssets.json',
+                '9437643053b1706fae1c787144da6fd6a18a7632d445578f1917d7551914ab6e'),
+    'v2-2b': ('granite-docling-v2-2b', 'DocLang2BAssets.json',
+              '513de0692055fe75a49237a1853123bebec507fb565176d08c7b8bd0dc0eabcc'),
+}
 MODEL_ARTIFACT_MANIFEST = 'config/model-artifacts.json'
-MODEL_ARTIFACT_MANIFEST_SHA = '88b3029047c98e7593ccb2cc0f2aae32795d4fe50c43f4b8897199dcf0a81297'
+MODEL_ARTIFACT_MANIFEST_SHA = 'b070ab3d50367319a24f99256f3b65d5926d912a2c851965c5a3c83ac9e6e17d'
 MODEL_ARTIFACT_EXTENSIONS = {'.json', '.safetensors', '.txt', '.model', '.tiktoken', '.md', '.jinja'}
 
 def run(*args):
@@ -273,14 +281,15 @@ def merge_resource_bundle(source, target):
     prepare_known_duplicate(target)
 
 
-def prepare_signed_metal_layout(output):
+def prepare_signed_metal_layout(output, relative_directory='bin'):
     """Keep a signable structured bundle and the pinned loader's first lookup path."""
-    bundle = output / 'bin/mlx-swift_Cmlx.bundle'
+    directory = output / relative_directory
+    bundle = directory / 'mlx-swift_Cmlx.bundle'
     if not bundle.exists():
         return
     resource_bundle_inventory(bundle)  # Validate both placements before changing the copy.
     contents = bundle / 'Contents/Resources/default.metallib'
-    colocated = output / 'bin/mlx.metallib'
+    colocated = directory / 'mlx.metallib'
     contents_identity = metal_resource_identity(contents)
     if colocated.exists() or colocated.is_symlink():
         if metal_resource_identity(colocated) != contents_identity:
@@ -310,21 +319,24 @@ def model_artifacts():
     raw = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(raw, dict) or set(raw) != {'schemaVersion', 'artifacts'} or raw['schemaVersion'] != 1:
         raise ValueError('Pinned model artifact manifest has an unsupported shape.')
+    pinned = {
+        'granite-embedding-311m-multilingual-r2':
+            ('ibm-granite/granite-embedding-311m-multilingual-r2', '44399559930365213510b1ee2eb15ded83374f0e'),
+        'granite-docling-258m-mlx':
+            ('ibm-granite/granite-docling-258M-mlx', 'a8b999991fe8c521a0cec749973414eaaf823731'),
+        'granite-docling-v2-500m-mlx':
+            ('ibm-granite/granite-docling-v2-500m-mlx', 'e3039ddaed7428f7ce76cc17b6f55c116fd273fe'),
+        'granite-docling-v2-2b':
+            ('ibm-granite/granite-docling-v2-2b', '1a542535d21bf6cc423f9b0fa96e94641b65217a'),
+    }
     artifacts = {}
     for artifact in raw['artifacts']:
         if not isinstance(artifact, dict) or set(artifact) != {'identifier', 'repository', 'revision', 'files'}:
             raise ValueError('Pinned model artifact entry has an unsupported shape.')
         identifier = artifact['identifier']
-        if identifier in artifacts or identifier not in {
-                'granite-embedding-311m-multilingual-r2', 'granite-docling-258m-mlx'}:
+        if identifier in artifacts or identifier not in pinned:
             raise ValueError('Pinned model artifact identifier is invalid or duplicated.')
-        fixed = {
-            'granite-embedding-311m-multilingual-r2':
-                ('ibm-granite/granite-embedding-311m-multilingual-r2', '44399559930365213510b1ee2eb15ded83374f0e'),
-            'granite-docling-258m-mlx':
-                ('ibm-granite/granite-docling-258M-mlx', 'a8b999991fe8c521a0cec749973414eaaf823731'),
-        }[identifier]
-        if (artifact.get('repository'), artifact.get('revision')) != fixed:
+        if (artifact.get('repository'), artifact.get('revision')) != pinned[identifier]:
             raise ValueError('Pinned model artifact repository or revision changed.')
         if (not isinstance(artifact['repository'], str)
                 or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', artifact['repository'])
@@ -345,7 +357,7 @@ def model_artifacts():
                 raise ValueError('Pinned model artifact file metadata is invalid.')
             seen.add(entry['path'])
         artifacts[identifier] = artifact
-    if set(artifacts) != {'granite-embedding-311m-multilingual-r2', 'granite-docling-258m-mlx'}:
+    if artifacts.keys() != pinned.keys():
         raise ValueError('Pinned model artifact set is incomplete.')
     return artifacts
 
@@ -377,20 +389,30 @@ def verify_document_protocols(converter):
     return value
 
 
+def verify_document_identity(converter, expected, profile=None):
+    profile_argument = ['--document-profile', profile] if profile is not None else []
+    try:
+        value = json.loads(run(str(converter), *profile_argument, '--document-identity-v1'))
+    except (ValueError, RuntimeError) as error:
+        raise ValueError('Document converter identity probe failed.') from error
+    if value != expected:
+        raise ValueError('The document converter execution identity differs from the package declaration.')
+    return value
+
+
 def document_descriptor(converter, model_directory, runtime_source=None):
+    if runtime_source is None:
+        raise ValueError('Document packaging requires the exact runtime-source.json from the helper compiler.')
     if converter.is_symlink() or not stat.S_ISREG(converter.stat().st_mode) or not os.access(converter, os.X_OK):
         raise ValueError('Document converter must be a regular executable.')
     if run('/usr/bin/lipo', '-archs', str(converter)).strip() != 'arm64':
         raise ValueError('Document converter must target macOS arm64.')
     verify_document_protocols(converter)
-    metadata = verify_selected_runtime_candidate(converter, runtime_source)
-    if metadata is not None and runtime_source is None:
-        raise ValueError('Selected document helper requires its exact runtime-source.json; historical identity cannot be relabelled.')
-    source = runtime_source_payload(runtime_source, 'documents', 'macos', 'arm64') if runtime_source else None
+    verify_selected_runtime_candidate(converter, runtime_source)
+    source = runtime_source_payload(runtime_source, 'documents', 'macos', 'arm64')
     manifest = ROOT / MODEL_MANIFEST
-    patches = ROOT / 'Packages/TractandaDocuments/RuntimePatches/manifest.json'
-    if digest(manifest) != MODEL_MANIFEST_SHA or (source is None and digest(patches) != PATCH_MANIFEST_SHA):
-        raise ValueError('Pinned Docling model/runtime manifest differs.')
+    if digest(manifest) != MODEL_MANIFEST_SHA:
+        raise ValueError('Pinned Docling model manifest differs.')
     artifacts = model_artifacts()
     docling_artifact = artifacts['granite-docling-258m-mlx']
     validate_docling_source_artifact(docling_artifact)
@@ -398,11 +420,12 @@ def document_descriptor(converter, model_directory, runtime_source=None):
         validate_artifact_directory(model_directory, docling_artifact)
         validate_docling_model(model_directory)
     result = {
-        'converterPath': 'bin/tractanda-document-converter',
-        'identity': {'converter': 'tractanda.docling-native.v2-idefics3-gelu-f32',
+        'converterPath': (DOCLANG_CONVERTER_PATH if source['runtimeCodeSHA256'] == DOCLANG_RUNTIME_SHA
+                          else 'bin/tractanda-document-converter'),
+        'identity': {'converter': 'tractanda.docling-native.v3-shared-source',
                      'model': 'ibm-granite/granite-docling-258M-mlx',
                      'modelRevision': docling_artifact['revision'],
-                     'runtimeRevision': '61a4b20d4ad01b10466e8fc94c50402a9f994430',
+                     'runtimeRevision': source['runtimeCodeSHA256'],
                      'preprocessing': 'opaque-rgb-content-crop-hf4561-pillow123-grid-v2',
                      'parser': 'doctags-strict-v1'},
         'workerProtocol': 'tractanda.native-document-worker.v1',
@@ -410,35 +433,48 @@ def document_descriptor(converter, model_directory, runtime_source=None):
         'modelDirectory': 'models/granite-docling-258m-mlx',
         'modelManifestPath': 'licenses/Docling/ModelAssets.json',
         'modelManifestSHA256': MODEL_MANIFEST_SHA,
-        'runtimeRepository': 'osaurus-ai/vmlx-swift',
-        'runtimePatchManifestPath': 'licenses/Docling/runtime-patches.json',
-        'runtimePatchManifestSHA256': PATCH_MANIFEST_SHA,
-        'runtimePatchIdentifier': 'idefics3-vision-gelu-f32-v1',
-        'runtimePatchPath': 'licenses/Docling/vmlx-61a4b20-idefics3-gelu-f32.patch',
-        'runtimePatchSHA256': '4b45ae94cd5a9a2545025cf5165cd9e617f3c30c5a7b02e236c036ee943b9321',
+        'runtimeRepository': runtime_source['repository'],
+        'runtimeSource': source,
         'noticePaths': ['licenses/Docling/Granite-Docling-LICENSE',
                         'licenses/Docling/Granite-Docling-MODEL-NOTICE.md',
                         'licenses/Docling/Pillow-LICENSE',
                         'licenses/optional-embedding-host/vmlx-swift/LICENSE',
                         'licenses/optional-embedding-host/vmlx-swift/ACKNOWLEDGMENTS.md'],
     }
-    if source is not None:
-        for key in list(result):
-            if key.startswith('runtimePatch'):
-                del result[key]
-        result['runtimeSource'] = source
-        result['runtimeRepository'] = runtime_source['repository']
-        result['identity']['runtimeRevision'] = source['runtimeCodeSHA256']
-        result['identity']['converter'] = 'tractanda.docling-native.v3-shared-source'
+    verify_document_identity(converter, result['identity'])
     return result
 
 
-def validate_docling_source_artifact(artifact):
-    source = json.loads((ROOT / MODEL_MANIFEST).read_text(encoding='utf-8'))
+def validate_docling_source_artifact(artifact, manifest=MODEL_MANIFEST):
+    source = json.loads((ROOT / manifest).read_text(encoding='utf-8'))
     source_files = {row['file']: {'size': row['bytes'], 'sha256': row['sha256']} for row in source['files']}
     artifact_files = {row['path']: {'size': row['size'], 'sha256': row['sha256']} for row in artifact['files']}
     if source.get('revision') != artifact['revision'] or source_files != artifact_files:
         raise ValueError('Docling artifact entries differ from the pinned source model manifest.')
+
+
+def document_profiles(converter, baseline):
+    if baseline['converterPath'] != DOCLANG_CONVERTER_PATH:
+        return {}
+    artifacts = model_artifacts()
+    resources = converter.parent / 'TractandaDocuments_TractandaDocumentConverter.bundle/Contents/Resources'
+    profiles = {}
+    for profile, (identifier, filename, asset_sha) in DOCLANG_PROFILES.items():
+        source_manifest = DOCUMENT_RESOURCES / filename
+        if (digest(ROOT / source_manifest) != asset_sha or digest(resources / filename) != asset_sha):
+            raise ValueError('Packaged DocLang model manifest differs from the pinned converter resource.')
+        artifact = artifacts[identifier]
+        validate_docling_source_artifact(artifact, source_manifest)
+        identity = {
+            'converter': 'tractanda.docling-native.v5-granite-doclang',
+            'model': artifact['repository'], 'modelRevision': artifact['revision'],
+            'runtimeRevision': DOCLANG_RUNTIME_SHA,
+            'preprocessing': 'upright-content-raster-doclang512-v1', 'parser': 'doclang-v1',
+        }
+        verify_document_identity(converter, identity, profile)
+        profiles[profile] = dict(baseline, identity=identity, modelDirectory='models/' + identifier,
+                                 modelManifestPath='licenses/Docling/' + filename, modelManifestSHA256=asset_sha)
+    return profiles
 
 
 def copy_runtime_source(output, summary, receipt):
@@ -449,10 +485,12 @@ def copy_runtime_source(output, summary, receipt):
         raise ValueError('Selected runtime source manifest changed during copy.')
 
 
-def copy_docling_payload(converter, model_directory, output, descriptor, runtime_source=None):
-    shutil.copy2(converter, output / descriptor['converterPath'])
+def copy_docling_payload(converter, model_directory, output, descriptor, runtime_source=None, profiles=None):
+    binary = output / descriptor['converterPath']
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(converter, binary)
     for bundle in selected_resource_bundles(converter.parent):
-        merge_resource_bundle(bundle, output / 'bin' / bundle.name)
+        merge_resource_bundle(bundle, binary.parent / bundle.name)
     if model_directory is not None:
         copy_tree(model_directory, output / descriptor['modelDirectory'])
         validate_artifact_directory(output / descriptor['modelDirectory'], model_artifacts()['granite-docling-258m-mlx'])
@@ -463,12 +501,14 @@ def copy_docling_payload(converter, model_directory, output, descriptor, runtime
     for name in ('Granite-Docling-LICENSE', 'Granite-Docling-MODEL-NOTICE.md', 'Pillow-LICENSE'):
         shutil.copyfile(notices / name, destination / name)
     shutil.copyfile(ROOT / MODEL_MANIFEST, output / descriptor['modelManifestPath'])
-    if runtime_source is None:
-        patches = ROOT / 'Packages/TractandaDocuments/RuntimePatches'
-        shutil.copyfile(patches / 'manifest.json', output / descriptor['runtimePatchManifestPath'])
-        shutil.copyfile(patches / 'vmlx-61a4b20-idefics3-gelu-f32.patch', output / descriptor['runtimePatchPath'])
-    else:
-        copy_runtime_source(output, descriptor['runtimeSource'], runtime_source)
+    for profile, (_, filename, expected) in DOCLANG_PROFILES.items():
+        if profiles and profile in profiles:
+            target = output / profiles[profile]['modelManifestPath']
+            shutil.copyfile(ROOT / DOCUMENT_RESOURCES / filename, target)
+            if digest(target) != expected or digest(binary.parent / (
+                    'TractandaDocuments_TractandaDocumentConverter.bundle/Contents/Resources/' + filename)) != expected:
+                raise ValueError('DocLang model manifest changed during package copy.')
+    copy_runtime_source(output, descriptor['runtimeSource'], runtime_source)
     for path in descriptor['noticePaths']:
         if not (output / path).is_file():
             raise ValueError('Missing document runtime/model notice: ' + path)
@@ -551,13 +591,16 @@ def main():
         runtime_source=embedding_source) if args.embeddings_host else None
     document = (document_descriptor(args.document_converter, args.document_model_directory, document_source)
                 if args.document_converter else None)
+    profiles = document_profiles(args.document_converter, document) if document else {}
     resource_roots = [products]
     if args.embeddings_host:
         resource_roots.append(args.embeddings_host.resolve().parent)
-    if args.document_converter:
+    if args.document_converter and not profiles:
         resource_roots.append(args.document_converter.parent)
     validate_resource_collisions([bundle for resource_root in resource_roots
                                   for bundle in selected_resource_bundles(resource_root)])
+    if profiles:
+        validate_resource_collisions(selected_resource_bundles(args.document_converter.parent))
     output.mkdir(parents=True)
     (output / 'bin').mkdir()
     (output / 'lib').mkdir()
@@ -571,6 +614,7 @@ def main():
         if run('/usr/bin/lipo', '-archs', str(products / name)).strip() != 'arm64':
             raise ValueError('The initial downloadable preview targets macOS arm64.')
         shutil.copy2(products / name, output / 'bin' / name)
+    identifiers = {'bin/' + name: identifier for name, identifier in identifiers.items()}
     for bundle in selected_resource_bundles(products):
         merge_resource_bundle(bundle, output / 'bin' / bundle.name)
     copy_public_source(root, output)
@@ -584,7 +628,7 @@ def main():
         if embedding_source is not None:
             copy_runtime_source(output, embedding['runtimeSource'], embedding_source)
         shutil.copy2(host, output / 'bin/tractanda-embeddings')
-        identifiers['tractanda-embeddings'] = 'ai.tractanda.embeddings'
+        identifiers['bin/tractanda-embeddings'] = 'ai.tractanda.embeddings'
         for bundle in selected_resource_bundles(host.parent):
             destination = output / 'bin' / bundle.name
             merge_resource_bundle(bundle, destination)
@@ -596,16 +640,23 @@ def main():
             if not (output / 'licenses/Granite' / name).is_file():
                 raise ValueError('Missing bundled Granite/tokenizer notice: ' + name)
     if document:
-        copy_docling_payload(args.document_converter, args.document_model_directory, output, document, document_source)
-        identifiers['tractanda-document-converter'] = 'ai.tractanda.document-converter'
+        copy_docling_payload(args.document_converter, args.document_model_directory, output, document,
+                             document_source, profiles)
+        identifiers[document['converterPath']] = 'ai.tractanda.document-converter'
     prepare_signed_metal_layout(output)
+    runtime_directories = [output / 'bin']
+    if profiles:
+        document_directory = Path(document['converterPath']).parent
+        prepare_signed_metal_layout(output, document_directory)
+        runtime_directories.append(output / document_directory)
+    executables = {output / path: identifier for path, identifier in identifiers.items()}
     scan = []
-    for name in identifiers:
-        scan += ['--scan-executable', str(output / 'bin' / name)]
+    for binary in executables:
+        scan += ['--scan-executable', str(binary)]
     run('/usr/bin/xcrun', 'swift-stdlib-tool', '--copy', '--platform', 'macosx',
         '--destination', str(output / 'lib'), *scan)
     (output / 'lib/README.txt').write_text('Runtime libraries required beyond the supported macOS system libraries are retained here.\n')
-    binaries = [output / 'bin' / name for name in identifiers] + list((output / 'lib').glob('*.dylib'))
+    binaries = list(executables) + list((output / 'lib').glob('*.dylib'))
     for binary in binaries:
         for dependency in dependencies(binary):
             if dependency.startswith(('/System/', '/usr/lib/')):
@@ -615,27 +666,30 @@ def main():
             if dependency.startswith('@loader_path/') and (binary.parent / dependency.removeprefix('@loader_path/')).is_file():
                 continue
             raise ValueError(f'Unbundled dependency in {binary.name}: {dependency}')
-        if binary.parent == output / 'bin':
+        if binary in executables:
             for path in dict.fromkeys(rpaths(binary)):
                 run('/usr/bin/install_name_tool', '-delete_rpath', path, str(binary))
-            run('/usr/bin/install_name_tool', '-add_rpath', '@executable_path/../lib', str(binary))
+            lib = os.path.relpath(output / 'lib', binary.parent)
+            run('/usr/bin/install_name_tool', '-add_rpath', '@executable_path/' + lib, str(binary))
         elif any(path.startswith('/') and not path.startswith('/usr/lib/') for path in rpaths(binary)):
             raise ValueError(f'Unexpected absolute library search path in {binary.name}')
     # Stable, non-writable payload modes. No extended attributes or development data go into the manifest.
     for path in output.rglob('*'):
         if path.is_symlink():
             raise ValueError(f'Unexpected payload symlink: {path}')
-        path.chmod(0o755 if path.is_dir() or (path.parent == output / 'bin' and path.name != 'mlx.metallib') or path.name == 'install.sh' else 0o644)
+        executable = path in executables or path == output / 'install.sh'
+        path.chmod(0o755 if path.is_dir() or executable else 0o644)
     signing = ['--force', '--sign', args.sign_identity, '--options', 'runtime']
     if args.sign_identity != '-':
         signing += ['--timestamp']
-    for bundle in sorted((output / 'bin').glob('*.bundle')):
-        run('/usr/bin/codesign', *signing, str(bundle))
+    for directory in runtime_directories:
+        for bundle in selected_resource_bundles(directory):
+            run('/usr/bin/codesign', *signing, str(bundle))
     for binary in [p for p in binaries if p.suffix == '.dylib']:
         run('/usr/bin/codesign', *signing, str(binary))
-    for name, identifier in identifiers.items():
-        run('/usr/bin/codesign', *signing, '--identifier', identifier, str(output / 'bin' / name))
-        run('/usr/bin/codesign', '--verify', '--strict', str(output / 'bin' / name))
+    for binary, identifier in executables.items():
+        run('/usr/bin/codesign', *signing, '--identifier', identifier, str(binary))
+        run('/usr/bin/codesign', '--verify', '--strict', str(binary))
     files = []
     for path in sorted(output.rglob('*')):
         if path.is_file():
@@ -651,6 +705,8 @@ def main():
         manifest['embedding'] = embedding
     if document:
         manifest['documentExtraction'] = document
+    if profiles:
+        manifest['documentProfiles'] = profiles
     (output / 'bundle-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     (output / 'bundle-manifest.json').chmod(0o644)
     # The shipped installer validates its own finished payload without root or installation.

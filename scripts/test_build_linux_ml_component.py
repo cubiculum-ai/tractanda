@@ -72,6 +72,53 @@ class BinaryDirectoryTests(unittest.TestCase):
             with self.assertRaises(ValueError): C.compiled_artifact(str(root/'scratch'),root,'converter','amd64')
 
 
+class PreservedCompilerCacheTests(unittest.TestCase):
+    def test_receipt_must_match_and_original_artifact_survives_cache_reuse(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(C.B, 'capacity'):
+            root = Path(folder).resolve()
+            work, retained = root / 'compile', root / 'previous'
+            output = work / 'scratch/release'
+            output.mkdir(parents=True)
+            for name in ('cache', 'config', 'modules', 'security', 'source'):
+                (work / name).mkdir()
+            binary = output / C.ROLES['documents'][1]
+            binary.write_bytes(b'\x7fELF\x02\x01\x01' + bytes(9) + b'\x03\x00\x3e\x00')
+            binary.chmod(0o755)
+            assets = output / 'fixture.resources/Assets.json'
+            assets.parent.mkdir()
+            assets.write_text('{}')
+            receipt = work / 'source-inputs.json'
+            receipt.write_text('{}')
+            source_sha = C.B.digest(receipt)
+            baseline = {'buildOS': 'kali-rolling'}
+            toolchain = {'version': 'fixture'}
+            flags = ['swift', 'build']
+            (work / 'result.json').write_text(json.dumps({
+                'status': 'NATIVE_HELPER_COMPILED_NOT_RUNTIME_ADMITTED_NOT_MODEL_EXECUTED',
+                'sourceInputsSHA256': source_sha,
+                'component': 'documents', 'arch': 'amd64', 'baseline': baseline,
+                'toolchain': toolchain, 'buildFlags': flags, 'runtimeSource': {'mode': 'public'},
+                'artifact': {'path': str(binary), 'size': binary.stat().st_size, 'sha256': C.B.digest(binary),
+                             'resources': C.P.rows(output, roots=['fixture.resources'])},
+            }))
+            with self.assertRaisesRegex(ValueError, 'does not match'):
+                C.retain_compiler_cache(work, retained, 'documents', 'arm64', baseline, toolchain, flags, 1024**2)
+            self.assertFalse(retained.exists())
+            self.assertEqual(
+                C.retain_compiler_cache(work, retained, 'documents', 'amd64', baseline, toolchain, flags, 1024**2),
+                source_sha,
+            )
+            previous_binary = retained / 'retained-compiler-output' / binary.name
+            previous_sha = C.B.digest(previous_binary)
+            self.assertEqual(C.B.digest(binary), previous_sha)
+            binary.write_bytes(b'rebuilt')
+            self.assertEqual(C.B.digest(previous_binary), previous_sha)
+            self.assertEqual(C.B.digest(retained / 'source-inputs.json'), source_sha)
+            self.assertEqual((retained / 'retained-compiler-output' / 'fixture.resources/Assets.json').read_text(), '{}')
+            self.assertTrue((retained / 'source').is_dir())
+            self.assertFalse((work / 'source').exists())
+
+
 class BuildArgumentTests(unittest.TestCase):
     def test_public_parser_help_enters_without_removed_producer_map(self):
         output = io.StringIO()

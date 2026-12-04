@@ -198,6 +198,20 @@ def active_installation(args):
     return base, receipt_path, receipt
 
 
+def verify_preserved_document_profile(previous, installed, manifest):
+    def profile(document):
+        if document is None:
+            return None
+        return document['identity']['model'], document['identity']['modelRevision']
+
+    if profile(previous) != profile(installed):
+        raise RuntimeError('Upgrade changed the configured document profile.')
+    if installed is not None:
+        candidates = [manifest.get('documentExtraction'), *manifest.get('documentProfiles', {}).values()]
+        if installed not in candidates:
+            raise RuntimeError('The installed document descriptor differs from the signed payload.')
+
+
 def activate_candidate(args):
     base, receipt_path, receipt = active_installation(args)
     bundle = args.bundle.resolve(strict=True)
@@ -229,6 +243,7 @@ def activate_candidate(args):
             raise RuntimeError('Upgrade changed an existing installation property: ' + key)
     if updated['manifestSHA256'] != args.manifest_sha256 or updated['state'] != 'active':
         raise RuntimeError('Installation did not activate the prepared bundle.')
+    verify_preserved_document_profile(receipt.get('documentExtraction'), updated.get('documentExtraction'), manifest)
     cleanup_warnings = []
     removed = []
     try:
@@ -237,6 +252,7 @@ def activate_candidate(args):
         cleanup_warnings.append(str(error))
     print(json.dumps({'status': 'passed', 'canonicalStoreID': before_reader['storeID'],
                       'release': updated['release'],
+                      'documentIdentity': (updated.get('documentExtraction') or {}).get('identity'),
                       'manifestSHA256': args.manifest_sha256, 'removedOldReleases': removed,
                       'cleanupWarnings': cleanup_warnings}))
 

@@ -215,7 +215,11 @@ final class DocumentContentStore: @unchecked Sendable {
         try reference.validate()
         let data = try files.read(
             path: try directory(reference.contentID) + ["manifest.json"], maximumBytes: Self.maximumNodeBytes)
-        return try decodeManifest(data, reference: reference)
+        let manifest = try decodeManifest(data, reference: reference)
+        if manifest.identity.parser == DocumentConverterIdentity.docLangParser {
+            try requireVerifiedTreeFeatures([CanonicalFormatSupport.docLang], incoming: false)
+        }
+        return manifest
     }
     private func decodeManifest(_ data: Data, reference: DocumentContentReference) throws -> DocumentManifest
     {
@@ -277,7 +281,8 @@ final class DocumentContentStore: @unchecked Sendable {
         let page = try DocumentValue.strictDecode(DocumentStoredPage.self, data: data)
         try validate(page, source: manifest.source, identity: manifest.identity)
         guard page.pageNumber == pageNumber else { throw integrity("Saved page identity changed.") }
-        try requireVerifiedTreeFeatures(page.requiredDocumentFeatures, incoming: false)
+        try requireVerifiedTreeFeatures(
+            page.requiredDocumentFeatures(for: manifest.identity), incoming: false)
         counterLock.lock()
         pageReadCount += 1
         counterLock.unlock()
@@ -293,7 +298,7 @@ final class DocumentContentStore: @unchecked Sendable {
             reference, source: source, identity: identity, extractedAt: extractedAt,
             base: directory(reference.contentID), boundary: boundary, progress: progress,
             visit: { page, _ in
-                features.formUnion(page.requiredDocumentFeatures)
+                features.formUnion(page.requiredDocumentFeatures(for: identity))
             })
         try requireVerifiedTreeFeatures(features, incoming: false)
     }
@@ -311,7 +316,7 @@ final class DocumentContentStore: @unchecked Sendable {
             reference, source: representation.source,
             identity: representation.identity, extractedAt: representation.extractedAt, base: stage,
             visit: { page, _ in
-                features.formUnion(page.requiredDocumentFeatures)
+                features.formUnion(page.requiredDocumentFeatures(for: representation.identity))
             })
         try requireVerifiedTreeFeatures(features, incoming: true)
     }
@@ -395,7 +400,7 @@ final class DocumentContentStore: @unchecked Sendable {
             throw integrity("Document provenance differs from its canonical representation.")
         }
         var total: Int64 = 0
-        var counts = [Int64](repeating: 0, count: 5)
+        var counts = [Int64](repeating: 0, count: DocumentCoverage.statuses.count)
         try visitClosure(
             base: base,
             rootEntry: .init(
@@ -411,9 +416,7 @@ final class DocumentContentStore: @unchecked Sendable {
             try progress(page.pageNumber)
             try visit(page, encodedCount)
         }
-        let coverage = try DocumentCoverage(
-            converted: counts[0], unsupported: counts[1], truncated: counts[2], timedOut: counts[3],
-            failed: counts[4])
+        let coverage = try DocumentCoverage(statusCounts: counts)
         guard total == manifest.totalEncodedBytes, coverage == manifest.coverage else {
             throw integrity("Document closure count or coverage changed.")
         }
@@ -577,7 +580,7 @@ final class DocumentContentStore: @unchecked Sendable {
             base: directory(reference.contentID), rootEntry: rootEntry, level: manifest.rootLevel,
             source: manifest.source, identity: manifest.identity, boundary: boundary
         ) { page, byteCount in
-            let missing = page.requiredDocumentFeatures.subtracting(verified)
+            let missing = page.requiredDocumentFeatures(for: manifest.identity).subtracting(verified)
             try requireVerifiedTreeFeatures(missing, incoming: false)
             verified.formUnion(missing)
             try visit(page, byteCount)
@@ -631,7 +634,7 @@ final class DocumentContentStore: @unchecked Sendable {
     fileprivate func validatePrepared(_ prepared: PreparedDocumentContent) throws {
         var pages: Int64 = 0
         var bytes: Int64 = 0
-        var counts = [Int64](repeating: 0, count: 5)
+        var counts = [Int64](repeating: 0, count: DocumentCoverage.statuses.count)
         try visitClosure(
             base: prepared.stage, rootEntry: prepared.rootEntry, level: prepared.rootLevel,
             source: prepared.source, identity: prepared.identity
@@ -645,9 +648,7 @@ final class DocumentContentStore: @unchecked Sendable {
             bytes = sum.partialValue
             counts[try statusIndex(page.status)] += 1
         }
-        let coverage = try DocumentCoverage(
-            converted: counts[0], unsupported: counts[1], truncated: counts[2], timedOut: counts[3],
-            failed: counts[4])
+        let coverage = try DocumentCoverage(statusCounts: counts)
         guard pages == prepared.rootEntry.lastPage, bytes == prepared.byteCount, coverage == prepared.coverage
         else {
             throw integrity("Prepared document closure differs from its publication metadata.")
@@ -1047,7 +1048,15 @@ final class DocumentContentStore: @unchecked Sendable {
     }
 
     func permitsContextualPages() throws -> Bool {
-        let feature = PersonalFeatureState.contextualPages
+        try permitsPageFeature(PersonalFeatureState.contextualPages)
+    }
+
+    func permitsEmbeddedPDFText(mediaType: String) throws -> Bool {
+        guard mediaType == "application/pdf" else { return false }
+        return try permitsPageFeature(PersonalFeatureState.searchableBlocks)
+    }
+
+    private func permitsPageFeature(_ feature: PersonalFeatureState.Feature) throws -> Bool {
         if personalFeatureGuard {
             return try PersonalFeatureState.permitsDocumentPublication(
                 feature, root: root, ownerUID: ownerUID, support: canonicalFormatSupport)
@@ -1097,7 +1106,7 @@ final class DocumentContentStore: @unchecked Sendable {
         var parts: Int64 = 1
         var pages: Int64 = 0
         var bytes: Int64 = 0
-        var counts = [Int64](repeating: 0, count: 5)
+        var counts = [Int64](repeating: 0, count: DocumentCoverage.statuses.count)
         var features: Set<String> = []
         try visitClosure(
             base: base,
@@ -1119,11 +1128,9 @@ final class DocumentContentStore: @unchecked Sendable {
                 pages = next.partialValue
                 bytes = total.partialValue
                 counts[try statusIndex(page.status)] += 1
-                features.formUnion(page.requiredDocumentFeatures)
+                features.formUnion(page.requiredDocumentFeatures(for: manifest.identity))
             })
-        let coverage = try DocumentCoverage(
-            converted: counts[0], unsupported: counts[1], truncated: counts[2], timedOut: counts[3],
-            failed: counts[4])
+        let coverage = try DocumentCoverage(statusCounts: counts)
         guard pages == reference.pageCount, bytes == reference.totalEncodedBytes,
             coverage == reference.coverage,
             try files.inspectDocumentTree(base, synchronize: synchronize) == parts
@@ -1194,7 +1201,7 @@ final class DocumentContentStore: @unchecked Sendable {
                 throw TractandaError("invalidDocumentOutput", "Generated page original hash changed.")
             }
             if let output = page.page {
-                try output.parsed.validateStoredDocTags()
+                try output.validateStoredExtraction(identity: identity)
                 guard
                     output.geometry.sourceUnit
                         == (source.mediaType == "application/pdf" ? "pdfPoint" : "pixel")
@@ -1239,7 +1246,7 @@ final class DocumentContentStore: @unchecked Sendable {
     }
     fileprivate func statusIndex(_ value: String) throws -> Int {
         guard
-            let index = ["converted", "unsupported", "truncated", "timeout", "failed"].firstIndex(of: value)
+            let index = DocumentCoverage.statuses.firstIndex(of: value)
         else { throw integrity("Unknown saved page outcome.") }
         return index
     }
@@ -1249,10 +1256,21 @@ final class DocumentContentStore: @unchecked Sendable {
 }
 
 extension DocumentStoredPage {
-    var requiredDocumentFeatures: Set<String> {
-        guard let page else { return [] }
-        var features: Set<String> = []
-        if page.parsed.requiresExtendedDocTags { features.insert(CanonicalFormatSupport.extendedDocTags) }
+    func requiredDocumentFeatures(for identity: DocumentConverterIdentity) -> Set<String> {
+        // The manifest itself requires this reader, even for an all-failure document.
+        var features: Set<String> =
+            identity.parser == DocumentConverterIdentity.docLangParser ? [CanonicalFormatSupport.docLang] : []
+        guard let page else { return features }
+        if page.textSource?.isDocLang == true {
+            features.insert(CanonicalFormatSupport.docLang)
+            return features
+        }
+        // The searchable-blocks reader understands the complete tagged partial format and PDF grid.
+        if page.textSource != nil {
+            features.insert(CanonicalFormatSupport.searchableBlocks)
+        } else if page.parsed.requiresExtendedDocTags {
+            features.insert(CanonicalFormatSupport.extendedDocTags)
+        }
         if page.requiresContextualPages { features.insert(CanonicalFormatSupport.contextualPages) }
         return features
     }
@@ -1271,7 +1289,7 @@ final class DocumentContentWriter {
     private var count: Int64 = 0
     private var pageBytes: Int64 = 0
     private var writtenBytes: Int64 = 0
-    private var counts = [Int64](repeating: 0, count: 5)
+    private var counts = [Int64](repeating: 0, count: DocumentCoverage.statuses.count)
     private var published = false
     fileprivate init(
         store: DocumentContentStore, stage: [String], source: AttachmentDocumentSource,
@@ -1287,9 +1305,7 @@ final class DocumentContentWriter {
     var acceptedPages: Int64 { count }
     var coverage: DocumentCoverage {
         get throws {
-            try DocumentCoverage(
-                converted: counts[0], unsupported: counts[1], truncated: counts[2],
-                timedOut: counts[3], failed: counts[4])
+            try DocumentCoverage(statusCounts: counts)
         }
     }
     func append(_ page: DocumentStoredPage) throws {
@@ -1357,9 +1373,7 @@ final class DocumentContentWriter {
         if !frontiers[0].isEmpty { try flush(0) }
         for level in 1...9 {
             if frontiers[level].count == 1, frontiers[(level + 1)...].allSatisfy(\.isEmpty) {
-                let coverage = try DocumentCoverage(
-                    converted: counts[0], unsupported: counts[1], truncated: counts[2], timedOut: counts[3],
-                    failed: counts[4])
+                let coverage = try DocumentCoverage(statusCounts: counts)
                 let prepared = PreparedDocumentContent(
                     stage: stage, source: source, identity: identity,
                     extractedAt: extractedAt, rootEntry: frontiers[level][0], rootLevel: level - 1,
@@ -1395,6 +1409,15 @@ struct DocumentPublicationReceipt: Codable {
 }
 
 extension DocumentContentStore {
+    func requireProducerFeature(for identity: DocumentConverterIdentity) throws {
+        if identity.parser == DocumentConverterIdentity.docLangParser,
+            try !permitsPageFeature(PersonalFeatureState.docLang)
+        {
+            throw TractandaError(
+                "canonicalFeatureInactive", "Enable the DocLang reader before producing DocLang pages.")
+        }
+    }
+
     func makeNativeSession(
         intent: DocumentJobIntent, original: DocumentVerifiedOriginal,
         configuration: DocumentConverterConfiguration, executableSHA256: String,
@@ -1403,11 +1426,13 @@ extension DocumentContentStore {
         runtimeVerifier: DocumentRuntimeVerifier = DocumentNativeSession.verifyRuntime,
         pool: DocumentWorkerPool? = nil
     ) throws -> DocumentNativeSession {
-        try DocumentNativeSession(
+        try requireProducerFeature(for: intent.identity)
+        return try DocumentNativeSession(
             intent: intent, original: original, configuration: configuration,
             expectedExecutableSHA256: executableSHA256, files: files, root: root, budgets: budgets,
             cancellation: cancellation, expectedPageCount: expectedPageCount,
-            runtimeVerifier: runtimeVerifier, pool: pool, contextualPage: try permitsContextualPages())
+            runtimeVerifier: runtimeVerifier, pool: pool, contextualPage: try permitsContextualPages(),
+            searchableBlocks: try permitsPageFeature(PersonalFeatureState.searchableBlocks))
     }
 }
 

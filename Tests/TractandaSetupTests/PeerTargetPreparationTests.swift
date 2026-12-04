@@ -79,6 +79,10 @@ enum GuardedFixtureDirectory {
         if let context {
             let actual = root.resolvingSymlinksInPath()
             _ = try validate(actual)
+            // Keep the full source in the proof, but use one filename component on disk.
+            guard let sourceName = source.split(separator: "/").last,
+                sourceName != ".", sourceName != "..", !sourceName.contains("\0")
+            else { throw TractandaError("fixtureRoot", "Fixture proof source has no safe basename.") }
             guard actual.path == root.path, actual.deletingLastPathComponent().path == context.root.path,
                 test.utf8.count <= 256
             else { throw TractandaError("fixtureRoot", "Fixture escaped its override.") }
@@ -114,7 +118,8 @@ enum GuardedFixtureDirectory {
             }
             try FileManager.default.moveItem(
                 at: temporary,
-                to: context.proof.appendingPathComponent(source + "-" + root.lastPathComponent + ".json"))
+                to: context.proof.appendingPathComponent(
+                    sourceName + "-" + root.lastPathComponent + ".json"))
             let directory = open(context.proof.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard directory >= 0 else {
                 throw TractandaError("fixtureRoot", "Cannot open fixture proof directory.")

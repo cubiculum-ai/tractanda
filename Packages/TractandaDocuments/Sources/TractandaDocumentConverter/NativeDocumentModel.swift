@@ -1,8 +1,23 @@
+import Foundation
 import MLX
+import MLXHuggingFace
 import MLXLMCommon
 import MLXNN
+import MLXVLM
+import VMLXTokenizers
 
 enum NativeDocumentModel {
+    static func load(from directory: URL, expectedWeights: [String: [Int]]) async throws -> ModelContext {
+        var context = try await VLMModelFactory.shared.load(
+            from: directory, using: #huggingFaceTokenizerLoader())
+        try PinnedDocumentAssets.verifyEndTokens(context.configuration.eosTokenIds)
+        try require(context.configuration.extraEOSTokens.isEmpty, "Unexpected extra document end tokens.")
+        try configure(context.model, expectedWeights: expectedWeights)
+        context.processor = NativeDocumentInput(
+            tokenizer: context.tokenizer, traceDirectory: nil, comparisonDirectory: nil)
+        return context
+    }
+
     static var inferenceDType: DType {
         #if os(Linux)
             .float32

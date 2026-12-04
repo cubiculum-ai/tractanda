@@ -9,7 +9,7 @@ CONVERTER='Packages/TractandaDocuments/Sources/TractandaDocumentConverter/Genera
 REGISTRY='debian/linux-runtime-inputs.json'
 PLACEHOLDERS={'amd64':'0'*64,'arm64':'1'*64,'kali-amd64':'2'*64,'kali-arm64':'3'*64}
 EXCLUDED={REGISTRY:'Generated packaging output index binds resulting component manifests; not a converter compiler input.'}
-SELECTION_PROFILE='tractanda.linux-docling-compiler-inputs.v3'
+SELECTION_PROFILE='tractanda.linux-docling-compiler-inputs.v4'
 SOURCE_ROOTS=(
     'Packages/TractandaClient/Package.swift',
     'Packages/TractandaClient/Sources/TractandaClient',
@@ -19,7 +19,6 @@ SOURCE_ROOTS=(
     'Packages/TractandaDocuments/Sources/DoclingRaster',
     'Packages/TractandaDocuments/Sources/TractandaDocumentConverter',
     'Packages/TractandaDocuments/Sources/CDoclingRaster',
-    'Packages/TractandaDocuments/RuntimePatches',
     'Packages/TractandaDocuments/ThirdPartyNotices',
     'config/model-artifacts.json',
     'scripts/build-linux-ml-component.py',
@@ -64,13 +63,8 @@ def normalize(relative,data):
     assert not re.search(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])',text_without_digest)
     return text.encode(),actual
 
-def selected_roots(runtime_source=None):
-    return tuple(name for name in SOURCE_ROOTS if runtime_source is None
-                 or name != 'Packages/TractandaDocuments/RuntimePatches')
-
-
-def normalized_rows(P,C,source,expected_templates,runtime_source=None):
-    roots=selected_roots(runtime_source)
+def normalized_rows(P,source,expected_templates):
+    roots=SOURCE_ROOTS
     for name in roots:
         p=source/name;assert p.exists() and not p.is_symlink(),name
     rows=P.rows(source,roots=roots,skip=P.SKIP);out=[];actual={};seen=set()

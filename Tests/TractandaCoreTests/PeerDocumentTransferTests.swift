@@ -65,7 +65,7 @@ final class PeerDocumentTransferTests: XCTestCase {
     private func tree(
         opaquePage: Data? = nil, source suppliedSource: AttachmentDocumentSource? = nil,
         preservedWhitespace: Bool = false, identity: DocumentConverterIdentity = .init(),
-        firstPageDocTags: String? = nil, firstPageRegionBreaks: [Int]? = nil
+        firstPageMarkup: String? = nil, firstPageRegionBreaks: [Int]? = nil, firstPagePartial: Bool = false
     ) throws
         -> Tree
     {
@@ -86,17 +86,26 @@ final class PeerDocumentTransferTests: XCTestCase {
                     DocumentStoredPage(
                         pageNumber: Int64(number), sourceSHA256: source.sha256,
                         status: number == 1 ? "failed" : "timeout", failureCode: "fixture"))
-            if number == 1, let raw = firstPageDocTags {
+            if number == 1, let raw = firstPageMarkup {
                 let geometry = try DocumentPageGeometry(
                     sourceWidth: 640, sourceHeight: 320,
                     sourceUnit: source.mediaType == "application/pdf" ? "pdfPoint" : "pixel",
                     displayWidth: 640,
                     displayHeight: 320, canvasWidth: 2048, canvasHeight: 1024,
                     contentLeft: 0, contentTop: 0, contentWidth: 2048, contentHeight: 1024)
-                let output = try AttachmentDocumentPage(
-                    pageNumber: number, geometry: geometry, rasterSHA256: String(repeating: "b", count: 64),
-                    parsed: DoclingDocTagsParser.parse(raw), generatedTokens: 54, stopReason: "stop",
-                    regionBreaks: firstPageRegionBreaks)
+                let raster = String(repeating: "b", count: 64)
+                let output: AttachmentDocumentPage
+                if identity.parser == DocumentConverterIdentity.docLangParser {
+                    output = try AttachmentDocumentPage(
+                        pageNumber: number, geometry: geometry, rasterSHA256: raster,
+                        rawDocLang: raw, generatedTokens: 54, stopReason: "stop")
+                } else {
+                    output = try DocumentGeneratedPage(
+                        pageNumber: number, geometry: geometry, rasterSHA256: raster,
+                        rawDocTags: raw, generatedTokens: 54, stopReason: "stop",
+                        regionBreaks: firstPageRegionBreaks, partialBlocks: firstPagePartial ? true : nil
+                    ).materialize()
+                }
                 page = try JSON.encode(
                     DocumentStoredPage(pageNumber: Int64(number), sourceSHA256: source.sha256, page: output))
             }
@@ -129,7 +138,8 @@ final class PeerDocumentTransferTests: XCTestCase {
             kind: .document, id: content, length: root.count, sha256: hash(root),
             part: .init(role: .node, level: 1, ordinal: 0))
         let coverage = try DocumentCoverage(
-            converted: firstPageDocTags == nil ? 0 : 1, timedOut: 1, failed: firstPageDocTags == nil ? 1 : 0)
+            converted: firstPageMarkup != nil && !firstPagePartial ? 1 : 0, timedOut: 1,
+            failed: firstPageMarkup == nil ? 1 : 0, partial: firstPagePartial ? 1 : 0)
         let total = pages.reduce(Int64(0)) { $0 + Int64($1.1.count) }
         var raw = try JSON.encode(
             DocumentManifest(
@@ -471,7 +481,7 @@ final class PeerDocumentTransferTests: XCTestCase {
         let raw =
             "<doctag><code><loc_0><loc_0><loc_500><loc_500><_SQL_>first\n\nANCHORRIGHT 29\n</code>\n</doctag>"
         let expectedText = "first\n\nANCHORRIGHT 29\n"
-        let tree = try tree(firstPageDocTags: raw, firstPageRegionBreaks: [512])
+        let tree = try tree(firstPageMarkup: raw, firstPageRegionBreaks: [512])
         let package = try id()
         try sendTree(tree, package: package, fixture: f)
         let document = try document(tree)
@@ -552,6 +562,59 @@ final class PeerDocumentTransferTests: XCTestCase {
             XCTAssertEqual(($0 as? TractandaError)?.code, "incompatibleCanonicalReader")
         }
         XCTAssertNoThrow(try current.require(requirement))
+    }
+
+    func testPartialPageKeepsCoverageAndSearchableBlocksAcrossPeerTransfer() throws {
+        let f = try fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let raw = "<doctag><text>first</text><formula>x+y</formula><text>last</text></doctag>"
+        let tree = try tree(firstPageMarkup: raw, firstPagePartial: true)
+        let package = try id()
+        try sendTree(tree, package: package, fixture: f)
+        let doc = try document(tree)
+        let index = try verificationIndex(f)
+        let verifier = try PeerDocumentVerification(contents: f.contents, originals: f.originals)
+        _ = try finishVerification(
+            verifier, index: index, document: doc, package: package,
+            transfer: f.transfer, publish: true)
+        let first = try f.contents.readPage(tree.reference, pageNumber: 1)
+        XCTAssertEqual(first.status, "partial")
+        XCTAssertEqual(first.page?.parsed.text, "first\nlast")
+        XCTAssertEqual(first.page?.parsed.rawDocTags, raw)
+        XCTAssertEqual(
+            first.requiredDocumentFeatures(for: .init()), [CanonicalFormatSupport.searchableBlocks])
+        XCTAssertEqual(tree.reference.coverage.partial, 1)
+        let floor = try XCTUnwrap(CanonicalReaderRequirement.load(root: f.root, ownerUID: getuid()))
+        XCTAssertTrue(floor.capabilities.contains(CanonicalFormatSupport.searchableBlocks))
+    }
+
+    func testPeerPreservesDocLangTranscriptAndRequiresItsReaderEvenForFailedPages() throws {
+        let identity = try DocumentConverterIdentity(
+            docLangConverter: "test-reference", model: "fixture",
+            modelRevision: String(repeating: "a", count: 40),
+            runtimeRevision: String(repeating: "b", count: 40))
+        let raw = "<doclang><text>first</text><unknown>omitted</unknown><text>last</text></doclang>"
+        for markup in [raw, nil] {
+            let f = try fixture()
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let tree = try tree(identity: identity, firstPageMarkup: markup, firstPagePartial: markup != nil)
+            let package = try id()
+            try sendTree(tree, package: package, fixture: f)
+            let verifier = try PeerDocumentVerification(contents: f.contents, originals: f.originals)
+            _ = try finishVerification(
+                verifier, index: verificationIndex(f), document: document(tree),
+                package: package, transfer: f.transfer, publish: true)
+            let first = try f.contents.readPage(tree.reference, pageNumber: 1)
+            if let markup {
+                XCTAssertEqual(first.status, "partial")
+                XCTAssertEqual(first.page?.parsed.rawDocLang, markup)
+                XCTAssertEqual(first.page?.parsed.text, "first\nlast")
+            } else {
+                XCTAssertEqual(first.status, "failed")
+            }
+            let floor = try XCTUnwrap(CanonicalReaderRequirement.load(root: f.root, ownerUID: getuid()))
+            XCTAssertTrue(floor.capabilities.contains(CanonicalFormatSupport.docLang))
+        }
     }
 
     func testVerificationRestartRetainsTransferredBytesAndUndersizedWindowIsActionable() throws {

@@ -22,6 +22,7 @@ let usage = """
       tractanda [--profile NAME | --socket PATH] cluster features
       tractanda [--profile NAME | --socket PATH] cluster enable-feature FEATURE
       tractanda [--profile NAME | --socket PATH] document-runtime status|unload [--json]
+      tractanda inspect-doclang FILE|- [--json]
       tractanda [--profile NAME | --socket PATH] memory recall --binding FILE [--limit N] [--json]
       tractanda [--profile NAME | --socket PATH] memory remember --binding FILE --fields FILE --journal NEWDIR [--json]
       tractanda [--profile NAME | --socket PATH] memory checkpoint --binding FILE --expected-revision UUID --fields FILE --journal NEWDIR [--json]
@@ -41,7 +42,7 @@ let usage = """
       tractanda seed STORE [--index-directory PATH]
       tractanda configure-access STORE TAGGED_CONFIG_JSON OPERATION_ID [--index-directory PATH]
       tractanda serve STORE SOCKET [--max-requests N] [--index-directory PATH]
-      tractanda daemon STORE SOCKET [--index-directory PATH] [--http-port PORT|--no-http] [--public-jmap-config ABSOLUTE_JSON_PATH] [--managed] [--document-converter PATH --document-model-directory PATH --document-scratch-directory PATH] [--document-worker-idle-seconds N] [--document-inspect-seconds N] [--document-model-load-seconds N] [--document-page-seconds N] [--document-no-progress-seconds N] [--document-termination-grace-seconds N] [--attachment-upload-idle-seconds N] [--attachment-staged-byte-quota N] [--attachment-minimum-free-bytes N] [--rebuild-no-progress-seconds N] [--view ID | --project-root ID --status-root ID [--project ID]]
+      tractanda daemon STORE SOCKET [--index-directory PATH] [--http-port PORT|--no-http] [--public-jmap-config ABSOLUTE_JSON_PATH] [--managed] [--document-converter PATH --document-model-directory PATH --document-scratch-directory PATH [--document-profile 258m|v2-500m|v2-2b]] [--document-worker-idle-seconds N] [--document-inspect-seconds N] [--document-model-load-seconds N] [--document-page-seconds N] [--document-no-progress-seconds N] [--document-termination-grace-seconds N] [--attachment-upload-idle-seconds N] [--attachment-staged-byte-quota N] [--attachment-minimum-free-bytes N] [--rebuild-no-progress-seconds N] [--view ID | --project-root ID --status-root ID [--project ID]]
       tractanda connections list|add|default|remove ...
       tractanda service prepare|install|activate|start|stop|status|uninstall ...
       tractanda models prefetch|status|import|run --manifest PATH --storage PATH [--artifact ID] [--from DIRECTORY] [-- EXECUTABLE ARGS...]
@@ -181,6 +182,13 @@ func run() throws {
             return (ItemClient(connection: connection), connection.socketPath)
         }, emit: output)
     {
+        return
+    }
+    if command == "inspect-doclang" {
+        guard !hasConnectionOptions else {
+            throw TractandaError("usage", "inspect-doclang reads a local transcript.")
+        }
+        try inspectDocLang(Array(args.dropFirst()))
         return
     }
     if try contentCommand(args, hasConnectionOptions: hasConnectionOptions) { return }

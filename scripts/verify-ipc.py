@@ -57,10 +57,10 @@ def read_exact(connection, count):
     return bytes(result)
 
 
-def wire(path, envelope):
+def wire(path, envelope, *, timeout=20):
     data = json.dumps(envelope, ensure_ascii=False).encode()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(20)
+        connection.settimeout(timeout)
         connection.connect(str(path))
         connection.sendall(struct.pack("!I", len(data)) + data)
         count = struct.unpack("!I", read_exact(connection, 4))[0]
@@ -69,9 +69,9 @@ def wire(path, envelope):
 
 
 class Client:
-    def __init__(self, path):
+    def __init__(self, path, *, timeout=20):
         self.path = path
-        self.context = DiscoveryContext(lambda envelope: wire(self.path, envelope))
+        self.context = DiscoveryContext(lambda envelope: wire(self.path, envelope, timeout=timeout))
 
     def batch(self, calls):
         result = self.context.request(calls)

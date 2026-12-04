@@ -35,12 +35,12 @@
   },
   "reviewedNativeRecipe": {
     "path": "scripts/build-docling-linux-native.py",
-    "sha256": "6a93ea934cf65bb7460dce46cb4d9a1c47ae94e2aff7017b662ca7d788d7c7db"
+    "sha256": "185d237a9582162e87454e394135ec10ca3ed9567f089c1be21451effdabd214"
   },
   "nativeClosureContract": "lib/tractanda/document-native-closure.json; exact expected digest remains unadmitted until native behavior/closure review",
   "privateSONAMEs": [
     "libtractanda_docling_pdf.so.1",
     "libtractanda_docling_images.so.1"
   ],
-  "rasterABIHeaderSHA256": "9d3e8d1dee76063788aa3d425790d5c5e2e63b289c89aa41e80202048d0875cf"
+  "rasterABIHeaderSHA256": "0363e422dab214e672fa169f3a38a4d490adde550cc522103c04f687e78a0fbc"
 }

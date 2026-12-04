@@ -166,6 +166,7 @@ def main():
         shutil.copytree(original.parent, source / 'Packages', ignore=shutil.ignore_patterns('.git', '.build', '.swiftpm', '__pycache__'))
     package = source / 'Packages' / package_name
     environment = dict(os.environ, TRACTANDA_VMLX_SOURCE=args.source)
+    environment.pop('TRACTANDA_DOCLING_V2', None)
     if args.source == 'local':
         environment['TRACTANDA_VMLX_PATH'] = str(home / 'vmlx-swift')
     paths = {name: (getattr(args, name) or work / name).resolve() for name in ('scratch', 'cache', 'config', 'security')}
@@ -194,6 +195,7 @@ def main():
                 'paths': {name: str(path) for name, path in paths.items()},
                 'consumerFiles': V.snapshot_files(source / 'Packages')}
         V.write(work / 'resolved-build.json', plan)
+    V.configure_document_features(environment, args.component, checkout)
     graph = json.loads(checked([args.swift, 'package', *common, 'show-dependencies', '--format', 'json'],
                               environment, work, capture=True))
     selected_graph = V.verify_dependency_graph(graph, checkout)

@@ -50,11 +50,15 @@ Linux builds consume an immutable recursive source capture made under the shared
 lock, or resolve the explicitly selected public source. This is disposable input
 for a compiler, not another maintained fork. See [Linux payload production](linux-payload-producer.md).
 
-The selected runtime supplies its own GELU and Linux support. New builds no longer
-apply Tractanda's old `61a4b20` runtime patches. Historical release descriptors
-remain identifiable; they must not be relabelled as builds of the shared tree.
-Model asset hashes, preprocessing, tokenizer admission, output formats and
-permission checks remain independently validated.
+The selected runtime supplies its own GELU and Linux support. The converter owns
+the 258M model-file allowlist, file hashes, processor geometry and resolved EOS
+checks. The multi-profile converter also carries separate exact asset receipts for
+the Granite Docling V2 500M and original 2B BF16 checkpoints. See
+[model selection and provisioning](attachment-cli.md#selecting-a-document-model).
+Modern packages record the actual selected runtime and include its
+upstream notices. Historical receipts retain their original identities and patch
+hashes. The retired patch tree and corresponding notices can be recovered from
+Git commit `19314cd869c8d6a37af089221a83eabcd08516b1`.
 
 A source receipt proves which code was selected, not model correctness. Package
 admission still requires the reviewed compiler inputs and actual behavior

@@ -42,7 +42,8 @@
             let backend: String
             let runtimeBaseRevision: String
             let runtimeSource: RuntimeSource?
-            let modelAssetsSHA256: String
+            let modelAssetsSHA256: String?
+            let modelProfiles: [String: ModelProfile]?
             let preprocessing: String
             let parser: String
             let sourceRevisions: [String: String]
@@ -52,7 +53,29 @@
             let privateDependencies: [PrivateDependency]
             let osDependencies: [OSDependency]
         }
+        struct ModelProfile: Decodable {
+            let assetsPath: String
+            let assetsSHA256: String
+            let identity: DocumentConverterIdentity
+        }
         static let relativePath = "lib/tractanda/document-native-closure.json"
+        private static let executablePath = "bin/tractanda-document-converter"
+        private static func compiledArchitecture() throws -> String {
+            #if arch(x86_64)
+                "amd64"
+            #elseif arch(arm64)
+                "arm64"
+            #else
+                throw TractandaError("documentConverter", "Unsupported Linux document architecture")
+            #endif
+        }
+        static func matchesMultiProfileExecutable(_ sha256: String) throws -> Bool {
+            let architecture = try compiledArchitecture()
+            return isHash(sha256)
+                && sha256
+                    == GeneratedLinuxDocLangExecutables.digest(
+                        architecture: architecture, baseline: .compiled)
+        }
         /// The branch is selected only from the compiled current finite profile.
         /// Nil source-test builds cannot pass actual Linux package/runtime admission.
         static func compiledCurrentDigest() throws -> String? {
@@ -82,26 +105,50 @@
             return digest
         }
         static func preflight(_ configuration: DocumentConverterConfiguration) throws {
-            guard let expected = try compiledCurrentDigest() else {
-                throw TractandaError("documentConverter", "Linux native document profile is not admitted")
-            }
             let executable = URL(fileURLWithPath: configuration.executablePath)
             try require(
                 executable.lastPathComponent == "tractanda-document-converter"
                     && executable.deletingLastPathComponent().lastPathComponent == "bin",
                 "Unexpected native converter layout")
-            #if arch(x86_64)
-                let architecture = "amd64"
-            #elseif arch(arm64)
-                let architecture = "arm64"
-            #else
-                throw TractandaError("documentConverter", "Unsupported Linux document architecture")
-            #endif
+            let architecture = try compiledArchitecture()
+            let profile = configuration.selectedProfile
+            let multiExecutableSHA = GeneratedLinuxDocLangExecutables.digest(
+                architecture: architecture, baseline: .compiled)
+            let executableUsesMultiProfile =
+                try multiExecutableSHA.map {
+                    try DocumentProcess.executableSHA256(configuration.executablePath) == $0
+                } ?? false
+            if profile.isDocLang || executableUsesMultiProfile {
+                try require(
+                    configuration.producerIdentity == profile.identityOnDocLangRuntime,
+                    "Configured identity differs from the shared Linux document runtime")
+                guard
+                    let expected = LinuxDocLangClosureCommitments.digest(
+                        architecture: architecture, baseline: .compiled),
+                    let executableSHA256 = multiExecutableSHA
+                else {
+                    throw TractandaError("documentConverter", "Linux DocLang runtime is not admitted")
+                }
+                let prefix = LinuxDocLangClosureCommitments.installPrefix
+                try require(
+                    configuration.executablePath == prefix + "/" + executablePath,
+                    "Linux DocLang executable does not use the managed prefix")
+                _ = try verify(
+                    prefix: prefix, expected: expected, architecture: architecture, owner: 0,
+                    profile: profile, executableSHA256: executableSHA256)
+                return
+            }
+            guard let expected = try compiledCurrentDigest() else {
+                throw TractandaError("documentConverter", "Linux native document profile is not admitted")
+            }
             _ = try verify(
                 prefix: executable.deletingLastPathComponent().deletingLastPathComponent().path,
                 expected: expected, architecture: architecture, owner: 0)
         }
-        static func verify(prefix: String, expected: String, architecture: String, owner: UInt32) throws
+        static func verify(
+            prefix: String, expected: String, architecture: String, owner: UInt32,
+            profile: DocumentModelProfile = .granite258M, executableSHA256: String? = nil
+        ) throws
             -> String
         {
             try require(
@@ -134,11 +181,16 @@
             ).data
             try require(sha256(data) == expected, "Native descriptor commitment differs")
             let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let multiProfile = profile.isDocLang || executableSHA256 != nil
             var keys: Set<String> = [
                 "schema", "operatingSystem", "architecture", "backend", "runtimeBaseRevision",
                 "modelAssetsSHA256", "preprocessing", "parser", "sourceRevisions", "patchSHA256s",
                 "buildProvenanceSHA256", "files", "privateDependencies", "osDependencies",
             ]
+            if multiProfile {
+                keys.remove("modelAssetsSHA256")
+                keys.insert("modelProfiles")
+            }
             if object?["runtimeSource"] != nil { keys.insert("runtimeSource") }
             try require(Set(object?.keys.map { $0 } ?? []) == keys, "Unknown native closure fields")
             let rawFiles = object?["files"] as? [[String: Any]]
@@ -147,26 +199,43 @@
                     && rawFiles!.allSatisfy { Set($0.keys) == ["path", "sha256", "size", "mode"] },
                 "Unknown native file fields")
             let descriptor = try JSONDecoder().decode(Descriptor.self, from: data)
-            let identity = DocumentConverterIdentity()
+            let identity = multiProfile ? DocumentModelProfile.granite500mV2.identity : profile.identity
+            let schema =
+                multiProfile
+                ? LinuxDocLangClosureCommitments.schema
+                : (descriptor.runtimeSource == nil
+                    ? "tractanda.document-native-closure.v1" : "tractanda.document-native-closure.v2")
             try require(
-                descriptor.schema
-                    == (descriptor.runtimeSource == nil
-                        ? "tractanda.document-native-closure.v1" : "tractanda.document-native-closure.v2")
+                descriptor.schema == schema
                     && descriptor.operatingSystem == "linux"
                     && descriptor.architecture == architecture
                     && descriptor.backend == "tractanda.linux-raster.v1-pdfium-agg-srgb"
                     && descriptor.runtimeBaseRevision
                         == (descriptor.runtimeSource?.vmlxRevision
                             ?? "61a4b20d4ad01b10466e8fc94c50402a9f994430")
-                    && descriptor.modelAssetsSHA256
-                        == "64894c93726b0b76d2eb5c20f001c61d6fc2eea1ef848b23773ba60cae9e00ef"
                     && descriptor.preprocessing == identity.preprocessing
                     && descriptor.parser == identity.parser && isHash(descriptor.buildProvenanceSHA256),
                 "Native profile/provenance differs")
+            if multiProfile {
+                guard let executableSHA256, isHash(executableSHA256) else {
+                    throw TractandaError("documentConverter", "Linux DocLang executable has no commitment")
+                }
+                try verifySharedProfiles(descriptor)
+                let bytes = try read(
+                    directory: directory, path: executablePath, owner: owner, expectedSize: nil,
+                    expectedMode: nil, limit: 256 * 1024 * 1024, collect: false)
+                try require(bytes.digest == executableSHA256, "Linux DocLang executable hash differs")
+            } else {
+                try require(
+                    descriptor.modelAssetsSHA256
+                        == "64894c93726b0b76d2eb5c20f001c61d6fc2eea1ef848b23773ba60cae9e00ef",
+                    "Native model manifest differs")
+            }
             if let source = descriptor.runtimeSource {
                 try require(
                     source.schema == "tractanda.runtime-source-payload.v1"
-                        && identity.converter == DocumentConverterIdentity.linuxFP32Converter
+                        && (identity.converter == DocumentConverterIdentity.linuxFP32Converter
+                            || multiProfile)
                         && source.runtimeCodeSHA256 == identity.runtimeRevision
                         && isHash(source.runtimeCodeSHA256) && isHash(source.executionSHA256)
                         && isHash(source.sourceReceiptSHA256) && isHash(source.qualificationSHA256)
@@ -175,6 +244,18 @@
                         && descriptor.files.contains {
                             $0.path == source.sourceManifestPath && $0.sha256 == source.sourceManifestSHA256
                         }, "Selected native source provenance differs from the compiled current profile")
+                if multiProfile {
+                    #if !TRACTANDA_DOCLING_V2_LINUX_CANDIDATE
+                        try require(
+                            source.qualificationSHA256 != String(repeating: "0", count: 64),
+                            "Linux DocLang closure requires qualification")
+                    #endif
+                    try require(
+                        descriptor.files.contains {
+                            $0.path == "licenses/Docling/linux-build-provenance.json"
+                                && $0.sha256 == descriptor.buildProvenanceSHA256
+                        }, "Linux DocLang build provenance differs")
+                }
             } else {
                 try require(
                     identity.runtimeRevision == "61a4b20d4ad01b10466e8fc94c50402a9f994430",
@@ -219,6 +300,35 @@
                 try require(bytes.digest == file.sha256, "Private native file hash differs")
             }
             return expected
+        }
+        private static func verifySharedProfiles(_ descriptor: Descriptor) throws {
+            let expected: [DocumentModelProfile: String] = [
+                .granite258M: "ModelAssets.json",
+                .granite500mV2: "DocLang500MAssets.json", .granite2bV2: "DocLang2BAssets.json",
+            ]
+            guard let models = descriptor.modelProfiles,
+                Set(models.keys) == Set(expected.keys.map(\.rawValue))
+            else {
+                throw TractandaError("documentConverter", "Linux DocLang profile set differs")
+            }
+            for (profile, filename) in expected {
+                guard let model = models[profile.rawValue],
+                    model.identity == profile.identityOnDocLangRuntime,
+                    model.assetsPath == "bin/TractandaDocuments_TractandaDocumentConverter.resources/"
+                        + filename,
+                    descriptor.files.contains(where: {
+                        $0.path == model.assetsPath && $0.sha256 == model.assetsSHA256
+                    })
+                else {
+                    throw TractandaError("documentConverter", "Linux DocLang model manifest differs")
+                }
+                if profile == .granite258M {
+                    try require(
+                        model.assetsSHA256
+                            == "64894c93726b0b76d2eb5c20f001c61d6fc2eea1ef848b23773ba60cae9e00ef",
+                        "Shared runtime 258M model manifest differs")
+                }
+            }
         }
         private static func sha256(_ data: Data) -> String {
             SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()

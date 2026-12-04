@@ -51,29 +51,29 @@ class TemplateNormalizationTests(unittest.TestCase):
         return {name:hashlib.sha256(N.normalize(name,(root/name).read_bytes())[0]).hexdigest() for name in (N.CLIENT,N.CONVERTER)}
     def test_mismatched_architecture_values_fail_capture(self):
         with tempfile.TemporaryDirectory() as d:
-            root=Path(d);expected=self.fixture(root);rows,actual=N.normalized_rows(P,None,root,expected);self.assertTrue(rows)
+            root=Path(d);expected=self.fixture(root);rows,actual=N.normalized_rows(P,root,expected);self.assertTrue(rows)
             p=root/N.CLIENT;old=actual[N.CLIENT]['digests']['arm64'];p.write_bytes(p.read_bytes().replace(old.encode(),b'f'*64))
-            with self.assertRaises(AssertionError):N.normalized_rows(P,None,root,expected)
+            with self.assertRaises(AssertionError):N.normalized_rows(P,root,expected)
     def test_every_selected_source_and_recipe_root_is_sensitive(self):
         with tempfile.TemporaryDirectory() as d:
-            root=Path(d);expected=self.fixture(root);baseline,_=N.normalized_rows(P,None,root,expected)
+            root=Path(d);expected=self.fixture(root);baseline,_=N.normalized_rows(P,root,expected)
             for name in N.SOURCE_ROOTS:
                 with self.subTest(root=name):
                     p=root/name
                     if p.is_dir():p=root/next(r['path'] for r in baseline if r['path'].startswith(name+'/') and r['path'] not in (N.CLIENT,N.CONVERTER))
                     data=p.read_bytes();p.write_bytes(data+b'\n')
-                    try:changed,_=N.normalized_rows(P,None,root,expected);self.assertNotEqual(baseline,changed)
+                    try:changed,_=N.normalized_rows(P,root,expected);self.assertNotEqual(baseline,changed)
                     finally:p.write_bytes(data)
     def test_unrelated_tests_verifiers_and_embeddings_do_not_change_commitment(self):
         with tempfile.TemporaryDirectory() as d:
-            root=Path(d);expected=self.fixture(root);before,_=N.normalized_rows(P,None,root,expected)
-            for name in ('Packages/TractandaDocuments/Tests/unrelated.swift','Packages/TractandaClient/Tests/unrelated.swift','Packages/TractandaEmbeddings/Sources/irrelevant.swift','scripts/verify-unrelated-fixture.py','debian/linux-runtime-inputs.json'):
+            root=Path(d);expected=self.fixture(root);before,_=N.normalized_rows(P,root,expected)
+            for name in ('Packages/TractandaDocuments/Tests/unrelated.swift','Packages/TractandaClient/Tests/unrelated.swift','Packages/TractandaEmbeddings/Sources/irrelevant.swift','scripts/verify-unrelated-fixture.py','debian/linux-runtime-inputs.json','Packages/TractandaDocuments/RuntimePatches/manifest.json'):
                 p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text('unrelated fixture edit\n')
-            after,_=N.normalized_rows(P,None,root,expected);self.assertEqual(before,after)
+            after,_=N.normalized_rows(P,root,expected);self.assertEqual(before,after)
     def test_selected_link_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);expected=self.fixture(root);p=root/'Packages/TractandaClient/Package.swift';p.unlink();p.symlink_to(ROOT/'Packages/TractandaClient/Package.swift')
-            with self.assertRaises((AssertionError,ValueError)):N.normalized_rows(P,None,root,expected)
+            with self.assertRaises((AssertionError,ValueError)):N.normalized_rows(P,root,expected)
 class ConverterClosureTests(unittest.TestCase):
     def test_audited_zlib_and_rejected_deltas(self):
         recorded={'needed':['liba.so','libb.so'],'soname':None,'runpath':['$ORIGIN/../lib']}
@@ -112,11 +112,11 @@ class KaliFirstAdmissionTests(unittest.TestCase):
             result = {**source, 'status': 'NATIVE_HELPER_COMPILED_NOT_RUNTIME_ADMITTED_NOT_MODEL_EXECUTED',
                       'sourceInputsSHA256': K.B.digest(work / 'source-inputs.json')}
             K.P.write_json(work / 'result.json', result)
-            with patch.object(K.P, 'rows', return_value=[]), \
-                    patch.object(K.P, 'execution_source', return_value={'current': 'cannot relabel old compile'}), \
+            with patch.object(K.P, 'execution_source') as execution_source, \
                     patch.object(K.C, 'compiled_artifact') as artifact:
                 with self.assertRaisesRegex(ValueError, 'Actual compiler execution source binding is missing'):
                     K.compiler_input(work, 'embeddings', 'arm64', baseline)
+                execution_source.assert_not_called()
                 artifact.assert_not_called()
 
     def test_executable_digest_scan_crosses_chunk_boundaries(self):

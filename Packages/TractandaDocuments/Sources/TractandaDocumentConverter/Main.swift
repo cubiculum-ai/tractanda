@@ -1,76 +1,56 @@
 import DoclingRaster
 import Foundation
 import MLX
-import MLXHuggingFace
 import MLXLMCommon
 import MLXNN
 import MLXVLM
 import TractandaClient
-import VMLXTokenizers
 
-#if canImport(CryptoKit)
-    import CryptoKit
-#else
-    import Crypto
-#endif
-
-struct Assets: Decodable {
-    struct File: Decodable {
-        let file: String
-        let bytes: Int
-        let sha256: String
-    }
-    let revision: String
-    let files: [File]
-}
-
-func verifyModel(_ directory: URL, progress: ((Int64, Int64) throws -> Void)? = nil) throws {
+func verifyModel(
+    _ directory: URL, profile: DocumentModelProfile = .granite258M,
+    progress: ((Int64, Int64) throws -> Void)? = nil
+) throws {
     try require(
         RuntimeBuildIdentity.vmlxRevision.count == 40
             && RuntimeBuildIdentity.mlxRevision.count == 40
             && RuntimeBuildIdentity.receiptSHA256.count == 64,
         "Runtime source was not captured by the build driver.")
     #if os(Linux)
-        _ = try LinuxNativeAdmission.active()
+        _ = try LinuxNativeAdmission.active(profile: profile)
     #else
         try require(
             selectedDocumentIdentity().converter == DocumentConverterIdentity.currentConverterName,
             "Required converter identity is missing.")
     #endif
-    let assets = try JSONDecoder().decode(
-        Assets.self,
-        from: Data(contentsOf: Bundle.module.url(forResource: "ModelAssets", withExtension: "json")!))
-    try require(
-        assets.revision == selectedDocumentIdentity().modelRevision && assets.files.count == 14,
-        "Invalid pinned model manifest.")
-    let totalBytes = assets.files.reduce(Int64(0)) { $0 + Int64($1.bytes) }
-    var verifiedBytes: Int64 = 0
-    for asset in assets.files {
-        let url = directory.appendingPathComponent(asset.file)
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        try require(
-            attributes[.type] as? FileAttributeType == .typeRegular
-                && (attributes[.size] as? NSNumber)?.intValue == asset.bytes,
-            "Pinned model asset size/type differs.")
-        let file = try FileHandle(forReadingFrom: url)
-        defer { try? file.close() }
-        var hasher = SHA256()
-        while let bytes = try file.read(upToCount: 1024 * 1024), !bytes.isEmpty {
-            hasher.update(data: bytes)
-            verifiedBytes += Int64(bytes.count)
-            try progress?(verifiedBytes, totalBytes)
-        }
-        let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        try require(actual == asset.sha256, "Pinned model asset hash differs.")
+    if profile.isDocLang {
+        try PinnedDocLangAssets.verify(in: directory, profile: profile, progress: progress)
+    } else {
+        let assets = try PinnedDocumentAssets.bundled()
+        try assets.verify(
+            in: directory, revision: selectedDocumentIdentity().modelRevision, progress: progress)
     }
 }
 
 func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
-    let config = try JSONDecoder().decode(
-        Idefics3Configuration.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
+    let configurationData = try Data(contentsOf: directory.appendingPathComponent("config.json"))
+    let dictionary = try JSONSerialization.jsonObject(with: configurationData) as? [String: Any]
+    try require(
+        dictionary?["model_type"] as? String == "idefics3" && dictionary?["quantization"] == nil
+            && dictionary?["quantization_config"] == nil && dictionary?["weight_format"] == nil
+            && dictionary?["mtp"] == nil,
+        "Only the pinned unquantized Idefics3 document profile is supported.")
+    let decoder = JSONDecoder()
+    let config = try decoder.decode(Idefics3Configuration.self, from: configurationData)
     try require(
         config.visionConfig.imageSize == 512 && config.visionConfig.patchSize == 16
             && config.scaleFactor == 4 && config.imageTokenIndex == 100270, "Pinned model geometry differs.")
+    let generation = try decoder.decode(
+        GenerationConfigFile.self,
+        from: Data(contentsOf: directory.appendingPathComponent("generation_config.json")))
+    try PinnedDocumentAssets.verifyEndTokens(
+        ModelTokenConfigurationResolver.resolvedEOSTokenIds(
+            baseConfig: decoder.decode(BaseConfiguration.self, from: configurationData),
+            configurationData: configurationData, generationConfig: generation))
     let model = Idefics3(config)
     let expected = Dictionary(uniqueKeysWithValues: model.parameters().flattened().map { ($0.0, $0.1.shape) })
     let file = try FileHandle(forReadingFrom: directory.appendingPathComponent("model.safetensors"))
@@ -102,12 +82,26 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
         }
     #endif
     private static func run() async {
-        let args = Array(CommandLine.arguments.dropFirst())
+        var args = Array(CommandLine.arguments.dropFirst())
+        var profile = DocumentModelProfile.granite258M
+        if args.first == "--document-profile" {
+            guard args.count > 2, let selected = DocumentModelProfile(rawValue: args[1]) else {
+                FileHandle.standardError.write(Data("Unsupported or missing document profile.\n".utf8))
+                exit(1)
+            }
+            if selected.isDocLang, !NativeDocLangGeneration.isSupported {
+                FileHandle.standardError.write(
+                    Data("This helper was built without Granite Docling V2 inference.\n".utf8))
+                exit(1)
+            }
+            profile = selected
+            args.removeFirst(2)
+        }
         if args == ["--document-identity-v1"] {
             do {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.sortedKeys]
-                let data = try encoder.encode(selectedDocumentIdentity())
+                let data = try encoder.encode(selectedDocumentIdentity(profile))
                 try FileHandle.standardOutput.write(contentsOf: data + Data([10]))
             } catch { exit(1) }
             return
@@ -128,8 +122,13 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
             }
             return
         }
+        if profile.isDocLang, selectedDocumentIdentity(profile) != profile.identity {
+            FileHandle.standardError.write(
+                Data("Required Granite Docling V2 runtime identity is missing.\n".utf8))
+            exit(1)
+        }
         #if os(Linux)
-            do { _ = try LinuxNativeAdmission.active() } catch {
+            do { _ = try LinuxNativeAdmission.active(profile: profile) } catch {
                 FileHandle.standardError.write(Data(("Unadmitted Linux document runtime: \(error)\n").utf8))
                 exit(1)
             }
@@ -146,7 +145,11 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
             return
         }
         if let mode = args.first, ["inspect-v1", "worker-v1", "pool-v1"].contains(mode) {
-            await NativeDocumentWorker.main(args)
+            await NativeDocumentWorker.main(args, profile: profile)
+            return
+        }
+        if profile.isDocLang {
+            await runDocLang(args, profile: profile)
             return
         }
         guard (5...6).contains(args.count),
@@ -164,21 +167,28 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
         let output = URL(fileURLWithPath: args[4], isDirectory: preparing || args[0] == "diagnose")
         let contextual = args[0] == "convert" && args.count == 5
         do {
-            let attributes = try FileManager.default.attributesOfItem(atPath: inputURL.path)
-            let inputBytes = (attributes[.size] as? NSNumber)?.intValue ?? Int.max
-            try require(
-                attributes[.type] as? FileAttributeType == .typeRegular
-                    && inputBytes > 0 && inputBytes <= DoclingRasterizer.maximumInputBytes,
-                "Original exceeds its admission limit.")
-            let input = try Data(contentsOf: inputURL)
+            let input = try readOriginal(at: inputURL)
             let rasters = try DoclingRasterizer.rasterize(input, mediaType: args[3])
+            var embedded: [Int: DocumentGeneratedPage] = [:]
+            if contextual && args[3] == "application/pdf" {
+                for raster in rasters {
+                    if case .candidate(let candidate) = DoclingRasterizer.inspectPDFText(
+                        input, pageNumber: raster.pageNumber),
+                        let page = embeddedPDFPage(candidate, raster: raster)
+                    {
+                        embedded[raster.pageNumber] = page
+                    }
+                }
+                if embedded.count == rasters.count {
+                    let pages = rasters.compactMap { embedded[$0.pageNumber] }
+                    for page in pages { try writeEmbeddedEvidence(page, output: output) }
+                    try writeConversion(pages, input: input, output: output)
+                    return
+                }
+            }
             try verifyModel(modelDirectory)
             let expected = try expectedWeights(modelDirectory)
-            var context = try await VLMModelFactory.shared.load(
-                from: modelDirectory, using: #huggingFaceTokenizerLoader())
-            try NativeDocumentModel.configure(context.model, expectedWeights: expected)
-            context.processor = NativeDocumentInput(
-                tokenizer: context.tokenizer, traceDirectory: nil, comparisonDirectory: nil)
+            var context = try await NativeDocumentModel.load(from: modelDirectory, expectedWeights: expected)
             if args[0] == "diagnose" {
                 try require(rasters.count == 1, "Diagnostic requires one page.")
                 try await diagnoseInference(
@@ -196,6 +206,11 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
                 try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
             }
             for raster in rasters {
+                if let page = embedded[raster.pageNumber] {
+                    try writeEmbeddedEvidence(page, output: output)
+                    pages.append(page)
+                    continue
+                }
                 let pageName = "page-\(raster.pageNumber)"
                 if let generation {
                     let directory = output.deletingLastPathComponent()
@@ -210,7 +225,9 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
                             "pageNumber": raster.pageNumber, "stopReason": "inProgress",
                             "textContext": generation.contextLimit,
                         ], generationURL)
-                    let outcome = try await generation.convert(raster, context: context) { _, _, _ in }
+                    let outcome = try await generation.convert(
+                        raster, context: context, allowPartialBlocks: true
+                    ) { _, _, _ in }
                     let initial = outcome.attempts[0]
                     let raw = outcome.page?.rawDocTags ?? initial.output.rawDocTags
                     try Data(raw.utf8).write(to: rawURL, options: .atomic)
@@ -223,6 +240,7 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
                         "rasterSHA256": sha256(raster.rgb.bytes), "finiteForwardInstrumentation": false,
                         "attempts": outcome.attempts.map(\.metadata),
                     ]
+                    if outcome.page?.partialBlocks == true { evidence["partialBlocks"] = true }
                     if let breaks = outcome.page?.regionBreaks { evidence["regionBreaks"] = breaks }
                     if let failure = outcome.failureCode { evidence["failureCode"] = failure }
                     try writeJSON(evidence, generationURL)
@@ -354,11 +372,7 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
                     ],
                     output.appendingPathComponent("summary.json"))
             } else {
-                let result = DocumentConversionResult(
-                    identity: selectedDocumentIdentity(), inputSHA256: sha256(input), pages: pages)
-                let data = try JSON.encode(result)
-                try require(data.count <= 2 * 1024 * 1024, "Document result exceeds its limit.")
-                try data.write(to: output, options: .atomic)
+                try writeConversion(pages, input: input, output: output)
             }
         } catch {
             let code: String
@@ -375,5 +389,107 @@ func expectedWeights(_ directory: URL) throws -> [String: [Int]] {
             FileHandle.standardError.write(Data("\(code): \(String(describing: error).prefix(1024))\n".utf8))
             exit(1)
         }
+    }
+
+    private static func runDocLang(_ args: [String], profile: DocumentModelProfile) async {
+        guard args.count == 5, args[0] == "convert" else {
+            FileHandle.standardError.write(
+                Data(
+                    "usage: converter --document-profile v2-500m|v2-2b convert MODEL INPUT MEDIA OUTPUT\n"
+                        .utf8))
+            exit(1)
+        }
+        let modelDirectory = URL(fileURLWithPath: args[1], isDirectory: true)
+        let inputURL = URL(fileURLWithPath: args[2])
+        let output = URL(fileURLWithPath: args[4])
+        let directory = output.deletingLastPathComponent()
+        do {
+            let input = try readOriginal(at: inputURL)
+            let rasters = try DoclingRasterizer.rasterize(input, mediaType: args[3], preserveImageSize: true)
+            var generation: NativeDocLangGeneration?
+            var pages: [Any] = []
+            for raster in rasters {
+                if args[3] == "application/pdf",
+                    case .candidate(let candidate) = DoclingRasterizer.inspectPDFText(
+                        input, pageNumber: raster.pageNumber),
+                    let embedded = embeddedPDFPage(candidate, raster: raster)
+                {
+                    try writeEmbeddedEvidence(embedded, output: output)
+                    pages.append(try JSONSerialization.jsonObject(with: JSON.encode(embedded)))
+                    continue
+                }
+                if generation == nil {
+                    try verifyModel(modelDirectory, profile: profile)
+                    generation = try await NativeDocLangGeneration.load(
+                        from: modelDirectory, profile: profile)
+                }
+                let pageName = "page-\(raster.pageNumber)"
+                let rawURL = directory.appendingPathComponent(pageName + ".output.doclang")
+                let generationURL = directory.appendingPathComponent(pageName + ".generation.json")
+                try writeJSON(
+                    ["pageNumber": raster.pageNumber], directory.appendingPathComponent("page-progress.json"))
+                try Data().write(to: rawURL, options: [.withoutOverwriting])
+                try writeJSON(
+                    ["pageNumber": raster.pageNumber, "stopReason": "inProgress"],
+                    generationURL)
+                let outcome = try await generation!.convert(raster) { _, _, _ in }
+                try Data(outcome.rawDocLang.utf8).write(to: rawURL, options: .atomic)
+                var evidence = outcome.evidence
+                if let failure = outcome.failureCode { evidence["failureCode"] = failure }
+                try writeJSON(evidence, generationURL)
+                guard let page = outcome.page else {
+                    throw TractandaError(
+                        outcome.failureCode ?? "truncatedDocumentOutput",
+                        "Document page generation could not establish complete coverage.")
+                }
+                pages.append(try JSONSerialization.jsonObject(with: JSON.encode(page)))
+            }
+            let data = try JSONSerialization.data(
+                withJSONObject: [
+                    "identity": try JSONSerialization.jsonObject(
+                        with: JSON.encode(selectedDocumentIdentity(profile))),
+                    "inputSHA256": sha256(input), "pages": pages,
+                ], options: [.sortedKeys])
+            try require(data.count <= 2 * 1024 * 1024, "Document result exceeds its limit.")
+            try data.write(to: output, options: .atomic)
+        } catch {
+            let code =
+                (error as? TractandaError)?.code
+                ?? (error is DoclingRasterError ? "unsupportedDocumentInput" : "documentConverterFailed")
+            try? writeJSON(["code": code, "message": "Native document conversion failed."], output)
+            FileHandle.standardError.write(Data("\(code): \(String(describing: error).prefix(1024))\n".utf8))
+            exit(1)
+        }
+    }
+
+    private static func readOriginal(at inputURL: URL) throws -> Data {
+        let attributes = try FileManager.default.attributesOfItem(atPath: inputURL.path)
+        let inputBytes = (attributes[.size] as? NSNumber)?.intValue ?? Int.max
+        try require(
+            attributes[.type] as? FileAttributeType == .typeRegular
+                && inputBytes > 0 && inputBytes <= DoclingRasterizer.maximumInputBytes,
+            "Original exceeds its admission limit.")
+        return try Data(contentsOf: inputURL)
+    }
+
+    private static func writeConversion(
+        _ pages: [DocumentGeneratedPage], input: Data, output: URL
+    ) throws {
+        let result = DocumentConversionResult(
+            identity: selectedDocumentIdentity(), inputSHA256: sha256(input), pages: pages)
+        let data = try JSON.encode(result)
+        try require(data.count <= 2 * 1024 * 1024, "Document result exceeds its limit.")
+        try data.write(to: output, options: .atomic)
+    }
+
+    private static func writeEmbeddedEvidence(_ page: DocumentGeneratedPage, output: URL) throws {
+        let directory = output.deletingLastPathComponent()
+        try writeJSON(["pageNumber": page.pageNumber], directory.appendingPathComponent("page-progress.json"))
+        try writeJSON(
+            [
+                "pageNumber": page.pageNumber, "stopReason": page.stopReason,
+                "tokensGenerated": page.generatedTokens, "rasterSHA256": page.rasterSHA256,
+                "textBlocks": page.pdfTextBlocks?.count ?? 0,
+            ], directory.appendingPathComponent("page-\(page.pageNumber).generation.json"))
     }
 }

@@ -346,7 +346,8 @@ def build(bundle, output, arch, maintainer, copyright_file, revision, upgrade, e
     manifest = B.verify_bundle(bundle, arch, snapshot, spec['buildOS'])  # No incomplete-package bypass.
     B.public_assets(bundle)
     embedding, document = B.full_components(bundle, spec, manifest['files'], arch=arch)
-    if (embedding, document) != (manifest['embedding'], manifest['documentExtraction']):
+    if ((embedding, document) != (manifest['embedding'], manifest['documentExtraction'])
+            or spec.get('documentProfiles') != manifest.get('documentProfiles')):
         raise ValueError('Pinned component descriptors differ from the admitted bundle manifest.')
     info = copyright_file.lstat()
     if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 262_144:

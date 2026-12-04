@@ -12,7 +12,10 @@ public struct StoreRebuildStatus: Codable, Equatable, Sendable {
     public var originalBytesVerified: Int64
     public var documentPagesVerified: Int64
     public var updatedAt: String
+    /// Advisory interval on current servers. The wire name is retained for older clients and journals.
     public var noProgressTimeoutSeconds: Double
+    /// Whether a queued or running job has gone this long without reporting progress.
+    public var noProgressWarning: Bool?
     public var indexTrusted: Bool
     public var requiresRecovery: Bool
     public var errorCode: String?
@@ -25,7 +28,7 @@ public struct StoreRebuildStatus: Codable, Equatable, Sendable {
         originalBytesVerified: Int64 = 0,
         documentPagesVerified: Int64 = 0,
         updatedAt: String, noProgressTimeoutSeconds: Double = 120, indexTrusted: Bool = false,
-        requiresRecovery: Bool = true, errorCode: String? = nil
+        requiresRecovery: Bool = true, errorCode: String? = nil, noProgressWarning: Bool? = nil
     ) {
         self.jobID = jobID
         self.operationID = operationID
@@ -38,6 +41,7 @@ public struct StoreRebuildStatus: Codable, Equatable, Sendable {
         self.documentPagesVerified = documentPagesVerified
         self.updatedAt = updatedAt
         self.noProgressTimeoutSeconds = noProgressTimeoutSeconds
+        self.noProgressWarning = noProgressWarning
         self.indexTrusted = indexTrusted
         self.requiresRecovery = requiresRecovery
         self.errorCode = errorCode

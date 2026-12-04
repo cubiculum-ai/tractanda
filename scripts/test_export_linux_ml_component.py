@@ -29,32 +29,19 @@ class ExportTests(unittest.TestCase):
         (self.source / 'bin').mkdir()
         (self.source / 'bin/helper').write_bytes(b'unchanged-verified-artifact')
         (self.source / 'bin/helper').chmod(0o755)
-        self.repo = self.root / 'repo'
-        self.repo.mkdir()
-        for name in E.OUTER_DOCLING.values():
-            target = self.repo / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(name)
-            target.chmod(0o644)
-        self.root_patch = patch.object(P, 'ROOT', self.repo)
-        self.root_patch.start()
-        self.addCleanup(self.root_patch.stop)
-        rows = P.rows(self.source)
-        for relative, source in E.OUTER_DOCLING.items():
-            row = P.rows(self.repo, roots=[source])[0]
-            rows.append({**row, 'path': relative})
-        self.value = dict(component='documents', arch='amd64', files=sorted(rows, key=lambda row: row['path']))
+        license = self.source / 'licenses/Docling/Granite-Docling-LICENSE'
+        license.parent.mkdir(parents=True)
+        license.write_bytes(b'fixture upstream license')
+        license.chmod(0o644)
+        self.value = dict(component='documents', arch='amd64', runtimeSource={}, files=P.rows(self.source))
 
     def project(self):
         return E.projection(P, self.value, self.source, 'documents', 'amd64', P.sha(P.B.canonical(self.value)))
 
-    def test_complete_projection_preserves_artifact_and_adds_six_exact_outer_files(self):
+    def test_complete_projection_preserves_the_exact_inventory_including_notices(self):
         before = P.rows(self.source)
-        actual, selected = self.project()
-        self.assertEqual(actual, before)
-        self.assertEqual(len(selected), 7)
+        self.assertEqual(self.project(), before)
         self.assertEqual(P.rows(self.source), before)
-        self.assertEqual(selected[0][1]['mode'], 0o755)
 
     def test_rejects_changed_artifact_and_undeclared_file(self):
         (self.source / 'bin/helper').write_bytes(b'changed')
@@ -65,17 +52,19 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.project()
 
-    def test_rejects_outer_source_drift_and_link(self):
-        target = self.repo / next(iter(E.OUTER_DOCLING.values()))
+    def test_rejects_changed_missing_or_linked_notice(self):
+        target = self.source / 'licenses/Docling/Granite-Docling-LICENSE'
         target.write_text('changed-source')
         with self.assertRaises(ValueError):
             self.project()
         target.unlink()
+        with self.assertRaises(ValueError):
+            self.project()
         target.symlink_to(self.source / 'bin/helper')
         with self.assertRaises(ValueError):
             self.project()
 
-    def test_rejects_unapproved_wrapper_and_missing_outer_commitment(self):
+    def test_rejects_unapproved_wrapper_and_undeclared_notice(self):
         with self.assertRaises(ValueError):
             E.projection(P, self.value, self.source, 'documents', 'amd64', '0' * 64)
         self.value['files'] = self.value['files'][:1]
@@ -96,6 +85,53 @@ class ExportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Unadmitted'):
                 E.main()
 
+    def test_cli_routes_the_selected_baseline_through_registry_and_final_validation(self):
+        manifest = self.root / 'manifest.json'
+        for baseline, flags in ((P.B.PRIMARY_BUILD_OS, []),
+                                (P.B.DEBIAN_BUILD_OS, ['--build-os', P.B.DEBIAN_BUILD_OS])):
+            with self.subTest(baseline=baseline):
+                output = self.root / baseline
+                value = {**self.value, 'baseline': {'buildOS': baseline}}
+                P.write_json(manifest, value)
+                checksum = P.sha(P.B.canonical(value))
+                args = ['export', '--arch', 'amd64', '--component', 'documents',
+                        '--manifest', str(manifest), '--component-root', str(self.source),
+                        '--output', str(output), *flags]
+                with (patch.object(E, 'producer', return_value=P),
+                      patch.object(P, 'require_admitted', return_value={'documents': checksum}) as registry,
+                      patch.object(P, 'component', return_value=value) as validate,
+                      patch.object(sys, 'argv', args)):
+                    E.main()
+                registry.assert_called_once_with('amd64', baseline)
+                validate.assert_called_once_with(
+                    manifest, output, 'documents', 'amd64', checksum, build_os=baseline)
+                self.assertEqual(P.rows(output), value['files'])
+
+    def test_historical_export_requires_original_checkout_before_copying(self):
+        manifest = self.root / 'historical.json'
+        del self.value['runtimeSource']
+        P.write_json(manifest, self.value)
+        output = self.root / 'output'
+        checksum = P.sha(P.B.canonical(self.value))
+        with self.assertRaisesRegex(ValueError, 'original byte-bound exporter and source checkout'):
+            E.export(P, manifest, self.source, output, 'documents', 'amd64', checksum, 8 * 1024**3,
+                     build_os=P.B.DEBIAN_BUILD_OS)
+        self.assertFalse(output.exists())
+
+    def test_retired_patch_notice_is_rejected_before_copying(self):
+        target = self.source / 'licenses/Docling/runtime-patches.json'
+        target.write_text('retired patch metadata')
+        target.chmod(0o644)
+        self.value['files'] = P.rows(self.source)
+        manifest = self.root / 'manifest.json'
+        P.write_json(manifest, self.value)
+        output = self.root / 'output'
+        checksum = P.sha(P.B.canonical(self.value))
+        with self.assertRaisesRegex(ValueError, 'Retired vMLX patch paths'):
+            E.export(P, manifest, self.source, output, 'documents', 'amd64', checksum, 8 * 1024**3,
+                     build_os=P.B.PRIMARY_BUILD_OS)
+        self.assertFalse(output.exists())
+
     def test_export_reuses_d4_validation_and_refuses_existing_output(self):
         manifest = self.root / 'manifest.json'
         P.write_json(manifest, self.value)
@@ -104,11 +140,14 @@ class ExportTests(unittest.TestCase):
         # Synthetic bytes test export containment/copy behavior only; they do
         # not pretend to be an admitted executable or runtime proof.
         with patch.object(P, 'component', return_value=self.value) as validate:
-            self.assertEqual(E.export(P, manifest, self.source, output, 'documents', 'amd64', checksum, 8 * 1024**3), self.value)
+            self.assertEqual(E.export(
+                P, manifest, self.source, output, 'documents', 'amd64', checksum, 8 * 1024**3,
+                build_os=P.B.PRIMARY_BUILD_OS), self.value)
             validate.assert_called_once()
         self.assertEqual(P.rows(output), self.value['files'])
         with self.assertRaises(ValueError):
-            E.export(P, manifest, self.source, output, 'documents', 'amd64', checksum, 8 * 1024**3)
+            E.export(P, manifest, self.source, output, 'documents', 'amd64', checksum, 8 * 1024**3,
+                     build_os=P.B.PRIMARY_BUILD_OS)
 
 
 if __name__ == '__main__':

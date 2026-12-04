@@ -18,10 +18,29 @@ public struct DocumentConverterConfiguration: Codable, Sendable {
     public let modelArtifact: ModelArtifactManifest?
     public let modelStorageDirectory: String?
 
+    /// Nil is the original configuration encoding and keeps existing job fingerprints stable.
+    public let modelProfile: DocumentModelProfile?
+    public var selectedProfile: DocumentModelProfile { modelProfile ?? .granite258M }
+    public var producerIdentity: DocumentConverterIdentity {
+        resolvedProducer?.identity ?? selectedProfile.identity
+    }
+
+    // Resolution is local to this startup. An encoded configuration cannot supply its own proof.
+    private var resolvedProducer: (identity: DocumentConverterIdentity, executableSHA256: String)? = nil
+    private enum CodingKeys: String, CodingKey {
+        case executablePath, modelDirectory, scratchDirectory, timeoutSeconds, preparationDirectory
+        case modelArtifact, modelStorageDirectory, modelProfile
+    }
+
+    var workerPrefix: [String] {
+        selectedProfile.isDocLang ? ["--document-profile", selectedProfile.rawValue] : []
+    }
+
     public init(
         executablePath: String, modelDirectory: String, scratchDirectory: String,
         timeoutSeconds: Double = 360, preparationDirectory: String? = nil,
-        modelArtifact: ModelArtifactManifest? = nil, modelStorageDirectory: String? = nil
+        modelArtifact: ModelArtifactManifest? = nil, modelStorageDirectory: String? = nil,
+        modelProfile: DocumentModelProfile = .granite258M
     ) {
         self.executablePath = executablePath
         self.modelDirectory = modelDirectory
@@ -29,7 +48,46 @@ public struct DocumentConverterConfiguration: Codable, Sendable {
         self.timeoutSeconds = timeoutSeconds
         self.preparationDirectory = preparationDirectory
         self.modelArtifact = modelArtifact
+        self.modelProfile = modelProfile.isDocLang ? modelProfile : nil
         self.modelStorageDirectory = modelStorageDirectory
+    }
+
+    /// Resolve the selected model's exact runtime identity without loading model weights.
+    public func resolvingProducerIdentity() throws -> Self {
+        try DocumentProcess.requireTrustedExecutable(executablePath)
+        let executableSHA256 = try DocumentProcess.executableSHA256(executablePath)
+        let identity: DocumentConverterIdentity
+        #if os(Linux)
+            let usesMultiProfileRuntime = try DocumentLinuxRuntimeClosure.matchesMultiProfileExecutable(
+                executableSHA256)
+            guard usesMultiProfileRuntime || !selectedProfile.isDocLang else {
+                throw TractandaError(
+                    "invalidDocumentConfiguration",
+                    "The selected model requires the admitted Linux DocLang executable.")
+            }
+            // The Linux runtime closure is verified before any worker is launched.
+            identity =
+                usesMultiProfileRuntime ? selectedProfile.identityOnDocLangRuntime : selectedProfile.identity
+        #else
+            identity = try DocumentProcess.reportedIdentity(executablePath, workerPrefix: workerPrefix)
+            guard identity == selectedProfile.identity || identity == selectedProfile.identityOnDocLangRuntime
+            else {
+                throw TractandaError(
+                    "invalidDocumentConfiguration",
+                    "The configured executable reports an unexpected document producer.")
+            }
+        #endif
+        try identity.validateCurrent()
+        var configuration = self
+        configuration.resolvedProducer = (identity, executableSHA256)
+        return configuration
+    }
+
+    func requireResolvedExecutable(_ executableSHA256: String) throws {
+        if let resolvedProducer, resolvedProducer.executableSHA256 != executableSHA256 {
+            throw TractandaError(
+                "documentConfigurationChanged", "Document executable changed after producer resolution.")
+        }
     }
 
     public var modelIsReady: Bool {
@@ -71,15 +129,19 @@ public struct DocumentConverterConfiguration: Codable, Sendable {
                     "Document scratch must not overlap canonical or index storage.")
             }
         }
-        let executable = try DocumentProcess.regularMetadata(executablePath, maximumBytes: 256 * 1024 * 1024)
-        guard executable.st_mode & 0o111 != 0, executable.st_mode & 0o6022 == 0,
-            executable.st_uid == getuid() || executable.st_uid == 0
-        else {
-            throw TractandaError(
-                "invalidDocumentConfiguration", "Document converter must be a trusted local executable.")
-        }
+        try DocumentProcess.requireTrustedExecutable(executablePath)
         if let modelArtifact, let modelStorageDirectory {
             try modelArtifact.validate()
+            if selectedProfile.isDocLang {
+                guard modelArtifact.identifier == selectedProfile.artifactIdentifier,
+                    modelArtifact.repository == selectedProfile.modelRepository,
+                    modelArtifact.revision == selectedProfile.modelRevision
+                else {
+                    throw TractandaError(
+                        "invalidDocumentConfiguration",
+                        "Document artifact differs from its selected model profile.")
+                }
+            }
             guard modelStorageDirectory.hasPrefix("/"), modelStorageDirectory != "/",
                 modelArtifact.directory(in: URL(fileURLWithPath: modelStorageDirectory)).path
                     == modelDirectory
@@ -130,6 +192,43 @@ enum DocumentProcess {
     static let maximumResultBytes = 2 * 1024 * 1024
     private static let maximumLogBytes = 64 * 1024
     private static let reserveBytes: UInt64 = 10 * 1024 * 1024 * 1024
+
+    static func requireTrustedExecutable(_ path: String) throws {
+        guard path.hasPrefix("/"), path != "/", path.utf8.count <= 4096, !path.contains("\0") else {
+            throw TractandaError(
+                "invalidDocumentConfiguration", "Document converter requires a dedicated absolute path.")
+        }
+        let metadata = try regularMetadata(path, maximumBytes: 256 * 1024 * 1024)
+        guard metadata.st_mode & 0o111 != 0, metadata.st_mode & 0o6022 == 0,
+            metadata.st_uid == getuid() || metadata.st_uid == 0
+        else {
+            throw TractandaError(
+                "invalidDocumentConfiguration", "Document converter must be a trusted local executable.")
+        }
+    }
+
+    #if !os(Linux)
+        static func reportedIdentity(_ path: String, workerPrefix: [String]) throws
+            -> DocumentConverterIdentity
+        {
+            let process = try DocumentOwnedProcess(
+                executable: path, arguments: workerPrefix + ["--document-identity-v1"],
+                cancellation: DocumentConversionCancellation())
+            do {
+                guard let line = try process.nextLine(limit: 4096, deadline: nil) else {
+                    throw TractandaError(
+                        "invalidDocumentConfiguration",
+                        "The configured executable reported no document producer.")
+                }
+                try process.finish(deadline: nil)
+                return try DocumentValue.strictDecode(DocumentConverterIdentity.self, data: line)
+            } catch {
+                throw TractandaError(
+                    "invalidDocumentConfiguration",
+                    "The configured executable did not report a valid document producer.")
+            }
+        }
+    #endif
 
     static func executableSHA256(_ path: String) throws -> String {
         _ = try regularMetadata(path, maximumBytes: 256 * 1024 * 1024)

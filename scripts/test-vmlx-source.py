@@ -97,7 +97,7 @@ class RuntimeSourceTests(unittest.TestCase):
         documents = V.stamp_bytes(Path('TractandaDocuments'), receipt).decode()
         embeddings = V.stamp_bytes(Path('TractandaEmbeddings'), receipt).decode()
         self.assertIn('import TractandaClient', documents)
-        self.assertIn('func selectedDocumentIdentity()', documents)
+        self.assertIn('func selectedDocumentIdentity(_ profile: DocumentModelProfile = .granite258M)', documents)
         self.assertIn(REVISION, documents)
         self.assertIn(MLX, embeddings)
         self.assertIn('qualified = false', documents)
@@ -168,6 +168,23 @@ class RuntimeSourceTests(unittest.TestCase):
         self.assertNotIn('TRACTANDA_VMLX_PATH', stripped)
         with self.assertRaises(ValueError):
             V.consumer_manifest(text.replace('branch: "shared"', 'branch: "foreign"'))
+
+    def test_doclang_compilation_tracks_the_selected_model_and_processor(self):
+        with tempfile.TemporaryDirectory() as work:
+            checkout = Path(work)
+            models = checkout / 'Libraries/MLXVLM/Models'
+            models.mkdir(parents=True)
+            env = {'TRACTANDA_DOCLING_V2': '1'}
+            V.configure_document_features(env, 'documents', checkout)
+            self.assertNotIn('TRACTANDA_DOCLING_V2', env)
+            (models / 'GraniteDocling.swift').write_text('// model')
+            V.configure_document_features(env, 'documents', checkout)
+            self.assertNotIn('TRACTANDA_DOCLING_V2', env)
+            (models / 'GraniteDoclingProcessor.swift').write_text('// processor')
+            V.configure_document_features(env, 'documents', checkout)
+            self.assertEqual(env['TRACTANDA_DOCLING_V2'], '1')
+            V.configure_document_features(env, 'embeddings', checkout)
+            self.assertNotIn('TRACTANDA_DOCLING_V2', env)
 
     def test_local_lock_omits_only_unused_runtime_url_pin(self):
         path = self.home / 'Package.resolved'

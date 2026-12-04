@@ -94,6 +94,89 @@
             // This focused guard fixture neither executes nor admits its fake ELF declaration.
             // OS entries are ABI/provider metadata, not SDK file hash/path pins.
         }
+        func testSharedRuntimeCommitsThreeModelManifestsAndTheFinalExecutable() throws {
+            let value = try fixture()
+            defer { try? FileManager.default.removeItem(at: value.0) }
+            let descriptorPath = value.0.appendingPathComponent(DocumentLinuxRuntimeClosure.relativePath)
+            var descriptor = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(contentsOf: descriptorPath)) as? [String: Any])
+            var source = try XCTUnwrap(descriptor["runtimeSource"] as? [String: Any])
+            var files = try XCTUnwrap(descriptor["files"] as? [[String: Any]])
+            let identity = DocumentModelProfile.granite500mV2.identity
+            source["runtimeCodeSHA256"] = identity.runtimeRevision
+            descriptor.removeValue(forKey: "modelAssetsSHA256")
+            descriptor["runtimeSource"] = source
+            descriptor["schema"] = LinuxDocLangClosureCommitments.schema
+            descriptor["preprocessing"] = identity.preprocessing
+            descriptor["parser"] = identity.parser
+
+            func writeFixture(_ text: String, _ path: String, mode: Int = 0o444) throws -> [String: Any] {
+                let url = value.0.appendingPathComponent(path)
+                try FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                let bytes = Data(text.utf8)
+                try bytes.write(to: url)
+                try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+                return ["path": path, "sha256": digest(bytes), "size": bytes.count, "mode": mode]
+            }
+            let executable = try writeFixture(
+                "converter fixture", "bin/tractanda-document-converter", mode: 0o555)
+            let buildProvenance = try writeFixture(
+                "build fixture", "licenses/Docling/linux-build-provenance.json")
+            descriptor["buildProvenanceSHA256"] = buildProvenance["sha256"]
+            files.append(buildProvenance)
+            var profiles: [String: Any] = [:]
+            let models: [(DocumentModelProfile, String)] = [
+                (.granite258M, "ModelAssets.json"),
+                (.granite500mV2, "DocLang500MAssets.json"), (.granite2bV2, "DocLang2BAssets.json"),
+            ]
+            for (model, filename) in models {
+                let path = "bin/TractandaDocuments_TractandaDocumentConverter.resources/" + filename
+                let contents: String
+                if model == .granite258M {
+                    let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                        .deletingLastPathComponent().deletingLastPathComponent()
+                        .appendingPathComponent(
+                            "Packages/TractandaDocuments/Sources/TractandaDocumentConverter/Resources/ModelAssets.json"
+                        )
+                    contents = try String(contentsOf: source, encoding: .utf8)
+                } else {
+                    contents = model.rawValue
+                }
+                let manifest = try writeFixture(contents, path)
+                files.append(manifest)
+                profiles[model.rawValue] = [
+                    "assetsPath": path,
+                    "assetsSHA256": try XCTUnwrap(manifest["sha256"]),
+                    "identity": try JSONSerialization.jsonObject(
+                        with: JSONEncoder().encode(model.identityOnDocLangRuntime)),
+                ]
+            }
+            descriptor["files"] = files
+            descriptor["modelProfiles"] = profiles
+            let executableHash = try XCTUnwrap(executable["sha256"] as? String)
+            func verifyDocLang(_ profile: DocumentModelProfile, executableSHA256: String) throws {
+                let bytes = try JSONSerialization.data(withJSONObject: descriptor, options: [.sortedKeys])
+                try bytes.write(to: descriptorPath)
+                XCTAssertEqual(
+                    try DocumentLinuxRuntimeClosure.verify(
+                        prefix: value.0.path, expected: digest(bytes), architecture: value.2, owner: getuid(),
+                        profile: profile, executableSHA256: executableSHA256),
+                    digest(bytes))
+            }
+            for (model, _) in models { try verifyDocLang(model, executableSHA256: executableHash) }
+            XCTAssertThrowsError(
+                try verifyDocLang(.granite500mV2, executableSHA256: String(repeating: "f", count: 64)))
+            let allProfiles = profiles
+            profiles.removeValue(forKey: DocumentModelProfile.granite2bV2.rawValue)
+            descriptor["modelProfiles"] = profiles
+            XCTAssertThrowsError(try verifyDocLang(.granite500mV2, executableSHA256: executableHash))
+            descriptor["modelProfiles"] = allProfiles
+            source["runtimeCodeSHA256"] = DocumentConverterIdentity.currentRuntimeCodeSHA256
+            descriptor["runtimeSource"] = source
+            XCTAssertThrowsError(try verifyDocLang(.granite500mV2, executableSHA256: executableHash))
+        }
         func testHistoricalAndMismatchedSourceCannotReplaceSelectedSource() throws {
             let value = try fixture()
             defer { try? FileManager.default.removeItem(at: value.0) }

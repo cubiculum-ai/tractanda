@@ -61,7 +61,8 @@ public struct NativeDocumentBinding: Codable, Equatable, Sendable {
 public struct NativeWorkerRequest: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case protocolName = "protocol"
-        case jobID, sessionID, requestID, method, pageNumber, contextualPage
+        case jobID, sessionID, requestID, method, pageNumber, contextualPage, searchableBlocks,
+            embeddedTextOnly
     }
     public let protocolName: String
     public let jobID: String
@@ -70,6 +71,8 @@ public struct NativeWorkerRequest: Codable, Sendable {
     public let method: String
     public let pageNumber: Int64?
     public let contextualPage: Bool?
+    public let searchableBlocks: Bool?
+    public let embeddedTextOnly: Bool?
 }
 
 /// This codec is native-local; Core validates the same frozen wire contract independently.
@@ -154,15 +157,20 @@ public enum NativeWorkerProtocol {
         var expected: Set<String> = ["protocol", "jobID", "sessionID", "requestID", "method"]
         if method == "convertPage" {
             expected.insert("pageNumber")
-            if value["contextualPage"] != nil {
-                guard let enabled = value["contextualPage"] as? NSNumber,
-                    CFGetTypeID(enabled) == CFBooleanGetTypeID(), enabled.boolValue
+            for flag in ["contextualPage", "searchableBlocks", "embeddedTextOnly"] where value[flag] != nil {
+                guard let enabled = value[flag] as? NSNumber, CFGetTypeID(enabled) == CFBooleanGetTypeID(),
+                    enabled.boolValue
                 else { throw invalid() }
-                expected.insert("contextualPage")
+                expected.insert(flag)
             }
         }
         try keys(value, expected)
         let request = try JSONDecoder().decode(NativeWorkerRequest.self, from: data)
+        if request.embeddedTextOnly == true {
+            guard request.searchableBlocks == true, binding.source.mediaType == "application/pdf" else {
+                throw invalid()
+            }
+        }
         guard request.protocolName == name, request.jobID == binding.jobID,
             request.sessionID == binding.sessionID, request.requestID > previousID, request.requestID > 0
         else { throw invalid() }
@@ -221,60 +229,89 @@ public enum NativeWorkerProtocol {
                 expected.formUnion(["phase", "completed", "total"])
                 guard let phase = value["phase"] as? String,
                     [
-                        "modelVerify", "modelLoad", "modelReady", "render", "prepare", "prefill", "generate",
+                        "inspectText", "modelVerify", "modelLoad", "modelReady", "render", "prepare",
+                        "prefill", "generate",
                         "drain",
                     ].contains(phase)
                 else { throw invalid() }
+                if outstanding.embeddedTextOnly == true && phase != "inspectText" { throw invalid() }
+                if phase == "inspectText" {
+                    guard outstanding.searchableBlocks == true, actual.source.mediaType == "application/pdf"
+                    else { throw invalid() }
+                }
                 let completed = try integer(value["completed"] as Any)
                 let total = try integer(value["total"] as Any)
                 guard completed >= 0, completed <= total else { throw invalid() }
-                if ["modelLoad", "modelReady", "render", "prepare", "drain"].contains(phase) {
+                if ["inspectText", "modelLoad", "modelReady", "render", "prepare", "drain"].contains(phase) {
                     guard completed == 0, total == 0 else { throw invalid() }
                 }
                 if phase == "generate" {
-                    let limit =
-                        outstanding.contextualPage == true
-                        ? DocumentGenerationLimits.maximumProgressTokens : DoclingParsedPage.maximumRawBytes
+                    let limit = try actual.identity.generationProgressTotal(
+                        contextualPage: outstanding.contextualPage == true)
                     guard total == Int64(limit) else { throw invalid() }
                 }
             } else {
                 expected.insert("status")
                 guard let status = value["status"] as? String else { throw invalid() }
-                if status == "converted" {
+                if status == "converted"
+                    || (status == "partial"
+                        && (outstanding.searchableBlocks == true
+                            || actual.identity.parser == DocumentConverterIdentity.docLangParser))
+                {
                     expected.insert("page")
                     guard let page = value["page"] as? [String: Any] else { throw invalid() }
-                    var pageKeys: Set<String> = [
-                        "pageNumber", "geometry", "rasterSHA256", "rawDocTags", "generatedTokens",
-                        "stopReason",
-                    ]
-                    let contextual = outstanding.contextualPage == true
-                    if contextual, page["regionBreaks"] != nil { pageKeys.insert("regionBreaks") }
-                    try keys(page, pageKeys)
-                    guard let geometry = page["geometry"] as? [String: Any] else { throw invalid() }
-                    try keys(
-                        geometry,
-                        [
-                            "sourceWidth", "sourceHeight", "sourceOriginX", "sourceOriginY", "sourceRotation",
-                            "sourceUnit", "displayWidth", "displayHeight", "canvasWidth", "canvasHeight",
-                            "contentLeft", "contentTop", "contentWidth", "contentHeight",
-                        ])
-                    let candidate = try JSONDecoder().decode(
-                        DocumentGeneratedPage.self, from: JSONSerialization.data(withJSONObject: page))
-                    guard Int64(candidate.pageNumber) == outstanding.pageNumber,
-                        candidate.rawDocTags.utf8.count <= DoclingParsedPage.maximumRawBytes,
-                        candidate.rasterSHA256.utf8.count == 64,
-                        candidate.rasterSHA256.utf8.allSatisfy({
-                            (48...57).contains($0) || (97...102).contains($0)
-                        })
-                    else { throw invalid() }
-                    try candidate.geometry.validateContentCrop()
-                    do {
-                        try DocumentGenerationLimits.validate(
-                            generatedTokens: candidate.generatedTokens, stopReason: candidate.stopReason,
-                            regionBreaks: candidate.regionBreaks,
-                            contentHeight: candidate.geometry.contentHeight,
-                            contextualPage: contextual)
-                    } catch { throw invalid() }
+                    if actual.identity.parser == DocumentConverterIdentity.docLangParser
+                        && page["pdfTextBlocks"] == nil
+                    {
+                        guard outstanding.embeddedTextOnly != true else { throw invalid() }
+                        _ = try decodeDocLangPage(
+                            page, identity: actual.identity, status: status,
+                            pageNumber: try integer(value["pageNumber"] as Any))
+                    } else {
+                        if actual.identity.parser == DocumentConverterIdentity.docLangParser {
+                            guard outstanding.searchableBlocks == true, page["partialBlocks"] == nil else {
+                                throw invalid()
+                            }
+                        }
+                        var pageKeys: Set<String> = [
+                            "pageNumber", "geometry", "rasterSHA256", "rawDocTags", "generatedTokens",
+                            "stopReason",
+                        ]
+                        let contextual = outstanding.contextualPage == true
+                        if contextual, page["regionBreaks"] != nil { pageKeys.insert("regionBreaks") }
+                        if outstanding.searchableBlocks == true {
+                            for key in ["pdfTextBlocks", "partialBlocks"] where page[key] != nil {
+                                pageKeys.insert(key)
+                            }
+                        }
+                        try keys(page, pageKeys)
+                        guard let geometry = page["geometry"] as? [String: Any] else { throw invalid() }
+                        try keys(
+                            geometry,
+                            [
+                                "sourceWidth", "sourceHeight", "sourceOriginX", "sourceOriginY",
+                                "sourceRotation",
+                                "sourceUnit", "displayWidth", "displayHeight", "canvasWidth", "canvasHeight",
+                                "contentLeft", "contentTop", "contentWidth", "contentHeight",
+                            ])
+                        let candidate = try DocumentValue.strictDecode(
+                            DocumentGeneratedPage.self, data: JSONSerialization.data(withJSONObject: page))
+                        guard Int64(candidate.pageNumber) == outstanding.pageNumber,
+                            outstanding.embeddedTextOnly != true || candidate.pdfTextBlocks != nil,
+                            candidate.rawDocTags.utf8.count <= DoclingParsedPage.maximumRawBytes,
+                            candidate.rasterSHA256.utf8.count == 64,
+                            candidate.rasterSHA256.utf8.allSatisfy({
+                                (48...57).contains($0) || (97...102).contains($0)
+                            })
+                        else { throw invalid() }
+                        try candidate.geometry.validateContentCrop()
+                        do {
+                            try candidate.validateWorkerEvidence(
+                                status: status, mediaType: actual.source.mediaType,
+                                contextualPage: outstanding.contextualPage == true,
+                                searchableBlocks: outstanding.searchableBlocks == true)
+                        } catch { throw invalid() }
+                    }
                 } else {
                     expected.insert("failureCode")
                     guard ["unsupported", "truncated", "timeout", "failed"].contains(status) else {
@@ -287,6 +324,29 @@ public enum NativeWorkerProtocol {
         }
         try keys(value, expected)
         guard data.count <= (type == "page" ? pageBytes : controlBytes) else { throw invalid() }
+    }
+    /// Decode page evidence independently of runtime admission; callers bind the exact worker identity.
+    static func decodeDocLangPage(
+        _ page: [String: Any], identity: DocumentConverterIdentity, status: String, pageNumber: Int64
+    ) throws -> AttachmentDocumentPage {
+        do {
+            try keys(
+                page,
+                ["pageNumber", "geometry", "rasterSHA256", "rawDocLang", "generatedTokens", "stopReason"])
+            guard let geometry = page["geometry"] as? [String: Any] else { throw invalid() }
+            try keys(
+                geometry,
+                [
+                    "sourceWidth", "sourceHeight", "sourceOriginX", "sourceOriginY", "sourceRotation",
+                    "sourceUnit", "displayWidth", "displayHeight", "canvasWidth", "canvasHeight",
+                    "contentLeft",
+                    "contentTop", "contentWidth", "contentHeight",
+                ])
+            let candidate = try DocumentValue.strictDecode(
+                DocumentGeneratedDocLangPage.self, data: JSONSerialization.data(withJSONObject: page))
+            guard Int64(candidate.pageNumber) == pageNumber else { throw invalid() }
+            return try candidate.materialize(identity: identity, status: status)
+        } catch { throw invalid() }
     }
     private static func failureCode(_ value: Any?) throws {
         guard let code = value as? String, (1...64).contains(code.utf8.count),

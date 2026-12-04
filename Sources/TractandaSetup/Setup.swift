@@ -49,6 +49,8 @@ public struct BundleManifest: Codable, Equatable, Sendable {
     public let files: [File]
     public let embedding: EmbeddingPayload?
     public let documentExtraction: DocumentExtractionPayload?
+    /// Alternate producers stay in the full manifest; the package transport retains 258M.
+    public let documentProfiles: [String: DocumentExtractionPayload]?
     public let modelProvisioningManifestPath: String?
     public let modelProvisioningManifestSHA256: String?
     public let canonicalFormats: CanonicalFormatSupport?
@@ -57,7 +59,8 @@ public struct BundleManifest: Codable, Equatable, Sendable {
         embedding: EmbeddingPayload? = nil, documentExtraction: DocumentExtractionPayload? = nil,
         canonicalFormats: CanonicalFormatSupport? = nil,
         modelProvisioningManifestPath: String? = nil, modelProvisioningManifestSHA256: String? = nil,
-        linuxBuildOS: LinuxBuildBaseline? = nil
+        linuxBuildOS: LinuxBuildBaseline? = nil,
+        documentProfiles: [String: DocumentExtractionPayload]? = nil
     ) {
         self.profile = profile
         self.version = version
@@ -67,6 +70,7 @@ public struct BundleManifest: Codable, Equatable, Sendable {
         self.files = files
         self.embedding = embedding
         self.documentExtraction = documentExtraction
+        self.documentProfiles = documentProfiles
         self.modelProvisioningManifestPath = modelProvisioningManifestPath
         self.modelProvisioningManifestSHA256 = modelProvisioningManifestSHA256
         self.canonicalFormats = canonicalFormats
@@ -171,6 +175,9 @@ public struct BundleManifest: Codable, Equatable, Sendable {
         }
         try embedding?.validate(files: files, provisioned: modelProvisioningManifestPath != nil)
         if let documentExtraction {
+            guard documentExtraction.modelProfile == .granite258M else {
+                throw SetupError("The package document compatibility baseline must be 258M.")
+            }
             switch validation {
             case .historicalInstalled:
                 // A prior receipt-bound package need not match today's executable recipe.
@@ -198,7 +205,7 @@ public struct BundleManifest: Codable, Equatable, Sendable {
                     [
                         documentExtraction.modelManifestSHA256, documentExtraction.runtimePatchManifestSHA256,
                         documentExtraction.runtimePatchSHA256,
-                    ].compactMap { $0 }.allSatisfy({
+                    ].compactMap({ $0 }).allSatisfy({
                         $0.utf8.count == 64 && $0.utf8.allSatisfy(asciiHex)
                     }),
                     paths.allSatisfy({ path in files.contains(where: { $0.path == path }) }),
@@ -215,10 +222,16 @@ public struct BundleManifest: Codable, Equatable, Sendable {
                     files: files, provisioned: modelProvisioningManifestPath != nil)
             }
         } else if files.contains(where: {
-            $0.path == "bin/tractanda-document-converter"
-                || $0.path.hasPrefix("models/granite-docling-258m-mlx/")
+            $0.path == "bin/" + DocumentExtractionPayload.executableName
+                || $0.path == DocumentExtractionPayload.isolatedMacPath
         }) {
             throw SetupError("Document payload requires its complete descriptor.")
+        }
+        try validateDocumentProfiles(historical: validation == .historicalInstalled)
+        for profile in DocumentModelProfile.allCases where document(for: profile) == nil {
+            if names.contains(where: { $0.hasPrefix("models/" + profile.artifactIdentifier + "/") }) {
+                throw SetupError("Document model inventory requires its complete descriptor.")
+            }
         }
     }
 
@@ -392,10 +405,12 @@ public struct SetupOptions: Equatable, Sendable {
     public let port: Int
     public let bundle: URL
     public let uuidNode: String?
+    public let documentProfile: DocumentModelProfile?
     public init(
         name: String = "default", owner: String? = nil, mode: Mode = .empty, port: Int = 48_728,
         bundle: URL, uuidNode: String? = nil, peerRuntime: PeerRuntimeAction = .preserve,
-        storeSelection: StoreSelection = .unconfigured, newInstanceOnly: Bool = false
+        storeSelection: StoreSelection = .unconfigured, newInstanceOnly: Bool = false,
+        documentProfile: DocumentModelProfile? = nil
     ) {
         self.name = name
         self.owner = owner
@@ -406,6 +421,7 @@ public struct SetupOptions: Equatable, Sendable {
         self.peerRuntime = peerRuntime
         self.storeSelection = storeSelection
         self.newInstanceOnly = newInstanceOnly
+        self.documentProfile = documentProfile
     }
     func validate() throws {
         guard name.utf8.count <= 32, !name.isEmpty,
@@ -463,6 +479,7 @@ public struct SetupPlan: Codable, Equatable, Sendable {
     public let socket: String
     public let definition: String
     public let executable: String
+    public let documentProfile: DocumentModelProfile?
     public let actions: [String]
 }
 
@@ -574,11 +591,9 @@ public struct DocumentExtractionPayload: Codable, Equatable, Sendable {
     ) throws {
         if let source = runtimeSource {
             try source.requireAdmission(component: "documents", platform: platform, arch: arch)
-            let expected =
-                platform == "linux"
-                ? DocumentConverterIdentity.linuxFP32Converter
-                : DocumentConverterIdentity.sharedSourceConverter
-            guard identity.converter == expected else {
+            guard let profile = modelProfile,
+                identity.converter == Self.converterName(profile: profile, platform: platform)
+            else {
                 throw SetupError("The document converter does not match the platform's execution profile.")
             }
             try validateSourceIdentity()
@@ -599,22 +614,22 @@ public struct DocumentExtractionPayload: Codable, Equatable, Sendable {
         try identity.validate()
     }
 
-    private func validateSourceIdentity() throws {
-        let current = DocumentConverterIdentity()
-        guard let source = runtimeSource, runtimePatchManifestPath == nil,
+    func validateSourceIdentity() throws {
+        guard let profile = modelProfile, let source = runtimeSource, runtimePatchManifestPath == nil,
             runtimePatchManifestSHA256 == nil, runtimePatchIdentifier == nil,
             runtimePatchPath == nil, runtimePatchSHA256 == nil,
             identity.runtimeRevision == source.runtimeCodeSHA256,
-            [DocumentConverterIdentity.sharedSourceConverter, DocumentConverterIdentity.linuxFP32Converter]
-                .contains(identity.converter),
-            identity.model == current.model, identity.modelRevision == current.modelRevision,
-            identity.preprocessing == current.preprocessing, identity.parser == current.parser,
-            converterPath == "bin/tractanda-document-converter",
+            ["macos", "linux"].contains(where: {
+                identity.converter == Self.converterName(profile: profile, platform: $0)
+            }),
+            identity.preprocessing == profile.identity.preprocessing,
+            identity.parser == profile.identity.parser,
+            converterPath == Self.converterPath(for: identity),
             workerProtocol == "tractanda.native-document-worker.v1",
             workerPoolProtocol == "tractanda.native-document-pool.v1",
-            modelDirectory == "models/granite-docling-258m-mlx",
-            modelManifestPath == "licenses/Docling/ModelAssets.json",
-            modelManifestSHA256 == Self.pinned.modelManifestSHA256,
+            modelDirectory == "models/" + profile.artifactIdentifier,
+            modelManifestPath == "licenses/Docling/" + Self.assetManifest(for: profile).name,
+            modelManifestSHA256 == Self.assetManifest(for: profile).sha256,
             [
                 "local-shared", "https://github.com/cubiculum-ai/vmlx-swift.git",
                 "https://github.com/osaurus-ai/vmlx-swift.git",
@@ -655,23 +670,24 @@ public struct DocumentExtractionPayload: Codable, Equatable, Sendable {
                     "Linux document payload is missing its exact native closure or private providers.")
             }
         }
-        guard let converter = entries[converterPath], converter.mode & 0o111 != 0,
+        let converterParent = converterPath.split(separator: "/").dropLast().joined(separator: "/")
+        let resource = converterParent + "/TractandaDocuments_TractandaDocumentConverter."
+        guard let profile = modelProfile, let converter = entries[converterPath], converter.mode & 0o111 != 0,
             entries[modelManifestPath]?.sha256 == modelManifestSHA256,
             runtimeSource != nil
                 || (runtimePatchManifestPath.flatMap { entries[$0]?.sha256 } == runtimePatchManifestSHA256
                     && runtimePatchPath.flatMap { entries[$0]?.sha256 } == runtimePatchSHA256),
             noticePaths.allSatisfy({ entries[$0] != nil }),
-            files.contains(where: {
-                ($0.path.hasPrefix("bin/TractandaDocuments_TractandaDocumentConverter.bundle/")
-                    || $0.path.hasPrefix("bin/TractandaDocuments_TractandaDocumentConverter.resources/"))
-                    && $0.path.hasSuffix("/ModelAssets.json") && $0.sha256 == modelManifestSHA256
+            ["bundle", "bundle/Contents/Resources", "resources"].contains(where: {
+                let path = resource + $0 + "/" + Self.assetManifest(for: profile).name
+                return entries[path]?.sha256 == modelManifestSHA256
             })
         else { throw SetupError("Document payload is missing its converter, resources, or pinned notices.") }
         let prefix = modelDirectory + "/"
         let names = Set(
             files.filter { $0.path.hasPrefix(prefix) }.map { String($0.path.dropFirst(prefix.count)) })
-        guard names == Self.assetNames || (provisioned && names.isEmpty) else {
-            throw SetupError("Document model must contain exactly 14 pinned assets.")
+        guard names == Self.requiredAssets(for: profile) || (provisioned && names.isEmpty) else {
+            throw SetupError("Document model must contain exactly the pinned assets.")
         }
     }
 }

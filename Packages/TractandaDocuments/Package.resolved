@@ -1,5 +1,5 @@
 {
-  "originHash" : "fc1580a3c5041ac6f433a03b4e7c117dd2996d75a00f6b9f104bc161fd4e1b7b",
+  "originHash" : "bf28d3ff45273fa727a0f13e2a8d6b2eff7f322e9085dc721c40078ee26c3789",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -214,7 +214,7 @@
       "location" : "https://github.com/cubiculum-ai/vmlx-swift.git",
       "state" : {
         "branch" : "shared",
-        "revision" : "3cb62aea3354c50f265ace90d467de29440324eb"
+        "revision" : "14848b7b9e9db42a3e76566055e8038e0a253e14"
       }
     },
     {

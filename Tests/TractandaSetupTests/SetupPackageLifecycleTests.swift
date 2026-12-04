@@ -547,7 +547,7 @@ final class SetupPackageLifecycleTests: XCTestCase {
     }
 
     func testPoc24ToPoc25PackageHooksPreserveEmptyAndConfiguredStoreIntent() throws {
-        let current = CanonicalFormatSupport.current
+        let current = SetupPackageCompatibilityTests.poc25Support
         let contextual = CanonicalFormatSupport.contextualPages
         let fence = CanonicalFormatSupport.contextualPagesReaderFence
         let priorSupport = CanonicalFormatSupport(

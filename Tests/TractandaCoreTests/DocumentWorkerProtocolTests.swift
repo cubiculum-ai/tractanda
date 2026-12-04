@@ -60,6 +60,58 @@ final class DocumentWorkerProtocolTests: XCTestCase {
         }
     }
 
+    func testSearchableWorkerChecksSourceAndOutcomeSeparatelyFromContextBudget() throws {
+        let binding = try NativeWorkerProtocol.binding(bytes("binding.json"))
+        var request = try NativeWorkerProtocol.request(
+            bytes("request-convert.json"), binding: binding, previousID: 0, pageCount: 128)
+        var frame = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: bytes("response-converted.json")) as? [String: Any])
+        var page = try XCTUnwrap(frame["page"] as? [String: Any])
+        page["partialBlocks"] = true
+        page["rawDocTags"] = "<doctag><text>usable</text><formula>x</formula></doctag>"
+        frame["page"] = page
+        frame["status"] = "partial"
+        let partial = try JSONSerialization.data(withJSONObject: frame)
+        XCTAssertThrowsError(
+            try NativeWorkerProtocol.validateResponse(
+                partial, binding: binding, outstanding: request, pageCount: 128))
+        request.searchableBlocks = true
+        try NativeWorkerProtocol.validateResponse(
+            partial, binding: binding, outstanding: request, pageCount: 128)
+        frame["status"] = "converted"
+        XCTAssertThrowsError(
+            try NativeWorkerProtocol.validateResponse(
+                JSONSerialization.data(withJSONObject: frame), binding: binding, outstanding: request,
+                pageCount: 128))
+        request.embeddedTextOnly = true
+        let admitted = try NativeWorkerProtocol.request(
+            JSONEncoder().encode(request), binding: binding, previousID: 0, pageCount: 128)
+        XCTAssertTrue(admitted.embeddedTextOnly == true)
+        XCTAssertThrowsError(
+            try NativeWorkerProtocol.validateResponse(
+                partial, binding: binding, outstanding: admitted, pageCount: 128))
+        XCTAssertThrowsError(
+            try NativeWorkerProtocol.validateResponse(
+                bytes("response-converted.json"), binding: binding, outstanding: admitted, pageCount: 128))
+        request.searchableBlocks = nil
+        XCTAssertThrowsError(
+            try NativeWorkerProtocol.request(
+                JSONEncoder().encode(request), binding: binding, previousID: 0, pageCount: 128))
+
+        var progress = DocumentMeaningfulProgress()
+        progress.beginPage()
+        XCTAssertTrue(try progress.observe(phase: "inspectText", completed: 0, total: 0))
+        XCTAssertFalse(progress.modelReady)
+        XCTAssertFalse(progress.pageStarted)
+        XCTAssertTrue(try progress.observe(phase: "modelVerify", completed: 0, total: 10))
+        XCTAssertTrue(try progress.observe(phase: "modelReady", completed: 0, total: 0))
+        progress.beginPage()
+        XCTAssertTrue(try progress.observe(phase: "inspectText", completed: 0, total: 0))
+        XCTAssertTrue(progress.modelReady)
+        XCTAssertTrue(try progress.observe(phase: "render", completed: 0, total: 0))
+        XCTAssertTrue(progress.pageStarted)
+    }
+
     func testFrozenPositiveAndNegativeWireFixturesMatchCoreIndependently() throws {
         let binding = try NativeWorkerProtocol.binding(bytes("binding.json"))
         let convert = try NativeWorkerProtocol.request(

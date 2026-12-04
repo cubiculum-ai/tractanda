@@ -1,0 +1,42 @@
+{
+  "arch": "arm64",
+  "component": "documents",
+  "controls": [
+    {
+      "docLangSHA256": "067e410aae5ca909e678fadceefdd8758fcdc178d9e6bf5db80472d23aef81c4",
+      "fixture": "sparse-01",
+      "matchesReferenceBytes": true,
+      "model": "ibm-granite/granite-docling-v2-500m-mlx",
+      "modelRevision": "e3039ddaed7428f7ce76cc17b6f55c116fd273fe",
+      "profile": "v2-500m",
+      "promptIDsSHA256": "099cdbe2e4d4da75ab89d19e6a0f64d9ec3d8e81bd343744428b172a28b9bc3e",
+      "promptPositions": 872,
+      "rasterSHA256": "0f7aedf7039f11e25becdbc614b43b1c459dc4056f5b3dc9468b0ac716345d04",
+      "sampledIDsSHA256": "57e3d9b1ab455493f3d5892a7536e289ed9dfe7eb25128f070c0b34a780d66e2",
+      "sampledTokensIncludingEOS": 31
+    },
+    {
+      "columns": 3,
+      "docLangSHA256": "8624fdf651e0fdb34f938044761ed9ba1f61606657927863b93f39532532b63e",
+      "firstCellColumnSpan": 3,
+      "fixture": "table-span-01",
+      "matchesReferenceBytes": true,
+      "model": "ibm-granite/granite-docling-v2-2b",
+      "modelRevision": "1a542535d21bf6cc423f9b0fa96e94641b65217a",
+      "profile": "v2-2b",
+      "promptIDsSHA256": "80417cd1dbda55c4d1c63f94106f097e839ee0fea449c7b5659bc0f483465e06",
+      "promptPositions": 1302,
+      "rasterSHA256": "b6f56de8e98d3b67ae15e820b7f51dd1f6eaf3a4a8aa734a1b38ede76ea967c6",
+      "rows": 5,
+      "sampledIDsSHA256": "d73868d2bd65a701547d4329e0e34322e6e2835e91a4bdf4dece015a85707133",
+      "sampledTokensIncludingEOS": 77
+    }
+  ],
+  "executionSHA256": "9a6fe895e5cfd8559c19d3622176e46cd865bd5751e9a645c5af2f8a6d0f3930",
+  "observedHelperSHA256": "84d218a568094ebca819356a2f0ffb68cae8a21f8488b715094aeeafd4d2d9d3",
+  "observedVMLXRevision": "a5da05a925edf0cb13f33d18c29dd44c6a0a3430",
+  "platform": "linux",
+  "runtimeCodeSHA256": "59aaa96c65aef345f30fbba2e36278f7e51baf8fbb48cb4e1fd7f71fd78f3c20",
+  "schema": "tractanda.document-runtime-qualification.v1",
+  "sourceEquivalentPublicLock": "14848b7b9e9db42a3e76566055e8038e0a253e14"
+}

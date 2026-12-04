@@ -104,6 +104,31 @@ public enum DoclingDocTagsParser {
             return String(source[start..<index])
         }
 
+        /// Position at the next sibling. An unterminated element consumes the remainder of
+        /// this root: nested markup inside discarded content can never become searchable text.
+        mutating func skipElement(named name: String) throws {
+            let opening = "<" + name + ">"
+            let closing = "</" + name + ">"
+            var nesting = 1
+            while let next = source[index...].firstIndex(of: "<") {
+                index = next
+                let tail = source[next...]
+                if tail.hasPrefix("</doctag>") { return }
+                if tail.hasPrefix("<doctag>") { throw failure("Nested doctag root.") }
+                if tail.hasPrefix(closing) {
+                    index = source.index(next, offsetBy: closing.count)
+                    nesting -= 1
+                    if nesting == 0 { return }
+                } else if tail.hasPrefix(opening) {
+                    nesting += 1
+                    index = source.index(next, offsetBy: opening.count)
+                } else {
+                    index = source.index(after: next)
+                }
+            }
+            throw failure("Truncated doctag root.")
+        }
+
         func failure(_ message: String) -> TractandaError {
             TractandaError("unsupportedDocumentOutput", message)
         }
@@ -112,6 +137,18 @@ public enum DoclingDocTagsParser {
     /// Parses one page that has already been decoded as UTF-8 text.
     public static func parse(_ raw: String, profile: Profile = .codeBlocks) throws -> DoclingParsedPage {
         try parse(raw, profile: profile, observeBlock: nil, observeLocation: nil)
+    }
+
+    /// Reconstructs only complete, strictly validated top-level blocks. The full raw
+    /// transcript is retained so peers and rebuilds can reproduce this partial projection.
+    public static func parseReadableBlocks(_ raw: String) throws -> DoclingParsedPage {
+        var skipped = false
+        let result = try parse(
+            raw, profile: .codeBlocks, observeBlock: nil, observeLocation: nil, onSkipped: { skipped = true })
+        guard skipped, !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw TractandaError("unsupportedDocumentOutput", "No partial text projection is available.")
+        }
+        return result
     }
 
     /// Returns byte-preserving boundaries for complete top-level blocks.
@@ -140,7 +177,7 @@ public enum DoclingDocTagsParser {
     private static func parse(
         _ raw: String, profile: Profile,
         observeBlock: ((DoclingBlock, Range<String.Index>) -> Void)?,
-        observeLocation: ((DoclingBoundingBox?) -> Void)?
+        observeLocation: ((DoclingBoundingBox?) -> Void)?, onSkipped: (() -> Void)? = nil
     ) throws -> DoclingParsedPage {
         let rawBytes = raw.utf8.count
         guard rawBytes <= maximumRawBytes else {
@@ -158,6 +195,7 @@ public enum DoclingDocTagsParser {
 
         var blocks: [DoclingBlock] = []
         var pageText = ""
+        var visitedBlocks = 0
         while true {
             if cursor.isAtEnd { throw cursor.failure("Truncated doctag root.") }
             if raw[cursor.index] == "<" {
@@ -169,11 +207,27 @@ public enum DoclingDocTagsParser {
                     break
                 }
                 guard !marker.closing else { throw cursor.failure("Unexpected closing marker.") }
-                guard blocks.count < maximumBlocks else {
+                guard visitedBlocks < maximumBlocks else {
                     throw TractandaError("resourceLimit", "DocTags page exceeds its block limit.")
                 }
-                let block = try parseBlock(
-                    marker.name, profile: profile, cursor: &cursor, observeLocation: observeLocation)
+                visitedBlocks += 1
+                let bodyStart = cursor.index
+                let block: ParsedBlock
+                do {
+                    block = try parseBlock(
+                        marker.name, profile: profile, cursor: &cursor, observeLocation: observeLocation)
+                } catch let error as TractandaError {
+                    // Only failures inside this block can be isolated. Page byte, text and
+                    // block-count limits are enforced outside this scope for every profile.
+                    guard let onSkipped, marker.name != "doctag",
+                        error.code == "unsupportedDocumentOutput" || error.code == "invalidDocumentOutput"
+                            || (marker.name == "otsl" && error.code == "resourceLimit")
+                    else { throw error }
+                    cursor.index = bodyStart
+                    try cursor.skipElement(named: marker.name)
+                    onSkipped()
+                    continue
+                }
                 let addition = block.text.utf8.count + (blocks.isEmpty ? 0 : 1)
                 guard pageText.utf8.count <= maximumTextBytes - addition else {
                     throw TractandaError("resourceLimit", "DocTags page exceeds its plain-text limit.")
@@ -337,7 +391,7 @@ public enum DoclingDocTagsParser {
                 row = []
                 continue
             }
-            guard let cellKind = DoclingTableCellKind(rawValue: marker.name) else {
+            guard marker.name != "corn", let cellKind = DoclingTableCellKind(rawValue: marker.name) else {
                 if ["lcel", "ucel", "xcel"].contains(marker.name) {
                     throw cursor.failure("Merged OTSL spans are unsupported.")
                 }

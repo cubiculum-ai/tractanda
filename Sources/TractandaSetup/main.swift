@@ -7,6 +7,7 @@ let usage = """
 
     Options: --bundle PATH --name NAME --owner OS_USER --empty|--sample --port PORT
              --data-root PATH --index-root PATH --uuid-node MAC
+             --document-profile 258m|v2-500m|v2-2b (plan/install/upgrade)
              --peer-runtime-configuration INPUT_JSON | --disable-peer-runtime | --outbound-peer-sync
              --new-instance-only (fresh-target plan/install only)
              Install: --fresh-personal-target --store-id UUID
@@ -42,11 +43,12 @@ func parse() throws -> (String, SetupOptions, URL?, URL?) {
     var selection: String?
     var selectedStore: String?
     var selectedReplica: String?
+    var documentProfile: DocumentModelProfile?
     while let flag = args.first {
         args.removeFirst()
         switch flag {
         case "--name", "--owner", "--bundle", "--port", "--data-root", "--index-root", "--uuid-node",
-            "--store-id", "--replica-id":
+            "--store-id", "--replica-id", "--document-profile":
             guard let value = args.first else { throw SetupError("Missing value for \(flag).") }
             args.removeFirst()
             switch flag {
@@ -64,6 +66,11 @@ func parse() throws -> (String, SetupOptions, URL?, URL?) {
             case "--replica-id":
                 guard selectedReplica == nil else { throw SetupError("Duplicate replica pin.") }
                 selectedReplica = value
+            case "--document-profile":
+                guard documentProfile == nil, let profile = DocumentModelProfile(rawValue: value) else {
+                    throw SetupError("Choose one document profile from 258m, v2-500m and v2-2b.")
+                }
+                documentProfile = profile
             default: node = value
             }
         case "--first-source", "--adopt-prepared", "--fresh-personal-target":
@@ -102,12 +109,15 @@ func parse() throws -> (String, SetupOptions, URL?, URL?) {
     if selection != nil, !["plan", "install", "upgrade"].contains(command) {
         throw SetupError("Store selection applies only to explicit plan/install/upgrade.")
     }
+    if documentProfile != nil, !["plan", "dry-run", "install", "upgrade"].contains(command) {
+        throw SetupError("Document profile selection requires plan, install or upgrade.")
+    }
     return (
         command,
         SetupOptions(
             name: name, owner: owner, mode: mode, port: port, bundle: bundle, uuidNode: node,
             peerRuntime: peerRuntimeArguments.action, storeSelection: storeSelection,
-            newInstanceOnly: newInstanceOnly),
+            newInstanceOnly: newInstanceOnly, documentProfile: documentProfile),
         dataRoot, indexRoot
     )
 }

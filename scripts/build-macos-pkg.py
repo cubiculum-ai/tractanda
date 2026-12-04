@@ -65,7 +65,9 @@ def stage_payload(bundle, payload, manifest):
         binaries.append(payload / 'bin/tractanda-embeddings')
     if manifest.get('documentExtraction'):
         binaries.append(payload / manifest['documentExtraction']['converterPath'])
-    for target in binaries + sorted((payload / 'bin').glob('*.bundle')) + sorted((payload / 'lib').glob('*.dylib')):
+    bundle_directories = sorted({binary.parent for binary in binaries})
+    resource_bundles = [bundle for directory in bundle_directories for bundle in sorted(directory.glob('*.bundle'))]
+    for target in binaries + resource_bundles + sorted((payload / 'lib').glob('*.dylib')):
         run('/usr/bin/codesign', '--verify', '--strict', target)
 
 

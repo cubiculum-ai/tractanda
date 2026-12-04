@@ -159,7 +159,13 @@ final class PersonalSyncTests: XCTestCase {
         try fixture { pair, accounts in
             let feature = CanonicalFormatSupport.extendedDocTags
             let initial = try pair.a.personalFeatureStatus()
-            XCTAssertEqual(initial.installed, [CanonicalFormatSupport.contextualPages, feature].sorted())
+            XCTAssertEqual(
+                initial.installed,
+                [
+                    CanonicalFormatSupport.contextualPages, CanonicalFormatSupport.searchableBlocks,
+                    CanonicalFormatSupport.docLang, feature,
+                ]
+                .sorted())
             XCTAssertEqual(initial.enabled, [])
             assertCode("canonicalFeatureConflict") {
                 _ = try pair.a.proposalForPersonalFeature("../unknown-feature")
@@ -338,8 +344,8 @@ final class PersonalSyncTests: XCTestCase {
             }
             let (subset, subsetPage) = try prepare(code: false)
             let (full, fullPage) = try prepare(code: true)
-            XCTAssertEqual(subsetPage.requiredDocumentFeatures, [contextual])
-            XCTAssertEqual(fullPage.requiredDocumentFeatures, [contextual, docTags])
+            XCTAssertEqual(subsetPage.requiredDocumentFeatures(for: .init()), [contextual])
+            XCTAssertEqual(fullPage.requiredDocumentFeatures(for: .init()), [contextual, docTags])
             let before = try XCTUnwrap(CanonicalReaderRequirement.load(root: pair.a.root, ownerUID: getuid()))
             let current = pair.a.canonicalFormats
             let old = CanonicalFormatSupport(
@@ -374,6 +380,98 @@ final class PersonalSyncTests: XCTestCase {
             try docs.rebuildPlacement()
             XCTAssertEqual(try docs.readPage(reference, pageNumber: 1), subsetPage)
             XCTAssertEqual(try docs.readPage(fullReference, pageNumber: 1), fullPage)
+        }
+    }
+
+    func testEmbeddedPageWritesRequireTheSearchableBlocksDecision() throws {
+        try fixture { pair, _ in
+            let feature = CanonicalFormatSupport.searchableBlocks
+            let sourceID = try id()
+            let source = try AttachmentDocumentSource(
+                itemID: sourceID, revisionID: sourceID, attachmentID: sourceID,
+                sha256: String(repeating: "a", count: 64), byteCount: 10, mediaType: "application/pdf")
+            let geometry = try DocumentPageGeometry(
+                sourceWidth: 512, sourceHeight: 256, sourceUnit: "pdfPoint",
+                displayWidth: 512, displayHeight: 256, canvasWidth: 2048, canvasHeight: 1024,
+                contentLeft: 0, contentTop: 0, contentWidth: 2048, contentHeight: 1024)
+            let output = try DocumentGeneratedPage(
+                pageNumber: 1, geometry: geometry, rasterSHA256: String(repeating: "b", count: 64),
+                rawDocTags: "", generatedTokens: 0, stopReason: "embeddedText",
+                pdfTextBlocks: [
+                    .init(
+                        text: "visible text",
+                        location: DoclingBoundingBox(left: 30, top: 20, right: 500, bottom: 40))
+                ]
+            ).materialize()
+            let stored = try DocumentStoredPage(pageNumber: 1, sourceSHA256: source.sha256, page: output)
+            XCTAssertEqual(stored.requiredDocumentFeatures(for: .init()), [feature])
+            let docs = DocumentContentStore(
+                root: pair.a.root, ownerUID: getuid(),
+                minimumFreeBytes: AttachmentFixtureCapacity.reserveBytes,
+                canonicalFormatSupport: pair.a.canonicalFormats, personalFeatureGuard: true)
+            let writer = try docs.begin(source: source, identity: .init())
+            try writer.append(stored)
+            let prepared = try writer.preparePublication()
+            XCTAssertFalse(try docs.permitsEmbeddedPDFText(mediaType: source.mediaType))
+            assertCode("canonicalFeatureInactive") { _ = try docs.publishPrepared(prepared) }
+            let proposal = try pair.a.proposalForPersonalFeature(feature)
+            let votes = try [
+                pair.a.preparePersonalFeature(proposal), pair.b.preparePersonalFeature(proposal),
+            ]
+            _ = try pair.a.commitPersonalFeature(PersonalFeatureDecision(proposal: proposal, votes: votes))
+            XCTAssertTrue(try docs.permitsEmbeddedPDFText(mediaType: source.mediaType))
+            let reference = try docs.publishPrepared(prepared)
+            XCTAssertEqual(try docs.readPage(reference, pageNumber: 1), stored)
+            let floor = try XCTUnwrap(CanonicalReaderRequirement.load(root: pair.a.root, ownerUID: getuid()))
+            let current = pair.a.canonicalFormats
+            let prior = CanonicalFormatSupport(
+                readerLevel: current.readerLevel, writerLevel: current.writerLevel, read: current.read,
+                write: current.write,
+                capabilities: current.capabilities.filter {
+                    $0 != feature && $0 != CanonicalFormatSupport.searchableBlocksReaderFence
+                }, writeCapabilities: current.writeCapabilities.filter { $0 != feature })
+            assertCode("incompatibleCanonicalReader") { try prior.require(floor) }
+        }
+    }
+
+    func testDocLangManifestWaitsForClusterActivationEvenWithoutConvertedPages() throws {
+        try fixture { pair, _ in
+            let feature = CanonicalFormatSupport.docLang
+            let sourceID = try id()
+            let source = try AttachmentDocumentSource(
+                itemID: sourceID, revisionID: sourceID, attachmentID: sourceID,
+                sha256: String(repeating: "a", count: 64), byteCount: 10, mediaType: "image/png")
+            let identity = try DocumentConverterIdentity(
+                docLangConverter: "test-reference", model: "fixture",
+                modelRevision: String(repeating: "a", count: 40),
+                runtimeRevision: String(repeating: "b", count: 40))
+            let docs = DocumentContentStore(
+                root: pair.a.root, ownerUID: getuid(),
+                minimumFreeBytes: AttachmentFixtureCapacity.reserveBytes,
+                canonicalFormatSupport: pair.a.canonicalFormats, personalFeatureGuard: true)
+            let writer = try docs.begin(source: source, identity: identity)
+            try writer.append(
+                DocumentStoredPage(
+                    pageNumber: 1, sourceSHA256: source.sha256, status: "failed", failureCode: "fixture"))
+            let prepared = try writer.preparePublication()
+            assertCode("canonicalFeatureInactive") { _ = try docs.publishPrepared(prepared) }
+            let proposal = try pair.a.proposalForPersonalFeature(feature)
+            let votes = try [
+                pair.a.preparePersonalFeature(proposal), pair.b.preparePersonalFeature(proposal),
+            ]
+            _ = try pair.a.commitPersonalFeature(PersonalFeatureDecision(proposal: proposal, votes: votes))
+            let reference = try docs.publishPrepared(prepared)
+            XCTAssertEqual(try docs.readPage(reference, pageNumber: 1).status, "failed")
+            let floor = try XCTUnwrap(CanonicalReaderRequirement.load(root: pair.a.root, ownerUID: getuid()))
+            let current = pair.a.canonicalFormats
+            let prior = CanonicalFormatSupport(
+                readerLevel: current.readerLevel, writerLevel: current.writerLevel,
+                read: current.read, write: current.write,
+                capabilities: current.capabilities.filter {
+                    $0 != feature && $0 != CanonicalFormatSupport.docLangReaderFence
+                },
+                writeCapabilities: current.writeCapabilities.filter { $0 != feature })
+            assertCode("incompatibleCanonicalReader") { try prior.require(floor) }
         }
     }
 

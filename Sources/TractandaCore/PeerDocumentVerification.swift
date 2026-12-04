@@ -29,16 +29,25 @@ final class PeerDocumentVerification {
         // Verification from another epoch is always walked again.
         var requiresExtendedDocTags: Bool? = nil
         var requiresContextualPages: Bool? = nil
+        var requiresSearchableBlocks: Bool? = nil
+        var requiresDocLang: Bool? = nil
         var requiredFeatures: Set<String> {
             get {
                 var features: Set<String> = []
                 if requiresExtendedDocTags == true { features.insert(CanonicalFormatSupport.extendedDocTags) }
                 if requiresContextualPages == true { features.insert(CanonicalFormatSupport.contextualPages) }
+                if requiresSearchableBlocks == true {
+                    features.insert(CanonicalFormatSupport.searchableBlocks)
+                }
+                if requiresDocLang == true { features.insert(CanonicalFormatSupport.docLang) }
                 return features
             }
             set {
                 requiresExtendedDocTags =
                     newValue.contains(CanonicalFormatSupport.extendedDocTags) ? true : nil
+                requiresDocLang = newValue.contains(CanonicalFormatSupport.docLang) ? true : nil
+                requiresSearchableBlocks =
+                    newValue.contains(CanonicalFormatSupport.searchableBlocks) ? true : nil
                 requiresContextualPages =
                     newValue.contains(CanonicalFormatSupport.contextualPages) ? true : nil
             }
@@ -224,15 +233,14 @@ final class PeerDocumentVerification {
     }
     private func validate(_ state: State, root: PeerPackage.Object, manifest: DocumentManifest) throws {
         guard state.root == root, state.frames.count <= 10, state.parts > 0, state.pages >= 0,
-            state.encodedBytes >= 0, state.coverage.count == 5,
+            state.encodedBytes >= 0,
+            state.coverage.count == 5 || state.coverage.count == DocumentCoverage.statuses.count,
             state.pages <= manifest.pageCount, state.encodedBytes <= manifest.totalEncodedBytes,
             ["walk", "inspect", "ready", "published"].contains(state.phase)
         else {
             throw TractandaError("peerObjectCollision", "Document cursor differs.")
         }
-        let coverage = try DocumentCoverage(
-            converted: state.coverage[0], unsupported: state.coverage[1],
-            truncated: state.coverage[2], timedOut: state.coverage[3], failed: state.coverage[4])
+        let coverage = try DocumentCoverage(statusCounts: state.coverage)
         guard try coverage.processedPageCount() == state.pages else {
             throw TractandaError("peerObjectCollision", "Cursor coverage differs.")
         }
@@ -392,15 +400,17 @@ final class PeerDocumentVerification {
                         let pages = current.pages.addingReportingOverflow(1)
                         let total = current.encodedBytes.addingReportingOverflow(Int64(raw.count))
                         guard !pages.overflow, !total.overflow, page.pageNumber == pages.partialValue,
-                            let status = ["converted", "unsupported", "truncated", "timeout", "failed"]
+                            let status = DocumentCoverage.statuses
                                 .firstIndex(of: page.status)
                         else {
                             throw TractandaError("peerObjectCollision", "Document pages are not contiguous.")
                         }
                         current.pages = pages.partialValue
                         current.encodedBytes = total.partialValue
+                        // Preserve the five-slot poc.25 retry cursor until a partial page occurs.
+                        if status == 5 && current.coverage.count == 5 { current.coverage.append(0) }
                         current.coverage[status] += 1
-                        let features = page.requiredDocumentFeatures
+                        let features = page.requiredDocumentFeatures(for: manifest.identity)
                         if !features.isEmpty {
                             current.requiredFeatures.formUnion(features)
                         }
@@ -456,10 +466,7 @@ final class PeerDocumentVerification {
                     .init(object: child, firstPage: entry.firstPage, lastPage: entry.lastPage))
             }
             if current.phase == "walk", current.frames.isEmpty {
-                let coverage = try DocumentCoverage(
-                    converted: current.coverage[0], unsupported: current.coverage[1],
-                    truncated: current.coverage[2], timedOut: current.coverage[3], failed: current.coverage[4]
-                )
+                let coverage = try DocumentCoverage(statusCounts: current.coverage)
                 guard current.pages == reference.pageCount,
                     current.encodedBytes == reference.totalEncodedBytes,
                     coverage == reference.coverage

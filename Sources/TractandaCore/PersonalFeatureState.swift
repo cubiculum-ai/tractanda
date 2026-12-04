@@ -21,7 +21,15 @@ enum PersonalFeatureState {
         id: CanonicalFormatSupport.contextualPages,
         readerFence: CanonicalFormatSupport.contextualPagesReaderFence,
         stateFile: ".personal-feature-contextual-pages.json", grandfatherUnrecordedRequirement: true)
-    static let registry = [extendedDocTags, contextualPages]
+    static let searchableBlocks = Feature(
+        id: CanonicalFormatSupport.searchableBlocks,
+        readerFence: CanonicalFormatSupport.searchableBlocksReaderFence,
+        stateFile: ".personal-feature-searchable-blocks.json", grandfatherUnrecordedRequirement: true)
+    static let docLang = Feature(
+        id: CanonicalFormatSupport.docLang, readerFence: CanonicalFormatSupport.docLangReaderFence,
+        stateFile: ".personal-feature-doclang.json", grandfatherUnrecordedRequirement: true)
+    static let readerFirstPageFeatures = [contextualPages, searchableBlocks, docLang]
+    static let registry = [extendedDocTags] + readerFirstPageFeatures
     private static let lock = NSLock()
 
     static func feature(_ id: String) throws -> Feature {

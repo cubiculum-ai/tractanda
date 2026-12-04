@@ -44,3 +44,33 @@ extension DoclingParsedPage {
         }
     }
 }
+
+extension AttachmentDocumentPage {
+    func validateStoredExtraction(identity: DocumentConverterIdentity) throws {
+        if textSource != .pdfTextLayer,
+            (textSource?.isDocLang == true) != (identity.parser == DocumentConverterIdentity.docLangParser)
+        {
+            throw TractandaError(
+                "invalidDocumentOutput", "Stored page markup differs from its document parser.")
+        }
+        if textSource == nil {
+            try parsed.validateStoredDocTags()
+        } else {
+            // The page contract checks PDF lines/ranges or reparses partial OCR from exact raw evidence.
+            try validate()
+        }
+    }
+}
+
+extension DocumentCoverage {
+    static let statuses = ["converted", "unsupported", "truncated", "timeout", "failed", "partial"]
+
+    init(statusCounts counts: [Int64]) throws {
+        guard counts.count == 5 || counts.count == Self.statuses.count else {
+            throw TractandaError("documentIntegrity", "Invalid page outcome counts.")
+        }
+        try self.init(
+            converted: counts[0], unsupported: counts[1], truncated: counts[2], timedOut: counts[3],
+            failed: counts[4], partial: counts.count == 5 ? 0 : counts[5])
+    }
+}

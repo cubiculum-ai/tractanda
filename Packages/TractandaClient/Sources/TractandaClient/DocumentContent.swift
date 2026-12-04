@@ -7,19 +7,27 @@ public struct DocumentCoverage: Codable, Equatable, Sendable {
     public let truncated: Int64
     public let timedOut: Int64
     public let failed: Int64
+    private let partialPages: Int64?
+    public var partial: Int64 { partialPages ?? 0 }
+    private enum CodingKeys: String, CodingKey {
+        case converted, unsupported, truncated, timedOut, failed
+        case partialPages = "partial"
+    }
     public init(
-        converted: Int64, unsupported: Int64 = 0, truncated: Int64 = 0, timedOut: Int64 = 0, failed: Int64 = 0
+        converted: Int64, unsupported: Int64 = 0, truncated: Int64 = 0, timedOut: Int64 = 0,
+        failed: Int64 = 0, partial: Int64 = 0
     ) throws {
         self.converted = converted
         self.unsupported = unsupported
         self.truncated = truncated
         self.timedOut = timedOut
         self.failed = failed
+        partialPages = partial == 0 ? nil : partial
         _ = try processedPageCount()
     }
     public func processedPageCount() throws -> Int64 {
         var count: Int64 = 0
-        for value in [converted, unsupported, truncated, timedOut, failed] {
+        for value in [converted, unsupported, truncated, timedOut, failed, partial] {
             let sum = count.addingReportingOverflow(value)
             guard value >= 0, !sum.overflow else {
                 throw TractandaError("invalidDocumentContent", "Document coverage is not addressable.")
@@ -29,7 +37,8 @@ public struct DocumentCoverage: Codable, Equatable, Sendable {
         return count
     }
     public var state: String {
-        unsupported == 0 && truncated == 0 && timedOut == 0 && failed == 0 ? "complete" : "partial"
+        partial == 0 && unsupported == 0 && truncated == 0 && timedOut == 0 && failed == 0
+            ? "complete" : "partial"
     }
 }
 
@@ -80,9 +89,9 @@ public struct DocumentStoredPage: Codable, Equatable, Sendable {
         schema = Self.schemaName
         self.pageNumber = pageNumber
         self.sourceSHA256 = sourceSHA256
-        status = "converted"
+        status = page.textSource?.isPartial == true ? "partial" : "converted"
         self.page = page
-        failureCode = nil
+        failureCode = page.textSource?.isPartial == true ? "unsupportedDocumentBlocks" : nil
         try validate()
     }
     public init(pageNumber: Int64, sourceSHA256: String, status: String, failureCode: String) throws {
@@ -98,8 +107,12 @@ public struct DocumentStoredPage: Codable, Equatable, Sendable {
         guard schema == Self.schemaName, pageNumber > 0, DocumentValue.isSHA256(sourceSHA256) else {
             throw TractandaError("invalidDocumentContent", "Invalid saved page identity.")
         }
-        if status == "converted" {
-            guard let page, Int64(page.pageNumber) == pageNumber, failureCode == nil else {
+        if status == "converted" || status == "partial" {
+            let partial = status == "partial"
+            guard let page, Int64(page.pageNumber) == pageNumber,
+                partial == (page.textSource?.isPartial == true),
+                failureCode == (partial ? "unsupportedDocumentBlocks" : nil)
+            else {
                 throw TractandaError("invalidDocumentContent", "Converted page identity changed.")
             }
             try page.validate()

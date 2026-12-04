@@ -24,6 +24,11 @@ REVIEWED_PUBLIC_BINARIES = {
     # Public detached archive signature verified during the poc.20 metadata refresh.
     'docs/apt/refresh/v0.1.0-poc.20/Release.gpg':
         (147, '9d6b35e8ce82993bd44affa3411ff435dc06d451b943777c6230cb49fe29695a'),
+    # Synthetic four-color raster and reproducible selectable-heading/inline-checkerboard PDF.
+    'Packages/TractandaDocuments/Tests/DoclingRasterTests/Fixtures/native-size.png':
+        (4924, '74a13d0e7dfc2bec93a0f9816f20c1d398aad3e446a4cb4c20590da51c67de89'),
+    'Packages/TractandaDocuments/Tests/DoclingRasterTests/Fixtures/trial-inline.pdf':
+        (6807, 'f6a55ca88e2e487762f3cce8b56013d112092a7c950ada28faeca7c64acc8713'),
     'Packages/TractandaDocuments/Tests/DoclingRasterTests/Fixtures/alpha.png':
         (70, 'd10d4abf1f61af5b3a38a484f0696b5d1145975230d1b400336cc76d737d7aec'),
     'Packages/TractandaDocuments/Tests/DoclingRasterTests/Fixtures/animated.png':

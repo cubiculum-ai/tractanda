@@ -42,6 +42,17 @@ class PackageTests(unittest.TestCase):
     def converter(self):
         p = self.root / 'converter'; p.write_bytes(b'tiny executable'); p.chmod(0o755); return p
 
+    def source(self):
+        record = dict(schema='tractanda.vmlx-public-source.v1', repository='local-shared',
+                      publicRepository='https://github.com/cubiculum-ai/vmlx-swift.git',
+                      revision='a' * 40, tree='b' * 40, submodules=[], gitmodules=[],
+                      runtimeCodeSHA256='c' * 64, behaviorSources=[], captureReceiptSHA256='d' * 64)
+        raw = (json.dumps(record, indent=2, sort_keys=True) + '\n').encode()
+        summary = dict(runtimeCodeSHA256=record['runtimeCodeSHA256'],
+                       sourceManifestPath='licenses/RuntimeSources/documents.json',
+                       sourceManifestSHA256=hashlib.sha256(raw).hexdigest())
+        return record, summary
+
     def test_all_or_none_rejected_before_creating_output(self):
         output = self.root / 'output'
         for arguments in (['--document-converter', '/converter'], ['--document-model-directory', '/model']):
@@ -50,14 +61,44 @@ class PackageTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_slim_descriptor_binds_current_identity_manifest_without_loading_weights(self):
-        with patch.object(packager, 'run', return_value='arm64'), patch.object(packager, 'verify_document_protocols'), patch.object(packager, 'verify_selected_runtime_candidate', return_value=None), patch.object(packager, 'validate_docling_model') as validate:
-            result = packager.document_descriptor(self.converter(), None)
+        source, summary = self.source()
+        with patch.object(packager, 'run', return_value='arm64'), patch.object(packager, 'verify_document_protocols'), patch.object(packager, 'verify_selected_runtime_candidate'), patch.object(packager, 'verify_document_identity') as verify_identity, patch.object(packager, 'runtime_source_payload', return_value=summary), patch.object(packager, 'validate_docling_model') as validate:
+            result = packager.document_descriptor(self.converter(), None, source)
         validate.assert_not_called()
+        self.assertEqual(verify_identity.call_args.args[1], result['identity'])
         self.assertEqual(result['workerProtocol'], 'tractanda.native-document-worker.v1')
         self.assertEqual(result['workerPoolProtocol'], 'tractanda.native-document-pool.v1')
         self.assertEqual(result['modelManifestSHA256'], packager.digest(ROOT / packager.MODEL_MANIFEST))
-        self.assertEqual(result['runtimePatchManifestSHA256'], packager.digest(ROOT / 'Packages/TractandaDocuments/RuntimePatches/manifest.json'))
-        self.assertEqual(result['identity']['converter'], 'tractanda.docling-native.v2-idefics3-gelu-f32')
+        self.assertEqual(result['runtimeSource'], summary)
+        self.assertFalse(any(key.startswith('runtimePatch') for key in result))
+        self.assertEqual(result['identity']['converter'], 'tractanda.docling-native.v3-shared-source')
+
+    def test_document_packaging_requires_runtime_source(self):
+        with self.assertRaisesRegex(ValueError, 'requires the exact runtime-source'):
+            packager.document_descriptor(self.converter(), None)
+
+    def test_document_identity_probe_accepts_exact_and_rejects_stale(self):
+        source, summary = self.source()
+        identity = {'converter': 'tractanda.docling-native.v3-shared-source',
+                    'model': 'ibm-granite/granite-docling-258M-mlx',
+                    'modelRevision': packager.model_artifacts()['granite-docling-258m-mlx']['revision'],
+                    'runtimeRevision': source['runtimeCodeSHA256'],
+                    'preprocessing': 'opaque-rgb-content-crop-hf4561-pillow123-grid-v2',
+                    'parser': 'doctags-strict-v1'}
+        converter = self.converter()
+        def run(*args):
+            if args[0] == '/usr/bin/lipo':
+                return 'arm64'
+            self.assertEqual(args, (str(converter), '--document-identity-v1'))
+            return json.dumps(identity)
+        with patch.object(packager, 'run', side_effect=run), \
+                patch.object(packager, 'verify_document_protocols'), \
+                patch.object(packager, 'verify_selected_runtime_candidate'), \
+                patch.object(packager, 'runtime_source_payload', return_value=summary):
+            self.assertEqual(packager.document_descriptor(converter, None, source)['identity'], identity)
+            identity['converter'] = 'tractanda.docling-native.v2-idefics3-gelu-f32'
+            with self.assertRaisesRegex(ValueError, 'execution identity differs'):
+                packager.document_descriptor(converter, None, source)
 
     def test_protocol_probe_requires_exact_pool_capability(self):
         converter = self.converter()
@@ -69,16 +110,41 @@ class PackageTests(unittest.TestCase):
         with patch.object(packager, 'run', return_value=json.dumps(packager.DOCUMENT_PROTOCOLS)):
             self.assertEqual(packager.verify_document_protocols(converter), packager.DOCUMENT_PROTOCOLS)
 
+    def test_v2_descriptors_bind_each_actual_helper_identity_and_model_resource(self):
+        converter = self.converter()
+        resources = self.root / 'TractandaDocuments_TractandaDocumentConverter.bundle/Contents/Resources'
+        resources.mkdir(parents=True)
+        for _, name, _ in packager.DOCLANG_PROFILES.values():
+            shutil.copyfile(ROOT / packager.DOCUMENT_RESOURCES / name, resources / name)
+        baseline = {'converterPath': packager.DOCLANG_CONVERTER_PATH, 'identity': {'parser': 'doctags-strict-v1'},
+                    'runtimeSource': {'runtimeCodeSHA256': packager.DOCLANG_RUNTIME_SHA}}
+        with patch.object(packager, 'verify_document_identity') as verify:
+            profiles = packager.document_profiles(converter, baseline)
+        self.assertEqual(set(profiles), {'v2-500m', 'v2-2b'})
+        for profile, (identifier, filename, asset_sha) in packager.DOCLANG_PROFILES.items():
+            result = profiles[profile]
+            self.assertEqual(result['converterPath'], baseline['converterPath'])
+            self.assertEqual(result['runtimeSource'], baseline['runtimeSource'])
+            self.assertEqual(result['identity']['parser'], 'doclang-v1')
+            self.assertEqual(result['modelDirectory'], 'models/' + identifier)
+            self.assertEqual(result['modelManifestPath'], 'licenses/Docling/' + filename)
+            self.assertEqual(result['modelManifestSHA256'], asset_sha)
+            verify.assert_any_call(converter, result['identity'], profile)
+        (resources / 'DocLang2BAssets.json').write_text('{}')
+        with patch.object(packager, 'verify_document_identity'):
+            with self.assertRaisesRegex(ValueError, 'pinned converter resource'):
+                packager.document_profiles(converter, baseline)
+
     def test_nonarm_or_nonexecutable_converter_rejected(self):
         converter = self.converter()
         with patch.object(packager, 'run', return_value='x86_64'):
-            with self.assertRaisesRegex(ValueError, 'arm64'): packager.document_descriptor(converter, self.root)
+            with self.assertRaisesRegex(ValueError, 'arm64'): packager.document_descriptor(converter, self.root, self.source()[0])
         converter.chmod(0o644)
-        with self.assertRaisesRegex(ValueError, 'executable'): packager.document_descriptor(converter, self.root)
+        with self.assertRaisesRegex(ValueError, 'executable'): packager.document_descriptor(converter, self.root, self.source()[0])
 
     def test_converter_symlink_is_rejected_without_resolving(self):
         link = self.root / 'link'; link.symlink_to(self.converter())
-        with self.assertRaisesRegex(ValueError, 'executable'): packager.document_descriptor(link, self.root)
+        with self.assertRaisesRegex(ValueError, 'executable'): packager.document_descriptor(link, self.root, self.source()[0])
 
     def test_identical_resources_merge_and_conflicts_fail(self):
         a = self.root / 'first.bundle'; a.mkdir(); (a / 'default.metallib').write_bytes(b'tiny metal')
@@ -109,18 +175,22 @@ class PackageTests(unittest.TestCase):
         def verify_tiny(directory, artifact):
             self.assertEqual(artifact, pinned, 'Both validations must use the selected pinned catalog artifact')
             return actual_validator(directory, tiny)
+        source, summary = self.source()
         with patch.object(packager, 'run', return_value='arm64'), \
                 patch.object(packager, 'verify_document_protocols'), patch.object(packager, 'verify_selected_runtime_candidate', return_value=None), \
+                patch.object(packager, 'verify_document_identity'), \
+                patch.object(packager, 'runtime_source_payload', return_value=summary), \
                 patch.object(packager, 'validate_artifact_directory', side_effect=verify_tiny) as inventory, \
                 patch.object(packager, 'validate_docling_model', return_value={'revision': pinned['revision']}) as validate:
-            descriptor = packager.document_descriptor(converter, model)
-            packager.copy_docling_payload(converter, model, output, descriptor)
+            descriptor = packager.document_descriptor(converter, model, source)
+            packager.copy_docling_payload(converter, model, output, descriptor, source)
         self.assertEqual(inventory.call_count, 2)
         self.assertEqual((output / descriptor['modelDirectory'] / 'config.json').read_bytes(), b'asset')
         self.assertEqual(validate.call_args_list[0].args[0], model)
         self.assertEqual(validate.call_args_list[1].args[0], output / descriptor['modelDirectory'])
         self.assertEqual(packager.digest(output / descriptor['modelManifestPath']), descriptor['modelManifestSHA256'])
-        self.assertEqual(packager.digest(output / descriptor['runtimePatchPath']), descriptor['runtimePatchSHA256'])
+        self.assertEqual(packager.digest(output / summary['sourceManifestPath']), summary['sourceManifestSHA256'])
+        self.assertFalse((output / 'licenses/Docling/runtime-patches.json').exists())
 
     def test_native_pkg_strictly_verifies_document_converter(self):
         bundle = self.root / 'bundle'; bundle.mkdir()
@@ -136,6 +206,35 @@ class PackageTests(unittest.TestCase):
             builder.stage_payload(bundle, target, manifest)
         run.assert_any_call('/usr/bin/codesign', '--verify', '--strict', target / names[-1])
         self.assertEqual((target / names[-1]).read_bytes(), b'tiny executable')
+
+    def test_native_pkg_verifies_private_document_runtime_with_distinct_metal(self):
+        bundle = self.root / 'bundle'
+        document = Path(packager.DOCLANG_CONVERTER_PATH)
+        runtime = document.parent
+        names = [Path('bin') / name for name in ('tractanda', 'tractanda-tui', 'tractanda-mcp', 'tractanda-setup')]
+        entries = []
+        for path in [*names, document]:
+            binary = bundle / path
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_bytes(b'tiny executable')
+            entries.append({'path': path.as_posix(), 'mode': 0o755})
+        for directory, metal in ((Path('bin'), b'embeddings Metal'), (runtime, b'documents Metal')):
+            resource = directory / 'mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib'
+            compiled = bundle / resource
+            compiled.parent.mkdir(parents=True)
+            compiled.write_bytes(metal)
+            compiled.chmod(0o644)
+            packager.prepare_signed_metal_layout(bundle, directory)
+            entries.extend({'path': path.as_posix(), 'mode': 0o644} for path in (resource, directory / 'mlx.metallib'))
+        manifest = {'files': entries, 'documentExtraction': {'converterPath': document.as_posix()}}
+        (bundle / 'bundle-manifest.json').write_text(json.dumps(manifest))
+        target = self.root / 'payload'
+        with patch.object(builder, 'run') as run:
+            builder.stage_payload(bundle, target, manifest)
+        for directory in (Path('bin'), runtime):
+            run.assert_any_call('/usr/bin/codesign', '--verify', '--strict', target / directory / 'mlx-swift_Cmlx.bundle')
+        self.assertEqual((target / 'bin/mlx.metallib').read_bytes(), b'embeddings Metal')
+        self.assertEqual((target / runtime / 'mlx.metallib').read_bytes(), b'documents Metal')
 
     def test_native_pkg_license_includes_document_attribution_and_terms(self):
         notices = self.root / 'notices'; notices.mkdir()
@@ -220,8 +319,10 @@ class PackageTests(unittest.TestCase):
             ],
         }
         source_commit = '0123456789abcdef0123456789abcdef01234567'
+        source, summary = self.source()
         argv = ['packager', '--build-products', str(products), '--output', str(output),
-                '--embeddings-host', str(helper), '--document-converter', str(self.converter())]
+                '--embeddings-host', str(helper), '--document-converter', str(self.converter()),
+                '--document-runtime-source', str(self.root / 'runtime-source.json')]
         def public(_root, destination):
             for name in ('LICENSE', 'README.md', 'NOTICE', 'Gemma-Terms.html', 'Gemma-Prohibited-Use-Policy.html'):
                 path = destination / 'licenses/Granite' / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(b'tiny notice')
@@ -258,6 +359,10 @@ class PackageTests(unittest.TestCase):
             raise AssertionError(f'Unexpected packaging command: {args!r}')
         with patch.object(sys, 'argv', argv), patch.object(packager, 'run', side_effect=run), \
                 patch.object(packager, 'embedding_descriptor', return_value={'modelDirectory': 'models/tiny', 'model': 'fixture'}), \
+                patch.object(packager, 'selected_runtime_receipt', return_value=source), \
+                patch.object(packager, 'verify_selected_runtime_candidate'), \
+                patch.object(packager, 'verify_document_identity'), \
+                patch.object(packager, 'runtime_source_payload', return_value=summary), \
                 patch.object(packager, 'copy_public_source', side_effect=public), contextlib.redirect_stdout(__import__('io').StringIO()):
             with self.assertRaisesRegex(ValueError, 'link'): packager.main()
             self.assertFalse(output.exists())

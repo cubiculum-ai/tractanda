@@ -89,6 +89,182 @@ final class DocumentContentIntegrationTests: XCTestCase, @unchecked Sendable {
                 return try store.finishAttachmentDocument(snapshot, prepared: prepared, corpus: corpus).itemID
             }())
     }
+    func testEmbeddedAndPartialPagesReachSearchWithProvenanceAcrossRebuild() throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try freshStore(root)
+        let (attached, descriptor) = try original(store, base: create(store))
+        guard
+            case .prepared(let snapshot) = try store.prepareAttachmentDocument(
+                itemID: attached.itemID, expectedRevisionID: attached.revisionID,
+                attachmentID: descriptor.attachmentID, operationID: "recover-searchable-blocks",
+                identity: .init())
+        else { return XCTFail("Expected original PDF admission.") }
+        let contents = DocumentContentStore(
+            root: root, ownerUID: getuid(),
+            minimumFreeBytes: AttachmentFixtureCapacity.reserveBytes,
+            canonicalFormatSupport: store.canonicalFormats, personalFeatureGuard: true)
+        let writer = try contents.begin(source: snapshot.source, identity: .init())
+        let geometry = try page(1, source: snapshot.source, text: "geometry").page!.geometry
+        let box = try DoclingBoundingBox(left: 13, top: 20, right: 480, bottom: 90)
+        let raster = String(repeating: "b", count: 64)
+        let embedded = try DocumentGeneratedPage(
+            pageNumber: 1, geometry: geometry, rasterSHA256: raster, rawDocTags: "",
+            generatedTokens: 0, stopReason: "embeddedText",
+            pdfTextBlocks: [.init(text: "originalglyphs <5 & research", location: box)]
+        ).materialize()
+        let raw =
+            "<doctag><text>firstpassage</text><formula><text>omittedformula</text></formula>"
+            + "<otsl><lcel>omittedtable</otsl><text><loc_13><loc_20><loc_480><loc_90>lastpassage</text></doctag>"
+        let partial = try DocumentGeneratedPage(
+            pageNumber: 2, geometry: geometry, rasterSHA256: raster, rawDocTags: raw,
+            generatedTokens: 72, stopReason: "stop", partialBlocks: true
+        ).materialize()
+        for value in [embedded, partial] {
+            try writer.append(
+                DocumentStoredPage(
+                    pageNumber: Int64(value.pageNumber), sourceSHA256: snapshot.source.sha256, page: value))
+        }
+        let prepared = try writer.preparePublication()
+        let corpus = try store.prepareAttachmentDocumentCorpus(snapshot, prepared: prepared)
+        let result = try store.finishAttachmentDocument(snapshot, prepared: prepared, corpus: corpus)
+        let saved = try store.get(result.itemID)
+        let representation = try XCTUnwrap(
+            AttachmentDocumentRepresentation.representations(in: saved.fields).first)
+        XCTAssertEqual(representation.content?.coverage.converted, 1)
+        XCTAssertEqual(representation.content?.coverage.partial, 1)
+        XCTAssertEqual(representation.state, "partial")
+        func verifyPagesAndSearch() throws {
+            for term in ["originalglyphs", "firstpassage", "lastpassage"] {
+                XCTAssertEqual(try store.candidates(text: term).map(\.itemID), [saved.itemID])
+            }
+            for term in ["omittedformula", "omittedtable"] {
+                XCTAssertTrue(try store.candidates(text: term).isEmpty)
+            }
+            let input = try XCTUnwrap(
+                store.captureIndexedCorpus(itemID: saved.itemID, expectedRevisionID: saved.revisionID))
+            defer { try? store.releaseIndexedCorpus(input) }
+            let snapshot = SemanticSnapshot(corpus: input, profileID: "page-test", dimensions: 2)
+            let storage = try SemanticVec1Storage(
+                path: root.appendingPathComponent("test-" + UUID().uuidString + ".sqlite").path,
+                dimensions: 2, profileID: "page-test", writeBoundary: { _ in })
+            let generation = try storage.begin(snapshot)
+            var cursor = try SemanticChunkCursor(snapshot: input, chunkBytes: 512, overlapBytes: 0)
+            var count: Int64 = 0
+            while let chunk = try cursor.next() {
+                XCTAssertFalse(chunk.text.contains("omittedformula") || chunk.text.contains("omittedtable"))
+                let vector: [Double] =
+                    chunk.text.contains("originalglyphs")
+                    ? [1, 0] : chunk.text.contains("lastpassage") ? [0, 1] : [-1, -1]
+                try storage.append(generation, chunks: [chunk], vectors: [vector])
+                count += 1
+            }
+            try storage.publish(generation, count: count)
+            for (term, vector, pageNumber) in [
+                ("originalglyphs", [Double(1), 0], Int64(1)), ("lastpassage", [0, 1], 2),
+            ] {
+                let hit = try XCTUnwrap(
+                    storage.search(vector: vector, profileID: "page-test", limit: 1) { try $0(snapshot) }
+                        .first)
+                XCTAssertTrue(hit.text.contains(term))
+                let window = try SemanticSource.readUnitWindow(
+                    input, ordinal: hit.unitOrdinal, offset: Int64(hit.unitByteRange.lowerBound),
+                    limit: hit.byteRange.count)
+                XCTAssertEqual(window.raw.origin.pageNumber, pageNumber)
+            }
+            let read = try store.readAttachmentDocument(
+                itemID: saved.itemID, revisionID: saved.revisionID,
+                attachmentID: descriptor.attachmentID, pageNumber: 2)
+            XCTAssertEqual(read.outcomes?.first?.status, "partial")
+            XCTAssertEqual(read.pages.first?.parsed.text, "firstpassage\nlastpassage")
+            XCTAssertEqual(read.pages.first?.parsed.rawDocTags, raw)
+            XCTAssertEqual(read.pages.first?.parsed.blocks.last?.location, box)
+            let first = try store.readAttachmentDocument(
+                itemID: saved.itemID, revisionID: saved.revisionID,
+                attachmentID: descriptor.attachmentID, pageNumber: 1)
+            XCTAssertEqual(first.pages.first?.textSource, .pdfTextLayer)
+            XCTAssertEqual(first.pages.first?.parsed.text, "originalglyphs <5 & research")
+        }
+        try verifyPagesAndSearch()
+        try store.rebuildIndex()
+        try verifyPagesAndSearch()
+        let floor = try XCTUnwrap(CanonicalReaderRequirement.load(root: root, ownerUID: getuid()))
+        XCTAssertTrue(floor.capabilities.contains(CanonicalFormatSupport.searchableBlocks))
+    }
+
+    func testDocLangCanonicalReadbackSearchAndRebuildFromRecordedTranscript() throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try freshStore(root)
+        let (attached, descriptor) = try original(store, base: create(store))
+        let source = try AttachmentDocumentSource(
+            itemID: attached.itemID, revisionID: attached.revisionID,
+            attachmentID: descriptor.attachmentID, sha256: descriptor.sha256,
+            byteCount: descriptor.byteCount, mediaType: descriptor.mediaType)
+        let identity = try DocumentConverterIdentity(
+            docLangConverter: "test-reference", model: "fixture",
+            modelRevision: String(repeating: "a", count: 40),
+            runtimeRevision: String(repeating: "b", count: 40))
+        XCTAssertThrowsError(try identity.validateCurrent())
+        let raw =
+            "<doclang><text><location value=\"0\"/><location value=\"1\"/><location value=\"256\"/><location value=\"510\"/>Späne</text><unknown>excludedregion</unknown><table><ched/>Widerstand<lcel/><nl/><fcel/>Kupfer<fcel/>Silber<nl/></table></doclang>"
+        let geometry = try DocumentPageGeometry(
+            sourceWidth: 960, sourceHeight: 960, sourceUnit: "pdfPoint",
+            displayWidth: 960, displayHeight: 960, canvasWidth: 960, canvasHeight: 960, contentLeft: 0,
+            contentTop: 0, contentWidth: 960, contentHeight: 960)
+        let page = try AttachmentDocumentPage(
+            pageNumber: 1, geometry: geometry, rasterSHA256: String(repeating: "c", count: 64),
+            rawDocLang: raw, generatedTokens: 1250, stopReason: "stop")
+        XCTAssertFalse(page.requiresContextualPages)
+        XCTAssertThrowsError(try page.validateStoredExtraction(identity: .init()))
+        let contents = DocumentContentStore(
+            root: root, ownerUID: getuid(), minimumFreeBytes: AttachmentFixtureCapacity.reserveBytes,
+            canonicalFormatSupport: store.canonicalFormats, personalFeatureGuard: true)
+        let writer = try contents.begin(source: source, identity: identity)
+        try writer.append(DocumentStoredPage(pageNumber: 1, sourceSHA256: source.sha256, page: page))
+        let prepared = try writer.preparePublication()
+        // Supply recorded output at the publication boundary, independently of local model execution.
+        let snapshot = DocumentExtractionSnapshot(
+            source: source, operationID: "doclang-recording", actorUID: getuid(),
+            identity: identity, input: Data())
+        let indexed = try store.prepareAttachmentDocumentCorpus(snapshot, prepared: prepared)
+        let saved = try store.finishAttachmentDocument(snapshot, prepared: prepared, corpus: indexed)
+        func verify() throws {
+            let result = try store.readAttachmentDocument(
+                itemID: saved.itemID, revisionID: saved.revisionID, attachmentID: descriptor.attachmentID,
+                pageNumber: 1)
+            XCTAssertEqual(result.identity, identity)
+            let page = try XCTUnwrap(result.pages.first)
+            XCTAssertEqual(page.parsed.rawDocLang, raw)
+            XCTAssertEqual(page.textSource, .partialDocLang)
+            XCTAssertEqual(page.parsed.text.components(separatedBy: "Widerstand").count, 2)
+            XCTAssertEqual(page.parsed.blocks.first?.location?.right, 250)
+            XCTAssertEqual(result.outcomes?.first?.status, "partial")
+            for word in ["Späne", "Widerstand", "Kupfer", "Silber"] {
+                XCTAssertEqual(try store.candidates(text: word).map(\.itemID), [saved.itemID])
+            }
+            XCTAssertTrue(try store.candidates(text: "excludedregion").isEmpty)
+            let corpus = try XCTUnwrap(
+                store.captureIndexedCorpus(itemID: saved.itemID, expectedRevisionID: saved.revisionID))
+            defer { try? store.releaseIndexedCorpus(corpus) }
+            var cursor = try SemanticChunkCursor(snapshot: corpus, chunkBytes: 512, overlapBytes: 0)
+            var found = false
+            while let chunk = try cursor.next() {
+                if chunk.text.contains("Kupfer") {
+                    let unit = try SemanticSource.readUnitWindow(
+                        corpus, ordinal: chunk.unitOrdinal,
+                        offset: Int64(chunk.unitByteRange.lowerBound), limit: chunk.byteRange.count)
+                    XCTAssertEqual(unit.raw.origin.pageNumber, 1)
+                    found = true
+                }
+            }
+            XCTAssertTrue(found)
+        }
+        try verify()
+        try store.rebuildIndex()
+        try verify()
+    }
+
     private func create(_ store: ItemStore) throws -> Revision {
         try store.commit(
             CommitRequest(

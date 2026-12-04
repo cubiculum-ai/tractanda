@@ -30,13 +30,19 @@ final class ModelProvisioningRuntime: Sendable {
     let workers: [ModelProvisioner]
     let tasks: [Task<Void, Never>]
     init(
-        configuration: ModelProvisioningConfiguration, testingOrigin: URL? = nil,
+        configuration: ModelProvisioningConfiguration, selectedDocumentProfile: DocumentModelProfile?,
+        testingOrigin: URL? = nil,
         onReady: @escaping @Sendable (ModelArtifactManifest) async -> Void = { _ in }
     ) throws {
         let catalog = try ModelProvisioningCatalog.load(configuration.manifestPath)
         var runners: [ModelProvisioner] = []
         var jobs: [Task<Void, Never>] = []
         for artifact in catalog.artifacts {
+            if DocumentModelProfile.allCases.contains(where: {
+                $0.artifactIdentifier == artifact.identifier && $0 != selectedDocumentProfile
+            }) {
+                continue
+            }
             let root = URL(fileURLWithPath: configuration.storageDirectory)
             let worker =
                 testingOrigin.map { ModelProvisioner(root: root, testingOrigin: $0) }

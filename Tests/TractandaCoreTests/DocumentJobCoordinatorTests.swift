@@ -1104,7 +1104,8 @@ final class DocumentJobCoordinatorTests: XCTestCase {
     }
 
     private func fixture(
-        delay: Double = 0, pages: Int = 129, heldPage: Int? = nil, accounts: Accounts? = nil
+        delay: Double = 0, pages: Int = 129, heldPage: Int? = nil, accounts: Accounts? = nil,
+        embeddedFirst: Bool = false
     ) throws -> Fixture {
         try capacity(temporaryDirectory)
         let root = try GuardedFixtureDirectory.create(
@@ -1167,6 +1168,22 @@ final class DocumentJobCoordinatorTests: XCTestCase {
                 with open(\(String(reflecting: root.appendingPathComponent("page-calls").path)), 'a') as calls:
                     calls.write(str(request['pageNumber'])+'\\n')
                 base={'requestID':request['requestID'],'pageNumber':request['pageNumber']}
+                if \(embeddedFirst ? "True" : "False"):
+                    assert request['searchableBlocks']
+                    emit(dict(base,type='progress',phase='inspectText',completed=0,total=0))
+                    geometry=dict(sourceWidth=512, sourceHeight=256, sourceUnit='pdfPoint', displayWidth=512, displayHeight=256, sourceOriginX=0,sourceOriginY=0,sourceRotation=0,canvasWidth=2048,canvasHeight=1024,contentLeft=0,contentTop=0,contentWidth=2048,contentHeight=1024)
+                    page=dict(geometry=geometry,rasterSHA256='a'*64,pageNumber=request['pageNumber'])
+                    if request['pageNumber']==1:
+                        assert request['embeddedTextOnly']
+                        page.update(rawDocTags='',generatedTokens=0,stopReason='embeddedText',pdfTextBlocks=[dict(text='layerwitness',location=dict(left=5,top=10,right=470,bottom=50))])
+                        emit(dict(base,type='page',status='converted',page=page))
+                        continue
+                    if request.get('embeddedTextOnly'):
+                        emit(dict(type='error',failureCode='modelUnavailable'))
+                        break
+                    page.update(rawDocTags='<doctag><formula>x</formula><text>rasterwitness</text></doctag>',generatedTokens=30,stopReason='stop',partialBlocks=True)
+                    emit(dict(base,type='page',status='partial',page=page))
+                    continue
                 if not ready:
                     emit(dict(base,type='progress',phase='modelReady',completed=0,total=0));loaded=True;ready=True
                 emit(dict(base,type='progress',phase='render',completed=0,total=0))
@@ -1234,6 +1251,54 @@ final class DocumentJobCoordinatorTests: XCTestCase {
             await coordinator.close()
         }
     #endif
+
+    func testPDFJobCanReadEmbeddedPageBeforeModelAndResumeOnlyMissingScan() async throws {
+        let f = try fixture(pages: 2, embeddedFirst: true)
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let modelBytes = Data("model activation fixture".utf8)
+        let model = ModelArtifactManifest(
+            identifier: "fixture", repository: "fixture/model",
+            revision: String(repeating: "a", count: 40),
+            files: [
+                .init(
+                    path: "model.safetensors", size: Int64(modelBytes.count),
+                    sha256: PageCorpusInput.digest(modelBytes))
+            ])
+        let models = f.root.appendingPathComponent("models")
+        let config = DocumentConverterConfiguration(
+            executablePath: f.configuration.executablePath,
+            modelDirectory: model.directory(in: models).path,
+            scratchDirectory: f.configuration.scratchDirectory,
+            modelArtifact: model, modelStorageDirectory: models.path)
+        let coordinator = try await ServiceCoordinator(
+            opening: f.store, embeddingProviderForTesting: nil,
+            requireInitializedStore: true, documentRuntimeVerifierForTesting: { _ in },
+            documentConverter: config)
+        let c = client(coordinator)
+        do {
+            XCTAssertFalse(config.modelIsReady)
+            let started = try await c.startDocumentJob(f.request)
+            let paused = try await wait(c, id: started.jobID, root: f.root) { $0.state == "paused" }
+            XCTAssertEqual(paused.reasonCode, "modelUnavailable")
+            XCTAssertEqual(paused.acceptedPages, 1)
+            let source = f.root.appendingPathComponent("test-model")
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+            try modelBytes.write(to: source.appendingPathComponent("model.safetensors"))
+            try ModelProvisioner(root: models).provision(model, adopting: source, offline: true)
+            XCTAssertTrue(config.modelIsReady)
+            await coordinator.documentModelDidBecomeReady()
+            let done = try await wait(c, id: started.jobID, root: f.root) { $0.state == "completed" }
+            XCTAssertEqual(done.coverage.converted, 1)
+            XCTAssertEqual(done.coverage.partial, 1)
+            XCTAssertEqual(
+                try String(contentsOf: f.root.appendingPathComponent("page-calls"), encoding: .utf8),
+                "1\n2\n2\n")
+        } catch {
+            await coordinator.close()
+            throw error
+        }
+        await coordinator.close()
+    }
 
     func testCoordinatorVerifierFailurePreventsWorkerLaunch() async throws {
         let fixture = try fixture(pages: 1)

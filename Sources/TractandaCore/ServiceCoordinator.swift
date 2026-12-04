@@ -30,10 +30,12 @@ public actor ServiceCoordinator {
     private var peerRuntimeSnapshotDeliveryHookForTesting: (@Sendable () async -> Void)?
     private var rebuildHookForTesting: (@Sendable () async throws -> Void)?
     private var rebuildStoreQueueHookForTesting: (@Sendable () throws -> Void)?
-    private var rebuildNoProgressSeconds: Double = 120
+    private let rebuildProgressWarningSeconds: Double
+    private let rebuildUptime: @Sendable () -> TimeInterval
     private let core: CoreBox
     private let readPool: SQLiteReadPool
     private var accepting = true
+    private var backgroundStopping = false
     private var pending = 0
     private var closeWaiters: [CheckedContinuation<Void, Never>] = []
     private var verificationTask: Task<Void, Never>?
@@ -123,19 +125,21 @@ public actor ServiceCoordinator {
         documentJobResources: DocumentJobResources = DocumentJobResources(),
         attachmentUploadPolicy: AttachmentUploadPolicy = AttachmentUploadPolicy(),
         rebuildNoProgressTimeoutSeconds: Double = 120,
+        rebuildUptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         revisionProjectionEnabledForTesting: Bool = false,
         authorityIntakeEnabledForTesting: Bool = false,
         makeAccountDirectory: @escaping @Sendable () -> any AccountDirectory = { SystemAccountDirectory() }
     ) async throws {
         guard rebuildNoProgressTimeoutSeconds.isFinite, rebuildNoProgressTimeoutSeconds > 0 else {
             throw TractandaError(
-                "invalidConfiguration", "Rebuild no-progress timeout must be positive and finite.")
+                "invalidConfiguration", "Rebuild no-progress warning interval must be positive and finite.")
         }
         self.documentJobBudgets = try documentJobResources.budgets()
         self.documentWorkerPool = try DocumentWorkerPool(idleSeconds: documentJobResources.workerIdleSeconds)
         self.documentRuntimeVerifier =
             documentRuntimeVerifierForTesting ?? DocumentNativeSession.verifyRuntime
-        self.rebuildNoProgressSeconds = rebuildNoProgressTimeoutSeconds
+        self.rebuildProgressWarningSeconds = rebuildNoProgressTimeoutSeconds
+        self.rebuildUptime = rebuildUptime
         let opened: CoreBox = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
@@ -517,15 +521,18 @@ public actor ServiceCoordinator {
         }
     }
     /// Host-only activation notification; downloaded model data never changes canonical item policy.
-    package func documentModelDidBecomeReady() async { await recoverDocumentJobsAtStartup() }
+    package func documentModelDidBecomeReady() async {
+        await recoverDocumentJobsAtStartup(waitingForModelOnly: true)
+    }
 
-    private func recoverDocumentJobsAtStartup() async {
+    private func recoverDocumentJobsAtStartup(waitingForModelOnly: Bool = false) async {
         guard accepting, !exclusiveRebuildPending, !documentJobDraining else { return }
         do {
             let admissions = try await submit { service -> [DocumentJobAdmission] in
-                guard !service.documentModelIsAwaiting else { return [] }
                 return try service.store.recoverDocumentJobAdmissions(
-                    configurationSHA256: service.documentJobRuntime()?.configurationSHA256)
+                    configurationSHA256: service.documentJobRuntime(requireModelReady: false)?
+                        .configurationSHA256,
+                    modelReady: !service.documentModelIsAwaiting, waitingForModelOnly: waitingForModelOnly)
             }
             for admission in admissions { enqueueDocumentJob(admission) }
         } catch {
@@ -677,7 +684,11 @@ public actor ServiceCoordinator {
                     )
                 }
                 return try service.store.withAccess(forUID: admission.actorUID) {
-                    guard let runtime = try service.documentJobRuntime() else {
+                    guard
+                        let runtime = try service.documentJobRuntime(permitsPDFInspection: {
+                            try service.store.permitsEmbeddedPDFText(jobID: admission.jobID)
+                        })
+                    else {
                         throw TractandaError(
                             "documentConverterUnavailable", "Configure the native document producer.")
                     }
@@ -842,6 +853,10 @@ public actor ServiceCoordinator {
                 try? await submit { service in
                     try service.store.pauseDocumentJob(
                         admission.jobID, generation: generation, reasonCode: reason, reasonMessage: message)
+                }
+                // Provisioning can finish between issuing a text-only request and this pause.
+                if reason == "modelUnavailable" {
+                    await recoverDocumentJobsAtStartup(waitingForModelOnly: true)
                 }
             }
         }
@@ -1031,11 +1046,8 @@ public actor ServiceCoordinator {
         rebuildAdmissionHookForTesting = hook
     }
 
-    func setRebuildHookForTesting(
-        _ hook: (@Sendable () async throws -> Void)?, noProgressSeconds: Double = 120
-    ) {
+    func setRebuildHookForTesting(_ hook: (@Sendable () async throws -> Void)?) {
         rebuildHookForTesting = hook
-        rebuildNoProgressSeconds = noProgressSeconds
     }
     func setRebuildStoreQueueHookForTesting(_ hook: (@Sendable () throws -> Void)?) {
         rebuildStoreQueueHookForTesting = hook
@@ -1078,6 +1090,9 @@ public actor ServiceCoordinator {
                 if let current = rebuildControl?.status ?? rebuildStatus, current.operationID == operation {
                     return try rebuildResponse(call: call, status: current)
                 }
+                guard accepting, !backgroundStopping else {
+                    throw TractandaError("serviceClosed", "The shared service is closing.")
+                }
                 guard !exclusiveRebuildPending else {
                     throw TractandaError("serviceBusy", "An exclusive rebuild is in progress.")
                 }
@@ -1087,11 +1102,12 @@ public actor ServiceCoordinator {
                 let status = StoreRebuildStatus(
                     jobID: try UUID.makeVersion1().uuidString.lowercased(),
                     operationID: operation, updatedAt: Timestamp.now(),
-                    noProgressTimeoutSeconds: rebuildNoProgressSeconds, indexTrusted: trustedBeforeAdmission,
+                    noProgressTimeoutSeconds: rebuildProgressWarningSeconds,
+                    indexTrusted: trustedBeforeAdmission,
                     requiresRecovery: !trustedBeforeAdmission)
                 let accountFactory = makeAccountDirectory
                 let control = try RebuildControl(
-                    status: status, journal: rebuildJournal,
+                    status: status, journal: rebuildJournal, uptime: rebuildUptime,
                     publicationAuthority: {
                         try principal?.validate(uid: uid, directory: accountFactory())
                         try policy.authorize(uid: uid, accounts: accountFactory())
@@ -1145,14 +1161,6 @@ public actor ServiceCoordinator {
         _ control: RebuildControl, uid: UInt32,
         hook: (@Sendable () async throws -> Void)?
     ) async {
-        let watchdog = Task {
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .seconds(1))
-                    try control.cancel(code: "rebuildNoProgress", onlyIfStalled: true)
-                } catch { return }
-            }
-        }
         var poolExclusive = false
         var failure: Error?
         do {
@@ -1179,7 +1187,6 @@ public actor ServiceCoordinator {
                 }
             }
         } catch { failure = error }
-        watchdog.cancel()
         let trusted = (try? await submit { $0.store.isCanonicalTrusted }) ?? false
         if trusted {
             do { try readPool.resumeAfterRebuild() } catch { failure = error }
@@ -1193,7 +1200,7 @@ public actor ServiceCoordinator {
         rebuildTask = nil
         rebuildPolicy = nil
         exclusiveRebuildPending = false
-        if accepting, trusted {
+        if accepting, !backgroundStopping, trusted {
             startCanonicalVerification(every: verificationInterval)
             documentJobDraining = false
             try? await submit { $0.resumeSemanticDocumentWork() }
@@ -1655,6 +1662,7 @@ public actor ServiceCoordinator {
     /// Internal shutdown signal before consumers wait on Store-backed maintenance. This only
     /// requests cooperative stops; close() retains writer ownership through all accepted drains.
     public func requestBackgroundStop() {
+        backgroundStopping = true
         core.requestPersonalRecoveryStop()
         peerRuntimeStopped = true
         peerClockStopped = true
@@ -1672,6 +1680,7 @@ public actor ServiceCoordinator {
         guard accepting else { return }
         accepting = false
         core.requestPersonalRecoveryStop()
+        try? rebuildControl?.cancel()
         for control in privateCredentialAdmissions.values { control.cancel() }
         for control in privateEnrollmentAdmissions.values { control.cancel() }
         peerRuntimeStopped = true
@@ -1690,7 +1699,6 @@ public actor ServiceCoordinator {
             return
         }
         // Fenced pending lease metadata remains charged/durable for exclusive startup reclamation.
-        try? rebuildControl?.cancel()
         await rebuildTask?.value
         let copyTasks = attachmentCopyTasks.values.map(\.task)
         for task in copyTasks { task.cancel() }

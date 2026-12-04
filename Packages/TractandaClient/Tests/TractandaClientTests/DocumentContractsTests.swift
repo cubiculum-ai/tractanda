@@ -191,6 +191,71 @@ final class DocumentContractsTests: XCTestCase {
                 contextualPage: false))
     }
 
+    func testPartialProjectionKeepsOnlyClosedTopLevelBlocksAndOriginalOffsets() throws {
+        let raw =
+            "<doctag><text>é文</text><formula>x<0<text>hidden</text></formula>"
+            + "<otsl><lcel>unresolved</otsl><text>tail</text></doctag>"
+        XCTAssertThrowsError(try DoclingDocTagsParser.parse(raw))
+        let page = try DoclingDocTagsParser.parseReadableBlocks(raw)
+        XCTAssertEqual(page.rawDocTags, raw)
+        XCTAssertEqual(page.text, "é文\ntail")
+        XCTAssertEqual(page.blocks.map(\.textByteStart), [0, "é文\n".utf8.count])
+        let wide = "<otsl>" + String(repeating: "<fcel>x", count: 33) + "</otsl>"
+        let invalidBox = "<text><loc_29><loc_20><loc_4><loc_40>mislocated</text>"
+        for skipped in [wide, invalidBox] {
+            let input = "<doctag><text>first</text>" + skipped + "<text>last</text></doctag>"
+            XCTAssertThrowsError(try DoclingDocTagsParser.parse(input))
+            XCTAssertEqual(try DoclingDocTagsParser.parseReadableBlocks(input).text, "first\nlast")
+        }
+        let excess =
+            "<doctag><text>first</text>"
+            + String(repeating: "<formula>x</formula>", count: DoclingParsedPage.maximumBlocks) + "</doctag>"
+        XCTAssertThrowsError(try DoclingDocTagsParser.parseReadableBlocks(excess)) { error in
+            XCTAssertEqual((error as? TractandaError)?.code, "resourceLimit")
+        }
+        let broken = "<doctag><text>good</text><formula>unclosed<text>never a sibling</text></doctag>"
+        XCTAssertEqual(try DoclingDocTagsParser.parseReadableBlocks(broken).text, "good")
+        for invalid in [
+            "<doctag><formula><text>hidden</text></formula></doctag>",
+            "<doctag><text>alone</text></doctag>",
+            "<doctag><text>ok</text><formula>x",
+            raw + "<text>outside</text>",
+            "<doctag><text>ok</text><formula><doctag><text>nested</text></doctag></formula></doctag>",
+        ] {
+            XCTAssertThrowsError(try DoclingDocTagsParser.parseReadableBlocks(invalid))
+        }
+    }
+
+    func testEmbeddedTextRequiresPDFProvenanceAndPartialCoverageSurvivesLegacyEncoding() throws {
+        let box = try DoclingBoundingBox(left: 5, top: 10, right: 40, bottom: 20)
+        let g = try DocumentPageGeometry(
+            sourceWidth: 512, sourceHeight: 256, sourceUnit: "pdfPoint",
+            displayWidth: 512, displayHeight: 256, canvasWidth: 2048, canvasHeight: 1024,
+            contentLeft: 0, contentTop: 0, contentWidth: 2048, contentHeight: 1024)
+        let pdf = DocumentGeneratedPage(
+            pageNumber: 1, geometry: g, rasterSHA256: sourceDigest, rawDocTags: "",
+            generatedTokens: 0, stopReason: "embeddedText",
+            pdfTextBlocks: [.init(text: "Cost < $25", location: box)])
+        try pdf.validateWorkerEvidence(
+            status: "converted", mediaType: "application/pdf", contextualPage: false, searchableBlocks: true)
+        XCTAssertThrowsError(
+            try pdf.validateWorkerEvidence(
+                status: "converted", mediaType: "image/png", contextualPage: true, searchableBlocks: true))
+        XCTAssertThrowsError(
+            try pdf.validateWorkerEvidence(
+                status: "converted", mediaType: "application/pdf", contextualPage: true,
+                searchableBlocks: false))
+        XCTAssertEqual(try pdf.materialize().parsed.text, "Cost < $25")
+        XCTAssertEqual(try pdf.materialize().textSource, .pdfTextLayer)
+        let legacy = try DocumentCoverage(converted: 1)
+        XCTAssertNil(
+            (try JSONSerialization.jsonObject(with: JSON.encode(legacy)) as? [String: Any])?["partial"])
+        let mixed = try DocumentCoverage(converted: 1, partial: 1)
+        XCTAssertEqual(mixed.state, "partial")
+        XCTAssertEqual(try mixed.processedPageCount(), 2)
+        XCTAssertEqual(try DocumentValue.strictDecode(DocumentCoverage.self, data: JSON.encode(mixed)), mixed)
+    }
+
     func testCroppedGeometryPreservesFractionalMarginsAndUniformSourceScale() throws {
         let portrait = try DocumentPageGeometry(
             sourceWidth: 612, sourceHeight: 792, sourceUnit: "pdfPoint",

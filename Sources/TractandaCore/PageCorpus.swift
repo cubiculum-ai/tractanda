@@ -208,6 +208,7 @@ struct PageCorpusSummary: Codable, Equatable, Sendable {
     var unitCount: Int64 = 0
     var utf8Bytes: Int64 = 0
     var spanCount: Int64 = 0
+    var partial: Int64?
     var converted: Int64 = 0
     var unsupported: Int64 = 0
     var truncated: Int64 = 0
@@ -224,7 +225,7 @@ enum PageCorpusEmitter {
             throw TractandaError("documentIntegrity", "Corpus page source differs.")
         }
         guard let output = saved.page else { return nil }
-        try output.parsed.validateStoredDocTags()
+        try output.validateStoredExtraction(identity: document.identity)
         guard
             output.geometry.sourceUnit
                 == (document.source.mediaType == "application/pdf" ? "pdfPoint" : "pixel")
@@ -314,7 +315,7 @@ enum PageCorpusEmitter {
         for document in input.documents {
             var number: Int64 = 0
             var encodedBytes: Int64 = 0
-            var counts = [Int64](repeating: 0, count: 5)
+            var counts = [Int64](repeating: 0, count: DocumentCoverage.statuses.count)
             func page(_ saved: DocumentStoredPage, encodedCount: Int) throws {
                 try boundary()
                 try saved.validate()
@@ -328,7 +329,7 @@ enum PageCorpusEmitter {
                 number = next
                 encodedBytes = try add(encodedBytes, Int64(encodedCount))
                 guard
-                    let index = ["converted", "unsupported", "truncated", "timeout", "failed"]
+                    let index = DocumentCoverage.statuses
                         .firstIndex(of: saved.status)
                 else { throw TractandaError("documentIntegrity", "Unknown corpus page outcome.") }
                 counts[index] = try add(counts[index], 1)
@@ -341,9 +342,7 @@ enum PageCorpusEmitter {
             }
             if document.savedContent != nil || document.isIncoming {
                 try provider.forEachEncodedPage(document: document) { try page($0, encodedCount: $1) }
-                let coverage = try DocumentCoverage(
-                    converted: counts[0], unsupported: counts[1], truncated: counts[2],
-                    timedOut: counts[3], failed: counts[4])
+                let coverage = try DocumentCoverage(statusCounts: counts)
                 guard number == document.pageCount, encodedBytes == document.totalEncodedBytes,
                     coverage == document.coverage
                 else { throw TractandaError("documentIntegrity", "Corpus provider closure is incomplete.") }
@@ -360,6 +359,7 @@ enum PageCorpusEmitter {
             summary.truncated = try add(summary.truncated, counts[2])
             summary.timedOut = try add(summary.timedOut, counts[3])
             summary.failed = try add(summary.failed, counts[4])
+            if counts[5] > 0 { summary.partial = try add(summary.partial ?? 0, counts[5]) }
         }
         return summary
     }

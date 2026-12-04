@@ -97,11 +97,22 @@
             default: throw DoclingRasterError.unsupportedMediaType
             }
         }
-        public static func rasterize(_ data: Data, mediaType: String) throws -> [DocumentRasterPage] {
+        public static func rasterize(
+            _ data: Data, mediaType: String, preserveImageSize: Bool = false
+        ) throws -> [DocumentRasterPage] {
             guard data.count <= maximumInputBytes else { throw DoclingRasterError.inputTooLarge }
             guard !data.isEmpty else { throw DoclingRasterError.malformedInput }
             let media = try media(Data(data.prefix(32)), mediaType)
             let memory = MemoryRasterSource(data)
+            if preserveImageSize, media != 1 {
+                return try withExtendedLifetime(memory) {
+                    [
+                        try renderNativeImage(
+                            context: Unmanaged.passUnretained(memory).toOpaque(),
+                            read: memoryRead, length: UInt64(data.count), media: media)
+                    ]
+                }
+            }
             var handle: OpaquePointer?
             var count: Int64 = 0
             try nativeStatus(
@@ -119,6 +130,22 @@
         public static func openPDF(at url: URL) throws -> DoclingPDFRasterSession {
             try DoclingPDFRasterSession(
                 DoclingFileRasterSession.open(at: url, mediaType: "application/pdf", expected: nil))
+        }
+        public static func inspectPDFText(_ data: Data, pageNumber: Int) -> PDFEmbeddedTextSelection {
+            guard data.count <= maximumInputBytes, hasPDFSignature(data) else { return .unavailable }
+            let memory = MemoryRasterSource(data)
+            var handle: OpaquePointer?
+            var count: Int64 = 0
+            let status = tdr_open(
+                Unmanaged.passUnretained(memory).toOpaque(), memoryRead, UInt64(data.count), 1,
+                &handle, &count)
+            guard status == 0, let handle else { return .unavailable }
+            defer {
+                tdr_close(handle)
+                withExtendedLifetime(memory) {}
+            }
+            guard (1...2).contains(count) else { return .unavailable }
+            return inspectNativePDFText(handle, number: Int64(pageNumber))
         }
         static func validateDimensions(width: Int, height: Int) throws {
             guard width > 0, height > 0, width <= maximumDimension, height <= maximumDimension,
@@ -207,6 +234,26 @@
         default: throw DoclingRasterError.sourceReadFailed
         }
     }
+
+    private func renderNativeImage(
+        context: UnsafeMutableRawPointer, read: tdr_read, length: UInt64, media: Int32
+    ) throws -> DocumentRasterPage {
+        try Task<Never, Never>.checkCancellation()
+        var rgb: UnsafeMutablePointer<UInt8>?
+        var width: Int32 = 0
+        var height: Int32 = 0
+        defer { free(rgb) }
+        try nativeStatus(tdr_render_image_native(context, read, length, media, &rgb, &width, &height))
+        try Task<Never, Never>.checkCancellation()
+        guard let buffer = rgb else { throw DoclingRasterError.decodingFailed }
+        let w = Int(width)
+        let h = Int(height)
+        try DoclingRasterizer.validateDimensions(width: w, height: h)
+        let bytes = Data(bytesNoCopy: buffer, count: w * h * 3, deallocator: .free)
+        rgb = nil
+        return try .nativeImage(PackedRGB8(width: w, height: h, bytes: bytes))
+    }
+
     private func renderNative(_ handle: OpaquePointer, number: Int64) throws -> DocumentRasterPage {
         try Task<Never, Never>.checkCancellation()
         var bytes = Data(count: 2048 * 2048 * 3)
@@ -227,6 +274,78 @@
         return try DoclingRasterizer.contentRaster(
             pageNumber: page, geometry: geometry,
             rgb: PackedRGB8(width: 2048, height: 2048, bytes: bytes))
+    }
+
+    private func inspectNativePDFText(_ handle: OpaquePointer, number: Int64) -> PDFEmbeddedTextSelection {
+        var characters = [tdr_text_character](
+            repeating: tdr_text_character(), count: PDFEmbeddedTextPage.maximumCharacters)
+        var count = 0
+        var geometry = tdr_geometry()
+        let result = characters.withUnsafeMutableBufferPointer {
+            tdr_read_text_if_available(handle, number, $0.baseAddress, $0.count, &count, &geometry)
+        }
+        switch result {
+        case Int32(TDR_TEXT_EMPTY.rawValue): return .empty
+        case Int32(TDR_TEXT_IMAGE_ONLY.rawValue): return .imageOnly
+        case Int32(TDR_TEXT_INVISIBLE.rawValue): return .invisible
+        case Int32(TDR_TEXT_UNMAPPABLE.rawValue): return .unmappable
+        case Int32(TDR_TEXT_MIXED.rawValue): return .mixed
+        case Int32(TDR_TEXT_CANDIDATE.rawValue): break
+        default: return .unavailable
+        }
+        guard (1...characters.count).contains(count) else { return .unmappable }
+        var lines: [PDFSourceTextLine] = []
+        var line = ""
+        var bounds = CGRect.null
+        var afterSpace = false
+        func finishLine() {
+            if !line.isEmpty { lines.append(PDFSourceTextLine(text: line, bounds: bounds)) }
+            line = ""
+            bounds = .null
+            afterSpace = false
+        }
+        for character in characters.prefix(count) {
+            guard let scalar = Unicode.Scalar(character.scalar) else { return .unmappable }
+            if scalar == "\r" || scalar == "\n" {
+                finishLine()
+                guard lines.count <= DoclingParsedPage.maximumBlocks else { return .unmappable }
+                continue
+            }
+            let space = CharacterSet.whitespaces.contains(scalar)
+            if !space {
+                let left = Double(character.left)
+                let bottom = Double(character.bottom)
+                let right = Double(character.right)
+                let top = Double(character.top)
+                guard [left, bottom, right, top].allSatisfy(\.isFinite),
+                    right >= left, top >= bottom
+                else { return .unmappable }
+                if right > left, top > bottom {
+                    let glyph = CGRect(x: left, y: bottom, width: right - left, height: top - bottom)
+                    if afterSpace && !bounds.isNull {
+                        // PDFium can synthesize one space across an entire column gutter.
+                        // Split only across physically separated groups on the same baseline,
+                        // and keep the original Unicode sequence inside each group.
+                        let height = max(bounds.height, glyph.height)
+                        let gap = max(bounds.minX, glyph.minX) - min(bounds.maxX, glyph.maxX)
+                        if gap > height * 2 && abs(bounds.midY - glyph.midY) < height * 0.75 {
+                            finishLine()
+                            guard lines.count <= DoclingParsedPage.maximumBlocks else { return .unmappable }
+                        }
+                    }
+                    bounds = bounds.union(glyph)
+                }
+            }
+            line.unicodeScalars.append(scalar)
+            afterSpace = space
+        }
+        finishLine()
+        return PDFEmbeddedTextPage.select(
+            lines: lines,
+            crop: CGRect(
+                x: geometry.source_x, y: geometry.source_y,
+                width: geometry.source_width, height: geometry.source_height),
+            rotation: Int(geometry.rotation))
     }
     private final class MemoryRasterSource {
         let data: Data
@@ -350,6 +469,7 @@
         private let lock = NSLock()
         private var source: DescriptorSource?
         private var handle: OpaquePointer?
+        private let media: Int32
         public static func open(at url: URL, mediaType: String, expected: NativeSourceFileIdentity?) throws
             -> DoclingFileRasterSession
         {
@@ -364,16 +484,17 @@
                 try source.validate()
                 try nativeStatus(result)
                 guard let handle else { throw DoclingRasterError.decodingFailed }
-                return DoclingFileRasterSession(source: source, handle: handle, count: count)
+                return DoclingFileRasterSession(source: source, handle: handle, count: count, media: media)
             } catch {
                 if let handle { tdr_close(handle) }
                 throw error
             }
         }
-        private init(source: DescriptorSource, handle: OpaquePointer, count: Int64) {
+        private init(source: DescriptorSource, handle: OpaquePointer, count: Int64, media: Int32) {
             self.source = source
             self.handle = handle
             pageCount = count
+            self.media = media
             fileIdentity = source.identity
         }
         public func validateSource() throws {
@@ -382,7 +503,7 @@
             guard let source else { throw DoclingRasterError.closedDocument }
             try source.validate()
         }
-        public func render(pageNumber: Int64) throws -> DocumentRasterPage {
+        public func render(pageNumber: Int64, preserveImageSize: Bool = false) throws -> DocumentRasterPage {
             lock.lock()
             defer { lock.unlock() }
             guard let source, let handle else { throw DoclingRasterError.closedDocument }
@@ -391,13 +512,35 @@
             }
             try source.validate()
             do {
-                let page = try renderNative(handle, number: pageNumber)
+                let page: DocumentRasterPage
+                if preserveImageSize, media != 1 {
+                    page = try renderNativeImage(
+                        context: Unmanaged.passUnretained(source).toOpaque(),
+                        read: descriptorRead, length: UInt64(source.identity.byteCount), media: media)
+                } else {
+                    page = try renderNative(handle, number: pageNumber)
+                }
                 try source.validate()
                 return page
             } catch {
                 try source.validate()
                 throw error
             }
+        }
+        public func inspectPDFText(pageNumber: Int64) throws -> PDFEmbeddedTextSelection {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let source, let handle else { throw DoclingRasterError.closedDocument }
+            guard pageNumber > 0, pageNumber <= pageCount else {
+                throw DoclingRasterError.pageNumberOutOfRange
+            }
+            guard media == 1 else { return .unavailable }
+            try source.validate()
+            try Task<Never, Never>.checkCancellation()
+            let result = inspectNativePDFText(handle, number: pageNumber)
+            try source.validate()
+            try Task<Never, Never>.checkCancellation()
+            return result
         }
         public func close() {
             lock.lock()

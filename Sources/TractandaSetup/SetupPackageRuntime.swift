@@ -51,7 +51,7 @@ extension SetupEngine {
         default:
             throw SetupError("Package configuration is pending; managed boot/restart is blocked.")
         }
-        let installed = try installedPackageCompatibility()
+        let installed = try installedPackageCompatibility(checkingDocumentSelection: receipt)
         guard installed.manifestSHA256 == expected.manifestSHA256,
             installed.version == expected.version, installed.arch == expected.arch,
             installed.canonicalFormats == expected.canonicalFormats,

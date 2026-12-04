@@ -92,14 +92,14 @@ def artifact(path, payload_mode="full"):
     require(all(prefix + 'bin/' + name in files for name in ('tractanda', 'tractanda-tui', 'tractanda-mcp',
                 'tractanda-setup', 'tractanda-auth-helper', 'tractanda-embeddings', 'tractanda-document-converter')),
             'Complete seven-binary D3 payload required')
-    model_prefixes = [prefix + 'models/' + name + '/' for name in
-                      ('granite-embedding-311m-multilingual-r2', 'granite-docling-258m-mlx')]
+    model_prefixes = [prefix + 'models/' + name + '/' for name in sorted(BASE_MODELS)]
     present = [any(p.startswith(base) for p in files) for base in model_prefixes]
     if payload_mode == 'full':
         require(all(present), 'Both bundled models required')
     else:
-        require(not any(present) and prefix + 'models/manifest.json' in files,
-                'Slim package must omit both weight trees and include the model catalog')
+        require(not any(p.startswith(prefix + 'models/') and p != prefix + 'models/manifest.json'
+                        for p in files) and prefix + 'models/manifest.json' in files,
+                'Slim package must omit model files and include the model catalog')
     require(files[prefix + 'bundle-manifest.json']['sha256'] == receipt['bundleManifestSHA256'], 'Manifest commitment differs')
     return {'path': path, 'receipt': receipt, 'serverSHA256': files[prefix + 'bin/tractanda']['sha256']}
 
@@ -120,20 +120,28 @@ def require_package_baseline(package, build_os, manifest_path):
     require(manifest.get('linuxBuildOS', 'debian13') == build_os, 'Package baseline differs from guest context')
 
 
+BASE_MODELS = frozenset({'granite-embedding-311m-multilingual-r2', 'granite-docling-258m-mlx'})
+V2_MODELS = frozenset({'granite-docling-v2-500m-mlx', 'granite-docling-v2-2b'})
+
+
+def expected_models(manifest):
+    return BASE_MODELS | V2_MODELS if 'documentProfiles' in manifest else BASE_MODELS
+
+
 def model_catalog_bytes(path, manifest):
     catalog = read_json(path)
     require(digest(path) == manifest.get('modelProvisioningManifestSHA256'), 'Model catalog commitment differs')
     artifacts = catalog.get('artifacts', [])
-    require(len(artifacts) == 2 and {a.get('identifier') for a in artifacts} == {
-        'granite-embedding-311m-multilingual-r2', 'granite-docling-258m-mlx'}, 'Unexpected model catalog')
+    expected = expected_models(manifest)
+    require(len(artifacts) == len(expected) and {a.get('identifier') for a in artifacts} == expected,
+            'Unexpected model catalog')
     sizes = [f.get('size') for a in artifacts for f in a.get('files', [])]
     require(sizes and all(type(n) is int and n > 0 for n in sizes), 'Invalid model catalog sizes')
     return sum(sizes)
 
 
-def model_status_complete(status, ready):
-    expected = {'granite-embedding-311m-multilingual-r2', 'granite-docling-258m-mlx'}
-    return (isinstance(status, list) and len(status) == 2
+def model_status_complete(status, ready, expected=BASE_MODELS):
+    return (isinstance(status, list) and len(status) == len(expected)
             and {row.get('artifact') for row in status if isinstance(row, dict)} == expected
             and all((row.get('phase') == 'ready') == ready for row in status))
 
@@ -906,6 +914,7 @@ def execute(args):
         manifest = read_json(manifest_path, 4 * 1024**2)
         catalog_path = Path(context['offlineModelCatalog'])
         model_bytes = model_catalog_bytes(catalog_path, manifest)
+        models = expected_models(manifest)
         require(context['softwareAllowanceBytes'] >= 2 * model_bytes + sum(p['receipt']['installedKiB'] * 1024 for p in packages),
                 'Software allowance does not cover package and model import staging')
         model_storage = Path('/opt/tractanda/var/lib/tractanda/Models')
@@ -952,7 +961,7 @@ def execute(args):
             initial_status = json.loads(check.command(['/usr/bin/sudo', '-n', '-u', 'daemon', '--', CLI,
                 'models', 'status', '--manifest', str(PAYLOAD / 'models/manifest.json'), '--storage',
                 '/opt/tractanda/var/lib/tractanda/Models'], separate_stderr=True))
-            require(model_status_complete(initial_status, ready=False),
+            require(model_status_complete(initial_status, ready=False, expected=models),
                     'Model artifact unexpectedly ready before offline import')
             health_connection = http.client.HTTPConnection('127.0.0.1', context['port'] + 1, timeout=2)
             try:
@@ -996,7 +1005,7 @@ def execute(args):
             model_status = json.loads(check.command(['/usr/bin/sudo', '-n', '-u', 'daemon', '--', CLI,
                 'models', 'status', '--manifest', str(PAYLOAD / 'models/manifest.json'), '--storage',
                 '/opt/tractanda/var/lib/tractanda/Models'], separate_stderr=True))
-            require(model_status_complete(model_status, ready=True),
+            require(model_status_complete(model_status, ready=True, expected=models),
                     'Imported model artifacts are not ready')
             check.command([SETUP, 'start', '--name', check.name], timeout=check.command_timeout_seconds)
             identity = check.ready(current)

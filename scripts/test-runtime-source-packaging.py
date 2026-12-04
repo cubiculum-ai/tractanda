@@ -91,8 +91,10 @@ class SourcePackagingTests(unittest.TestCase):
             with patch.object(M, 'digest', side_effect=source_digest), \
                     patch.object(M, 'run', return_value='arm64'), patch.object(M, 'verify_document_protocols'), \
                     patch.object(M, 'verify_selected_runtime_candidate', return_value={'qualified': False}), \
+                    patch.object(M, 'verify_document_identity') as verify_identity, \
                     patch.object(M, 'runtime_source_payload', return_value=summary):
                 descriptor = M.document_descriptor(helper, None, selected)
+            self.assertEqual(verify_identity.call_args.args, (helper, descriptor['identity']))
             self.assertEqual(descriptor['identity']['runtimeRevision'], selected['runtimeCodeSHA256'])
             self.assertEqual(descriptor['identity']['converter'], 'tractanda.docling-native.v3-shared-source')
             self.assertEqual(descriptor['identity']['preprocessing'], 'opaque-rgb-content-crop-hf4561-pillow123-grid-v2')
@@ -125,7 +127,7 @@ class SourcePackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             names = list(P.EXECUTION_RECIPES) + ['scripts/vmlx-source.py', 'scripts/build-vmlx-helper.py',
-                    'scripts/snapshot-vmlx-source.py', 'Packages/TractandaDocuments/RuntimePatches/manifest.json']
+                    'scripts/snapshot-vmlx-source.py']
             for name in names:
                 path = root / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(b'fixture')
             package = root / 'Packages/TractandaEmbeddings'

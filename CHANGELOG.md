@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-poc.26 — Granite Docling V2
+
+- Managed Setup defaults fresh extraction-enabled installations to Granite Docling V2 500M. Choose `v2-2b` or `258m` explicitly with `--document-profile`. An upgrade preserves the instance’s existing model or disabled extraction. A model change applies to new extraction jobs.
+- V2 pages retain their exact DocLang output, searchable text and producer identity. Workgroups can enable `tractanda.document-doclang.v1` after all peers support it. A receiving peer can use the saved text without a converter. `tractanda inspect-doclang` inspects a transcript locally.
+- Document extraction can use a PDF page’s visible, positioned text directly. Large inline scans below selectable headings take the OCR path. Readable, validated blocks from partially supported OCR remain searchable. Saved pages distinguish embedded PDF text and partial OCR under `tractanda.document-searchable-blocks.v1`.
+- An online index rebuild continues through slow I/O or host suspension. Status reports a quiet interval and administrators can cancel a job explicitly.
+
 ## 0.1.0-poc.25 — dense document pages and reproducible Linux OCR
 
 - Durable document jobs use the available model context for each page. When generation fills that context, the converter can divide the page at whitespace and reconstruct up to four regions in page coordinates. Regions that cannot be reconciled are reported in job coverage. For a workgroup, install the new reader on every member before enabling `tractanda.document-contextual-pages.v1`.

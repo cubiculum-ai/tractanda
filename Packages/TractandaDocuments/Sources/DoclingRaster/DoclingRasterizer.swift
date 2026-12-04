@@ -3,6 +3,7 @@
     import CryptoKit
     import DoclingRGB
     import Foundation
+    import PDFKit
     import ImageIO
     import TractandaClient
 
@@ -97,8 +98,7 @@
 
     /// Bounded macOS decoding and rasterization. The legacy `Data` wrapper remains
     /// limited to tiny one/two-page fixtures; `openPDF(at:)` provides lazy access to
-    /// file-backed PDFs of arbitrary page count. No model, OCR, text extraction, or
-    /// persistent storage is used.
+    /// file-backed PDFs of arbitrary page count.
     public enum DoclingRasterizer {
         public static let maximumInputBytes = 8 * 1024 * 1024
         public static let maximumDimension = 2048
@@ -106,17 +106,19 @@
         public static let canvasDimension = 2048
         private static let bytesPerPixel = 4
 
-        public static func rasterize(_ data: Data, mediaType: String) throws -> [DocumentRasterPage] {
+        public static func rasterize(
+            _ data: Data, mediaType: String, preserveImageSize: Bool = false
+        ) throws -> [DocumentRasterPage] {
             guard data.count <= maximumInputBytes else { throw DoclingRasterError.inputTooLarge }
             guard !data.isEmpty else { throw DoclingRasterError.malformedInput }
 
             switch mediaType {
             case "image/png":
                 guard hasPNGSignature(data) else { throw DoclingRasterError.mediaTypeMismatch }
-                return [try rasterizeImage(data, mediaType: mediaType)]
+                return [try rasterizeImage(data, mediaType: mediaType, preserveImageSize: preserveImageSize)]
             case "image/jpeg":
                 guard hasJPEGSignature(data) else { throw DoclingRasterError.mediaTypeMismatch }
-                return [try rasterizeImage(data, mediaType: mediaType)]
+                return [try rasterizeImage(data, mediaType: mediaType, preserveImageSize: preserveImageSize)]
             case "application/pdf":
                 guard hasPDFSignature(data) else { throw DoclingRasterError.mediaTypeMismatch }
                 return try rasterizePDF(data)
@@ -132,7 +134,23 @@
             try DoclingPDFRasterSession.open(at: url)
         }
 
-        private static func rasterizeImage(_ data: Data, mediaType: String) throws -> DocumentRasterPage {
+        /// Selectable text for the bounded in-memory conversion entry point.
+        public static func inspectPDFText(_ data: Data, pageNumber: Int) -> PDFEmbeddedTextSelection {
+            guard data.count <= maximumInputBytes, hasPDFSignature(data),
+                let provider = CGDataProvider(data: data as CFData),
+                let doc = CGPDFDocument(provider), !doc.isEncrypted,
+                (1...2).contains(doc.numberOfPages), let page = doc.page(at: pageNumber)
+            else { return .unavailable }
+            return macPDFEmbeddedText(page: page) {
+                guard let selectable = PDFDocument(data: data), selectable.pageCount == doc.numberOfPages
+                else { return nil }
+                return selectable.page(at: pageNumber - 1)
+            }
+        }
+
+        private static func rasterizeImage(
+            _ data: Data, mediaType: String, preserveImageSize: Bool
+        ) throws -> DocumentRasterPage {
             if mediaType == "image/png" {
                 let dimensions = try pngDimensions(data)
                 try validateDimensions(width: dimensions.width, height: dimensions.height)
@@ -143,11 +161,13 @@
             }
             return try rasterizeImageSource(
                 source, mediaType: mediaType,
-                pngHeader: mediaType == "image/png" ? try pngDimensions(data) : nil)
+                pngHeader: mediaType == "image/png" ? try pngDimensions(data) : nil,
+                preserveImageSize: preserveImageSize)
         }
 
         static func rasterizeImageSource(
-            _ source: CGImageSource, mediaType: String, pngHeader: (width: Int, height: Int)?
+            _ source: CGImageSource, mediaType: String, pngHeader: (width: Int, height: Int)?,
+            preserveImageSize: Bool
         ) throws -> DocumentRasterPage {
             guard let decodedType = CGImageSourceGetType(source) as String? else {
                 throw DoclingRasterError.decodingFailed
@@ -183,6 +203,13 @@
                 throw DoclingRasterError.decodingFailed
             }
 
+            if preserveImageSize {
+                let rgb = try render(width: width, height: height) { context in
+                    context.interpolationQuality = .none
+                    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+                }
+                return try .nativeImage(rgb)
+            }
             let placement = try imagePlacement(width: width, height: height)
             let rgb = try render { context in
                 context.interpolationQuality = .high
@@ -345,9 +372,9 @@
             else { throw DoclingRasterError.dimensionsExceeded }
         }
 
-        private static func render(_ draw: (CGContext) -> Void) throws -> PackedRGB8 {
-            let width = canvasDimension
-            let height = canvasDimension
+        private static func render(
+            width: Int = canvasDimension, height: Int = canvasDimension, _ draw: (CGContext) -> Void
+        ) throws -> PackedRGB8 {
             let rowBytes = width * bytesPerPixel
             var rgba = Data(count: rowBytes * height)
             guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {

@@ -48,6 +48,7 @@ public typealias AttachmentDocumentRepresentation = TractandaClient.AttachmentDo
 public typealias AttachmentDocumentSource = TractandaClient.AttachmentDocumentSource
 public typealias AttachmentDocumentPage = TractandaClient.AttachmentDocumentPage
 public typealias DocumentStoredSemanticProfile = TractandaClient.DocumentStoredSemanticProfile
+public typealias DocumentModelProfile = TractandaClient.DocumentModelProfile
 public typealias DocumentConverterIdentity = TractandaClient.DocumentConverterIdentity
 public typealias LinuxBuildBaseline = TractandaClient.LinuxBuildBaseline
 public typealias DocumentValue = TractandaClient.DocumentValue

@@ -52,9 +52,7 @@ SafeGELU implementation, without applying a Tractanda-private runtime patch. vml
 is MIT licensed; the collected MLX/runtime dependency notices are retained under
 [LICENSES/optional-embedding-host](LICENSES/optional-embedding-host/).
 Historical poc.20 binaries used upstream `61a4b20d4ad01b10466e8fc94c50402a9f994430`
-plus the first-party `idefics3-vision-gelu-f32-v1` patch. That historical patch's
-manifest remains in Git; it does not describe a newly compiled shared-runtime
-binary. Its PolyForm Noncommercial terms do not replace upstream/model licenses.
+plus the first-party `idefics3-vision-gelu-f32-v1` patch. Git commit `19314cd869c8d6a37af089221a83eabcd08516b1` preserves the old patch sources and manifests alongside that release’s notices. The patch’s PolyForm Noncommercial terms and the upstream and model licences retain their original scope.
 
 Model assets are IBM Granite Docling 258M MLX, `ibm-granite/granite-docling-258M-mlx` revision `a8b999991fe8c521a0cec749973414eaaf823731`. The pinned Hugging Face revision declares Apache 2.0; IBM's [model card](https://huggingface.co/ibm-granite/granite-docling-258M) identifies IBM Research as developer and also states Apache 2.0. The pinned model revision, attribution, later conversion-provenance note and license copy are described in [the model notice](Packages/TractandaDocuments/ThirdPartyNotices/Granite-Docling-MODEL-NOTICE.md) and [Granite-Docling-LICENSE](Packages/TractandaDocuments/ThirdPartyNotices/Granite-Docling-LICENSE). No upstream `NOTICE` file was present in the pinned model snapshot. Its 14-file size/SHA-256 manifest is `Packages/TractandaDocuments/Sources/TractandaDocumentConverter/Resources/ModelAssets.json`.
 

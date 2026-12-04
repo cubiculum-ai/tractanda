@@ -69,6 +69,8 @@ final class SetupLayout17IntegrationTests: XCTestCase {
             let laterFeatures = Set([
                 SetupCanonicalPublishing.readerFence, CanonicalFormatSupport.extendedDocTags,
                 CanonicalFormatSupport.contextualPagesReaderFence, CanonicalFormatSupport.contextualPages,
+                CanonicalFormatSupport.searchableBlocksReaderFence, CanonicalFormatSupport.searchableBlocks,
+                CanonicalFormatSupport.docLangReaderFence, CanonicalFormatSupport.docLang,
             ])
             let currentSupport = CanonicalFormatSupport(
                 readerLevel: compiled.readerLevel, writerLevel: compiled.writerLevel,

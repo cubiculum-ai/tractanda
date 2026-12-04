@@ -73,10 +73,10 @@ final class DocumentOwnedProcess {
         TractandaError("nativeWorkerFailed", message, osError: errno)
     }
     private func failure(_ message: String) -> TractandaError { Self.failure(message) }
-    private func check(_ deadline: ContinuousClock.Instant) throws {
+    private func check(_ deadline: ContinuousClock.Instant?) throws {
         try cancellation.check()
         try Task.checkCancellation()
-        guard ContinuousClock.now < deadline else {
+        if let deadline, ContinuousClock.now >= deadline {
             throw DocumentWorkerDeadlineExpired()
         }
     }
@@ -103,7 +103,7 @@ final class DocumentOwnedProcess {
         }
     }
     /// Caller supplies a shared absolute phase/liveness deadline, never a per-frame reset.
-    func nextLine(limit: Int, deadline: ContinuousClock.Instant) throws -> Data? {
+    func nextLine(limit: Int, deadline: ContinuousClock.Instant?) throws -> Data? {
         guard (1...NativeWorkerProtocol.pageBytes).contains(limit) else {
             throw NativeWorkerProtocol.invalid()
         }
@@ -174,7 +174,7 @@ final class DocumentOwnedProcess {
         }
     }
     /// Matching terminal/closed frame has already been consumed; any extra stdout is invalid.
-    func finish(deadline: ContinuousClock.Instant, requireSuccessful: Bool = true) throws {
+    func finish(deadline: ContinuousClock.Instant?, requireSuccessful: Bool = true) throws {
         closeInput()
         while true {
             try check(deadline)
@@ -258,6 +258,15 @@ struct DocumentMeaningfulProgress {
     mutating func observe(phase next: String, completed nextCompleted: Int64, total nextTotal: Int64) throws
         -> Bool
     {
+        if next == "inspectText" {
+            guard phase == nil, nextCompleted == 0, nextTotal == 0 else {
+                throw NativeWorkerProtocol.invalid()
+            }
+            // The inspected page may still need model loading. Only a later
+            // render or generation phase can consume a page on watchdog failure.
+            phase = next
+            return true
+        }
         let phases = [
             "modelVerify", "modelLoad", "modelReady", "render", "prepare", "prefill", "generate", "drain",
         ]

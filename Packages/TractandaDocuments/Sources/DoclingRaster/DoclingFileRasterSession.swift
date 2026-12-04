@@ -3,6 +3,7 @@
     import Darwin
     import Foundation
     import ImageIO
+    import PDFKit
 
     /// The provider retains this owner until all Core Graphics references have gone away.
     private final class DescriptorSource: @unchecked Sendable {
@@ -137,6 +138,7 @@
         private let lock = NSLock()
         private var source: DescriptorSource?
         private var contents: Contents?
+        private var selectableDocument: PDFDocument?
         private let mediaType: String
 
         public static func open(
@@ -205,7 +207,7 @@
             guard let source else { throw DoclingRasterError.closedDocument }
             try source.validate()
         }
-        public func render(pageNumber: Int64) throws -> DocumentRasterPage {
+        public func render(pageNumber: Int64, preserveImageSize: Bool = false) throws -> DocumentRasterPage {
             lock.lock()
             defer { lock.unlock() }
             guard let source, let contents else { throw DoclingRasterError.closedDocument }
@@ -220,14 +222,42 @@
                 page = try DoclingRasterizer.rasterizePDFPage(pdfPage, pageNumber: number)
             case .image(let image, let header):
                 page = try DoclingRasterizer.rasterizeImageSource(
-                    image, mediaType: mediaType, pngHeader: header)
+                    image, mediaType: mediaType, pngHeader: header, preserveImageSize: preserveImageSize)
             }
             try source.validate()
             return page
         }
+        public func inspectPDFText(pageNumber: Int64) throws -> PDFEmbeddedTextSelection {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let source, let contents else { throw DoclingRasterError.closedDocument }
+            guard pageNumber > 0, pageNumber <= pageCount, let number = Int(exactly: pageNumber) else {
+                throw DoclingRasterError.pageNumberOutOfRange
+            }
+            guard case .pdf(let document) = contents else { return .unavailable }
+            try source.validate()
+            guard let page = document.page(at: number) else {
+                try source.validate()
+                return .unavailable
+            }
+            let result = macPDFEmbeddedText(page: page) {
+                if selectableDocument == nil {
+                    // Darwin's fdesc filesystem duplicates the already-validated open
+                    // descriptor. PDFKit never reopens the original by its pathname.
+                    selectableDocument = PDFDocument(url: URL(fileURLWithPath: "/dev/fd/\(source.fd)"))
+                }
+                guard let selectableDocument, selectableDocument.pageCount == Int(pageCount) else {
+                    return nil
+                }
+                return selectableDocument.page(at: number - 1)
+            }
+            try source.validate()
+            return result
+        }
         public func close() {
             lock.lock()
             defer { lock.unlock() }
+            selectableDocument = nil
             contents = nil
             source = nil
         }

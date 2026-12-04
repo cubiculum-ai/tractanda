@@ -26,8 +26,11 @@ extension SetupEngine {
                 : release.deletingLastPathComponent().path == expectedParent.path
         else { throw SetupError("Model adoption must use the current owned bundle.") }
         let models = release.appendingPathComponent("models")
+        let documentWeights = receipt.documentExtraction?.modelProfile.map {
+            models.appendingPathComponent($0.artifactIdentifier + "/model.safetensors")
+        }
         if exists(models.appendingPathComponent("granite-embedding-311m-multilingual-r2/model.safetensors"))
-            || exists(models.appendingPathComponent("granite-docling-258m-mlx/model.safetensors"))
+            || documentWeights.map(exists) == true
         {
             return models.path
         }

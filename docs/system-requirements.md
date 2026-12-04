@@ -18,19 +18,11 @@ The application indexes stored text in 384-byte passages with 64-byte overlap. T
 
 The signed installer and tar archive for the historical `0.1.0-poc.13` Apple Silicon release were each about 499 MiB; its installed release directory was about 736 MiB, including roughly 627 MiB of model assets. Those bundled-release measurements do not size packages built from the current slim source, and the old **5 GiB** storage suggestion does not include the current model-provisioning reserve.
 
-Model provisioning preserves **10 GiB of genuine filesystem-available space** plus the bytes it must stage. The checked-in catalog's embedding and Docling artifacts total 1,298,329,978 bytes (about 1.30 GB / 1.21 GiB). If both artifacts are absent from the service-owned model cache, plan for at least that amount in addition to the 10 GiB reserve—roughly 11.21 GiB available before additional headroom. A verified local source or full offline package avoids network retrieval, but its files may still need a separate service-owned cache copy. This is a capacity calculation from pinned asset sizes, not a measured minimum or final installer-size estimate. Canonical records, SQLite indexes, logs, document working data and backups require additional space that depends on the store; back up canonical stores separately.
+Model provisioning preserves **10 GiB of genuine filesystem-available space** in addition to the files it stages. Embedding requires 0.66 GB of assets. Document extraction requires 1.10 GB for the default V2 500M profile, 5.38 GB for V2 2B, or 0.64 GB for 258M. Plan for about 1.76 GB of model storage for a fresh default instance. Previously installed revisions, document working files, canonical stores, indexes, logs and backups need their own space.
 
 Attachment support copies originals into the canonical store. Its runtime payload/export writes retain a 1 GiB reserve of genuine filesystem-available bytes, in addition to the bytes being written. That working-data guard is separate from model provisioning's 10 GiB reserve. Development attachment fixtures retain their own conservative 10 GiB reserve; this is not an additional product disk requirement. That attachment workflow was absent from the historical poc.13 release.
 
-Docling accounts for 640,444,815 bytes (about 610.8 MiB) of the combined pinned model total
-above; this is not an additional amount to add to that total. With model provisioning, those
-assets are shared per host/revision instead of duplicated in every slim software release.
-Its converter/resources and document working data require additional space.
-This is a measured asset-size total, not a final installer size or peak-memory estimate. The
-combined embedding/document runtime has no controlled unified-memory peak measurement;
-the provisional RAM guidance above has not been revalidated for simultaneous conversion.
-Document scratch/preparation and durable job state survive uninstall independently of unused
-release cleanup. See [bundled document installation](install.md#bundled-native-document-extraction).
+In the native single-page controls, the 500M converter peaked at about 2.4 GiB on Apple Silicon and 4.3 GiB on Linux CPU. The 2B merged-table control peaked at about 7.3 GiB and 12.5 GiB respectively. These are transient process measurements; larger pages, other services and model caches affect total memory demand. Use available memory under your normal workload when choosing a profile. [Model configuration](attachment-cli.md#selecting-a-document-model)
 
 ## Linux package CPU requirements
 

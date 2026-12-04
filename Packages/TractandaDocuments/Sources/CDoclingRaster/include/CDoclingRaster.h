@@ -34,6 +34,29 @@ int tdr_open(void *context, tdr_read read, uint64_t length, int media, tdr_sessi
              int64_t *page_count);
 int tdr_render(tdr_session *, int64_t page_number, unsigned char *rgb, size_t bytes,
                tdr_geometry *geometry);
+/* First-party bridge to native-size PNG/JPEG in the pinned codec DSO. The
+ * caller frees a successful RGB result with free(). */
+int tdr_render_image_native(void *context, tdr_read read, uint64_t length, int media,
+                            unsigned char **rgb, int *width, int *height);
+enum tdr_text_class {
+    TDR_TEXT_UNAVAILABLE = 0,
+    TDR_TEXT_EMPTY,
+    TDR_TEXT_INVISIBLE,
+    TDR_TEXT_UNMAPPABLE,
+    TDR_TEXT_MIXED,
+    TDR_TEXT_CANDIDATE,
+    TDR_TEXT_IMAGE_ONLY
+};
+typedef struct {
+    uint32_t scalar;
+    float left, bottom, right, top;
+} tdr_text_character;
+/* Additive PDF text ABI. The module bridge reports unavailable with older
+ * qualified raster libraries. Character output is bounded by caller capacity. */
+int tdr_read_text(tdr_session *, int64_t page_number, tdr_text_character *, size_t capacity,
+                  size_t *characters, tdr_geometry *);
+int tdr_read_text_if_available(tdr_session *, int64_t page_number, tdr_text_character *,
+                               size_t capacity, size_t *characters, tdr_geometry *);
 void tdr_close(tdr_session *);
 const char *tdr_backend_version(void);
 #ifdef __cplusplus

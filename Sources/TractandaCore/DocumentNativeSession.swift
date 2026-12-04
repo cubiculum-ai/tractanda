@@ -21,6 +21,8 @@ final class DocumentNativeSession {
     private let pool: DocumentWorkerPool?
     private var leaseReturned = false
     private let budgets: DocumentWorkerBudgets
+    private let embeddedTextOnly: Bool
+    private let searchableBlocks: Bool
     private let contextualPage: Bool
     private let bindingBytes: Int
     private var requestID: Int64 = 0
@@ -42,9 +44,18 @@ final class DocumentNativeSession {
         budgets: DocumentWorkerBudgets, cancellation: DocumentConversionCancellation,
         expectedPageCount: Int64? = nil,
         runtimeVerifier: DocumentRuntimeVerifier = DocumentNativeSession.verifyRuntime,
-        pool: DocumentWorkerPool? = nil, contextualPage: Bool = false
+        pool: DocumentWorkerPool? = nil, contextualPage: Bool = false, searchableBlocks: Bool = false
     ) throws {
+        guard intent.identity == configuration.producerIdentity else {
+            throw TractandaError(
+                "documentConfigurationChanged", "The model profile differs from this job’s producer.")
+        }
         self.contextualPage = contextualPage
+        // Check the installed model inventory once per session. A scan that needs
+        // newly available weights resumes from its durable page checkpoint.
+        self.embeddedTextOnly =
+            searchableBlocks && intent.source.mediaType == "application/pdf" && !configuration.modelIsReady
+        self.searchableBlocks = searchableBlocks
         try original.check()
         try cancellation.check()
         guard try DocumentProcess.executableSHA256(configuration.executablePath) == expectedExecutableSHA256
@@ -76,7 +87,7 @@ final class DocumentNativeSession {
             } else {
                 child = try DocumentOwnedProcess(
                     executable: configuration.executablePath,
-                    arguments: [
+                    arguments: configuration.workerPrefix + [
                         "worker-v1", configuration.modelDirectory, original.path, intent.source.mediaType,
                         bindingPath,
                     ], cancellation: cancellation, graceSeconds: budgets.terminationGrace)
@@ -148,7 +159,9 @@ final class DocumentNativeSession {
         return NativeWorkerRequest(
             protocolName: NativeWorkerProtocol.name, jobID: binding.jobID,
             sessionID: binding.sessionID, requestID: requestID, method: method, pageNumber: pageNumber,
-            contextualPage: method == "convertPage" && contextualPage ? true : nil)
+            contextualPage: method == "convertPage" && contextualPage ? true : nil,
+            searchableBlocks: method == "convertPage" && searchableBlocks ? true : nil,
+            embeddedTextOnly: method == "convertPage" && embeddedTextOnly ? true : nil)
     }
     private func send(_ request: NativeWorkerRequest, deadline: ContinuousClock.Instant) throws {
         let encoder = JSONEncoder()
@@ -195,16 +208,22 @@ final class DocumentNativeSession {
                 case "page":
                     let status = object["status"] as! String
                     let outcome: DocumentStoredPage
-                    if status == "converted" {
-                        let generated = try JSONDecoder().decode(
-                            DocumentGeneratedPage.self,
-                            from: JSONSerialization.data(withJSONObject: object["page"] as Any))
-                        let parsed = try DoclingDocTagsParser.parse(Data(generated.rawDocTags.utf8))
-                        let page = try AttachmentDocumentPage(
-                            pageNumber: generated.pageNumber, geometry: generated.geometry,
-                            rasterSHA256: generated.rasterSHA256, parsed: parsed,
-                            generatedTokens: generated.generatedTokens,
-                            stopReason: generated.stopReason, regionBreaks: generated.regionBreaks)
+                    if status == "converted" || status == "partial" {
+                        guard let evidence = object["page"] as? [String: Any] else {
+                            throw NativeWorkerProtocol.invalid()
+                        }
+                        let page: AttachmentDocumentPage
+                        if binding.identity.parser == DocumentConverterIdentity.docLangParser,
+                            evidence["pdfTextBlocks"] == nil
+                        {
+                            page = try NativeWorkerProtocol.decodeDocLangPage(
+                                evidence, identity: binding.identity, status: status, pageNumber: number)
+                        } else {
+                            let generated = try JSONDecoder().decode(
+                                DocumentGeneratedPage.self,
+                                from: JSONSerialization.data(withJSONObject: evidence))
+                            page = try generated.materialize()
+                        }
                         guard
                             page.geometry.sourceUnit
                                 == (binding.source.mediaType == "application/pdf" ? "pdfPoint" : "pixel")

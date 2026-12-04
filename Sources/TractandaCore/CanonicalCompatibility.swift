@@ -42,8 +42,15 @@ enum AtomicAuthorityCompatibility {
 public struct CanonicalFormatSupport: Codable, Equatable, Sendable {
     public static let profileName = "tractanda.canonical-formats.v1"
     package static let extendedDocTags = ServerFeature.documentCodeBlocks.rawValue
+    package static let docLang = ServerFeature.documentDocLang.rawValue
+    package static let docLangReaderFence = "tractanda.personal-doclang-fence.v1"
+    package static let searchableBlocks = ServerFeature.documentSearchableBlocks.rawValue
+    package static let searchableBlocksReaderFence = "tractanda.personal-searchable-blocks-fence.v1"
     package static let contextualPages = ServerFeature.documentContextualPages.rawValue
     package static let contextualPagesReaderFence = "tractanda.personal-feature-contextual-pages-fence.v1"
+    package static var readerFirstPageFeatures: [(id: String, fence: String)] {
+        PersonalFeatureState.readerFirstPageFeatures.map { ($0.id, $0.readerFence) }
+    }
     private static let personalFeatureReaders = PersonalFeatureState.registry.flatMap {
         [$0.id, $0.readerFence]
     }

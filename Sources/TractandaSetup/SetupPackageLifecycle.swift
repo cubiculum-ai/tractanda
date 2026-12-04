@@ -612,12 +612,11 @@ extension SetupEngine {
         guard
             !embeddingChanges
                 || (incoming.embedding == manifest.embedding
-                    && incoming.permitsBundledEmbeddingUpgrade(from: receipt.embedding)),
-            try receipt.documentExtraction?.identity.storedSemanticProfile()
-                == manifest.documentExtraction?.identity.storedSemanticProfile()
+                    && incoming.permitsBundledEmbeddingUpgrade(from: receipt.embedding))
         else {
             throw SetupError("A package cannot silently change or remove the configured bundled components.")
         }
+        let document = try manifest.selectedDocument(nil, preserving: receipt)
         try verifyRegistration(receipt)
         try verifyPeerConfigurationForLoad(receipt)
         if embeddingChanges {
@@ -625,7 +624,7 @@ extension SetupEngine {
         }
         // Configure already verified the actual incoming bundle and exact payload.
         // Keep the instance stopped, but pin future starts to that current full recipe.
-        receipt.documentExtraction = manifest.documentExtraction
+        receipt.documentExtraction = document
         receipt.embedding = manifest.embedding
         receipt.release = packagePayload.path
         receipt.manifestSHA256 = incoming.manifestSHA256

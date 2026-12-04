@@ -10,8 +10,6 @@ enum RuntimeBuildIdentity {
     static let qualified = false
 }
 
-func selectedDocumentIdentity() -> DocumentConverterIdentity {
-    DocumentConverterIdentity(
-        runtimeRevision: RuntimeBuildIdentity.runtimeCodeSHA256,
-        converter: DocumentConverterIdentity.currentConverterName)
+func selectedDocumentIdentity(_ profile: DocumentModelProfile = .granite258M) -> DocumentConverterIdentity {
+    DocumentConverterIdentity(profile: profile, runtimeRevision: RuntimeBuildIdentity.runtimeCodeSHA256)
 }

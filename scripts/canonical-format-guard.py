@@ -12,6 +12,10 @@ MARKER_PROFILE = 'tractanda.canonical-reader.v1'
 MARKER_NAME = 'canonical-reader.json'
 DOCTAGS = 'tractanda.document-doctags-code.v1'
 FEATURE_FENCE = 'tractanda.personal-feature-fence.v1'
+DOCLANG = 'tractanda.document-doclang.v1'
+DOCLANG_FENCE = 'tractanda.personal-doclang-fence.v1'
+SEARCHABLE_BLOCKS = 'tractanda.document-searchable-blocks.v1'
+SEARCHABLE_FENCE = 'tractanda.personal-searchable-blocks-fence.v1'
 CONTEXTUAL_PAGES = 'tractanda.document-contextual-pages.v1'
 CONTEXTUAL_FENCE = 'tractanda.personal-feature-contextual-pages-fence.v1'
 FROZEN_DOCTAGS_RELEASE = '0.1.0-poc.22'
@@ -104,11 +108,14 @@ def initial_package_support(support, version):
     """Keep full reader support in the v1 transport and project its initial writer."""
     readers = support.get('capabilities', [])
     writers = support.get('writeCapabilities', [])
-    contextual = CONTEXTUAL_PAGES in readers
-    if (contextual != (CONTEXTUAL_FENCE in readers) or contextual != (CONTEXTUAL_PAGES in writers)
-            or CONTEXTUAL_FENCE in writers or (contextual and version == FROZEN_DOCTAGS_RELEASE)):
-        raise ValueError('Invalid contextual page reader-first package profile.')
-    gated = {CONTEXTUAL_PAGES} if contextual else set()
+    gated = set()
+    for feature, fence in ((CONTEXTUAL_PAGES, CONTEXTUAL_FENCE), (SEARCHABLE_BLOCKS, SEARCHABLE_FENCE), (DOCLANG, DOCLANG_FENCE)):
+        readable = feature in readers
+        if (readable != (fence in readers) or readable != (feature in writers)
+                or fence in writers or (readable and version == FROZEN_DOCTAGS_RELEASE)):
+            raise ValueError('Invalid document page reader-first package profile.')
+        if readable:
+            gated.add(feature)
     if FEATURE_FENCE in readers:
         if version == FROZEN_DOCTAGS_RELEASE or DOCTAGS not in writers or FEATURE_FENCE in writers:
             raise ValueError('Invalid reader-first package profile or frozen .22 version.')

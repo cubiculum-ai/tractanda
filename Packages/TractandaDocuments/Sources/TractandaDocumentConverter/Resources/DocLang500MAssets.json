@@ -1,0 +1,40 @@
+{
+  "revision": "e3039ddaed7428f7ce76cc17b6f55c116fd273fe",
+  "files": [
+    {
+      "file": "chat_template.jinja",
+      "bytes": 588,
+      "sha256": "a4b0bf4348b014acca131da664d05b61e39d5dc8af980f1913846a57ccc6d289"
+    },
+    {
+      "file": "config.json",
+      "bytes": 2242,
+      "sha256": "7d28f137c5bdff9d2677b9f42115d2bd666afed9b8a33f934ba682722acadc59"
+    },
+    {
+      "file": "generation_config.json",
+      "bytes": 122,
+      "sha256": "a9841f04a9bdc454da2b014adabe9af0e2a8fa7b6a2672db28b61748628badc0"
+    },
+    {
+      "file": "model.safetensors",
+      "bytes": 1087121744,
+      "sha256": "26ec996ed1a8790482751d935280d6c5e9cb19644032558a9abd213059d2e62f"
+    },
+    {
+      "file": "processor_config.json",
+      "bytes": 758,
+      "sha256": "cf36736a8c0cdc9cb2e357f293747d8d777e7b96b01c952e5eb569834ef259cd"
+    },
+    {
+      "file": "tokenizer.json",
+      "bytes": 13385514,
+      "sha256": "15021f1dcf6a15acdd41da0894165be39af26e75ca96b0bcd9db9a444fa62461"
+    },
+    {
+      "file": "tokenizer_config.json",
+      "bytes": 118544,
+      "sha256": "a8a0bf02f3fdfde227f0365b65c9a6cd32f69fb69eec0903504267e1d943cca5"
+    }
+  ]
+}

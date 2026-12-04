@@ -95,7 +95,22 @@ class UpgradeTests(unittest.TestCase):
                 self.assertEqual(sum(c[0] == '/usr/sbin/installer' or 'upgrade' in c for c in calls), 1)
                 self.assertFalse(any('launchctl' in c[0] or '--canonical-reader-admit' in c for c in calls))
                 self.assertEqual(result['status'], 'passed'); self.assertNotIn('backupProof', result)
+                self.assertIsNone(result['documentIdentity'])
                 self.assertEqual(before, {str(p): p.read_bytes() for p in store.glob('*/*')})
+
+    def test_upgrade_verifies_the_preserved_profile_against_the_incoming_payload(self):
+        previous = {'identity': {'model': 'legacy', 'modelRevision': 'revision'}, 'converterPath': 'bin/documents'}
+        bundled = dict(previous, converterPath='libexec/documents')
+        alternate = dict(bundled, identity={'model': 'other', 'modelRevision': 'other-revision'})
+        manifest = {'documentExtraction': bundled, 'documentProfiles': {'v2-500m': alternate}}
+        activation.verify_preserved_document_profile(previous, bundled, manifest)
+        activation.verify_preserved_document_profile(None, None, manifest)
+        with self.assertRaisesRegex(RuntimeError, 'changed the configured document profile'):
+            activation.verify_preserved_document_profile(previous, alternate, manifest)
+        with self.assertRaisesRegex(RuntimeError, 'changed the configured document profile'):
+            activation.verify_preserved_document_profile(None, bundled, manifest)
+        with self.assertRaisesRegex(RuntimeError, 'differs from the signed payload'):
+            activation.verify_preserved_document_profile(previous, previous, manifest)
 
     def test_incompatible_candidate_stops_before_installer(self):
         fixture = self.candidate(); store = Path(fixture[2]['store'])

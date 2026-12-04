@@ -268,7 +268,7 @@ def main():
     image = prefix / 'lib/libtractanda_docling_images.so.1'
     pdf = prefix / 'lib/libtractanda_docling_pdf.so.1'
     image_exports = ['tdr_png', 'tdr_jpeg']
-    pdf_exports = ['tdr_open', 'tdr_render', 'tdr_close', 'tdr_backend_version']
+    pdf_exports = ['tdr_open', 'tdr_render', 'tdr_close', 'tdr_backend_version', 'tdr_read_text']
     link = [*flags, '-rtlib=compiler-rt', '--unwindlib=libgcc', '-shared', '-fuse-ld=lld', '-Wl,-z,defs', '-Wl,--gc-sections', '-Wl,-z,relro,-z,now', '-Wl,--exclude-libs,ALL', '-Wl,--enable-new-dtags', '-Wl,-rpath,$ORIGIN']
     run([clang, *link, '-Wl,-Map=' + str(work / 'images.link.map') + ',--cref', '-Wl,-soname,' + image.name, '-Wl,--version-script=' + str(adapter / 'images.exports'),
          *[objects[n] for n in ['metadata', 'color', 'png', 'jpeg']],
@@ -288,7 +288,9 @@ def main():
     for domain, requirements in [
         ('images', {'png_create_read_struct': 'libpng16.a', 'jpeg_CreateDecompress': 'libjpeg.a',
                     'cmsCreateContext': 'liblcms2.a', 'inflate': 'libz.a'}),
-        ('pdf', {'FPDF_RenderPageBitmapWithMatrix': 'libpdfium.a'}),
+        ('pdf', {'FPDF_RenderPageBitmapWithMatrix': 'libpdfium.a',
+                 'FPDFText_LoadPage': 'libpdfium.a', 'FPDFText_HasUnicodeMapError': 'libpdfium.a',
+                 'FPDFTextObj_GetTextRenderMode': 'libpdfium.a'}),
     ]:
         link_map = work / (domain + '.link.map')
         text = link_map.read_text()

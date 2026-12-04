@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import stat
 import subprocess
@@ -67,7 +68,7 @@ def compiled_artifact(bin_path_output, work, product, arch):
 
 
 
-def build_arguments(swift, common, arch, product, build_os=B.DEBIAN_BUILD_OS):
+def build_arguments(swift, common, arch, product, build_os=B.DEBIAN_BUILD_OS, *, doclang_v2_private=False):
     """Pinned native backend preserves release WMO and honors the CPU budget.
 
     Swift6.4.1's default Swift Build backend appends its host-visible thread
@@ -78,16 +79,51 @@ def build_arguments(swift, common, arch, product, build_os=B.DEBIAN_BUILD_OS):
     isa = '-march=' + B.ARCH[arch][2]
     B.global_isa_flags([isa, '-target-cpu', 'generic'], arch)
     baseline = ['-Xswiftc', B.KALI_SWIFT_DEFINE] if build_os == B.PRIMARY_BUILD_OS else []
+    candidate = ['-Xswiftc', '-DTRACTANDA_DOCLING_V2_LINUX_CANDIDATE'] if doclang_v2_private else []
     return [swift, 'build', *common, '--build-system', 'native',
             '--force-resolved-versions', '--skip-update', '--disable-dependency-cache',
             '--disable-build-manifest-caching', '--manifest-cache', 'local',
             '--disable-index-store', '-c', 'release', '-debug-info-format', 'none', '-j', '1',
             '-Xcc', isa, '-Xcxx', isa, '-Xswiftc', '-target-cpu', '-Xswiftc', 'generic',
-            '-Xswiftc', '-num-threads', '-Xswiftc', '4', *baseline, '--product', product]
+            '-Xswiftc', '-num-threads', '-Xswiftc', '4', *baseline, *candidate, '--product', product]
 
 
 def stop(signum, frame):
     raise InterruptedError('Signal ' + str(signum))
+
+
+def retain_compiler_cache(work, retained, role, arch, baseline, toolchain, flags, maximum):
+    """Keep the SwiftPM cache at its original path and preserve the reviewed prior build."""
+    retained = retained.absolute()
+    if (retained.parent != work.parent or retained.exists() or retained.is_symlink()
+            or work.is_symlink() or not work.is_dir()):
+        raise ValueError('Cache reuse requires an owned completed build and a fresh sibling receipt directory.')
+    build_storage(work, maximum)
+    receipt = B.read_json(work / 'result.json', 16 * 1024**2)
+    previous_source = work / 'source-inputs.json'
+    source_sha = B.digest(previous_source)
+    if (receipt.get('status') != 'NATIVE_HELPER_COMPILED_NOT_RUNTIME_ADMITTED_NOT_MODEL_EXECUTED'
+            or receipt.get('sourceInputsSHA256') != source_sha
+            or (receipt['component'], receipt['arch'], receipt['baseline'], receipt['toolchain'], receipt['buildFlags'])
+            != (role, arch, baseline, toolchain, flags)
+            or receipt['runtimeSource']['mode'] != 'public'):
+        raise ValueError('The prior public compiler receipt does not match the selected native build.')
+    artifact = Path(receipt['artifact']['path'])
+    if (artifact != compiled_artifact(str(artifact.parent), work, ROLES[role][1], arch)
+            or artifact.stat().st_size != receipt['artifact']['size']
+            or B.digest(artifact) != receipt['artifact']['sha256']):
+        raise ValueError('The prior compiled artifact differs from its receipt.')
+    resources = receipt['artifact']['resources']
+    resource_roots = sorted({row['path'].split('/')[0] for row in resources})
+    if P.rows(artifact.parent, roots=resource_roots) != resources:
+        raise ValueError('The prior compiler resources differ from their receipt.')
+    rows = [P.rows(artifact.parent, roots=[artifact.name])[0], *resources]
+    P.merge_files(artifact.parent, work / 'retained-compiler-output', rows, maximum)
+    work.rename(retained)
+    work.mkdir(mode=0o700)
+    for folder in ('cache', 'config', 'modules', 'scratch', 'security'):
+        (retained / folder).rename(work / folder)
+    return source_sha
 
 
 def main():
@@ -106,21 +142,43 @@ def main():
     parser.add_argument('--runtime-source', choices=('local', 'public', 'upstream'), default='local')
     parser.add_argument('--runtime-snapshot', type=Path,
                         help='Exact recursive archive made under the canonical shared lock (local mode).')
+    parser.add_argument('--retain-compiler-cache', type=Path,
+                        help='Reuse the completed public DocLang cache at --work and preserve its receipts in this fresh sibling directory.')
     parser.add_argument('--max-work-bytes', type=int, required=True)
+    documents = parser.add_mutually_exclusive_group()
+    documents.add_argument('--doclang-v2-private', action='store_true',
+                           help='Compile isolated Docling V2 qualification helper, never a package component.')
+    documents.add_argument('--doclang-v2-qualified', action='store_true',
+                           help='Compile Docling V2 without the private qualification build flag.')
     args = parser.parse_args()
+    doclang_v2 = args.doclang_v2_private or args.doclang_v2_qualified
+    if doclang_v2 and (args.component, args.build_os) != ('documents', B.PRIMARY_BUILD_OS):
+        raise ValueError('Docling V2 requires the Kali documents build.')
+    if args.doclang_v2_private and args.runtime_source != 'local':
+        raise ValueError('Private Docling V2 qualification requires the selected local snapshot.')
+    if args.doclang_v2_qualified and args.runtime_source != 'public':
+        raise ValueError('The release Docling V2 build requires the resolved public runtime.')
     baseline = B.native_baseline(args.arch, args.build_os)
     swift, tools = P.toolchain(args.swift)
     if tools != B.read_json(args.expected_toolchain) or not P.SWIFT_6_4.match(tools['version']):
         raise ValueError('Concrete Swift toolchain differs from the frozen build input.')
     work = args.work.absolute()
-    if work.exists() or work.is_symlink() or work.is_relative_to(ROOT) or args.max_work_bytes > 8 * 1024**3:
-        raise ValueError('Use a fresh isolated work root and the admitted at-most8GiB cap.')
+    if work.is_symlink() or work.is_relative_to(ROOT) or args.max_work_bytes > 8 * 1024**3:
+        raise ValueError('Use an isolated work root and the admitted at-most8GiB cap.')
+    if args.retain_compiler_cache is not None and not args.doclang_v2_qualified:
+        raise ValueError('Cache reuse is available only for the public DocLang release helper.')
     original = P.rows(ROOT, roots=SOURCE_ROOTS, skip=P.SKIP)
     B.capacity(work.parent, 512 * 1024**2, args.max_work_bytes)
-    work.mkdir(mode=0o700)
+    build_flags = build_arguments('swift', [], args.arch, ROLES[args.component][1], args.build_os,
+                                  doclang_v2_private=args.doclang_v2_private)
+    retained_source = None
+    if args.retain_compiler_cache is None:
+        work.mkdir(mode=0o700)
+    else:
+        retained_source = retain_compiler_cache(work, args.retain_compiler_cache, args.component, args.arch,
+                                                baseline, tools, build_flags, args.max_work_bytes)
     for name in ('source', 'home', 'tmp', 'modules', 'cache', 'config', 'security'):
-        (work / name).mkdir(mode=0o700)
-    build_flags = build_arguments('swift', [], args.arch, ROLES[args.component][1], args.build_os)
+        (work / name).mkdir(mode=0o700, exist_ok=True)
     P.merge_files(ROOT, work / 'source', original, args.max_work_bytes)
     P.write_json(work / 'source-inputs.json', {'status': 'COMPILE_ONLY_UNADMITTED', 'files': original,
                  'component': args.component, 'arch': args.arch, 'toolchain': tools, 'baseline': baseline,
@@ -139,7 +197,6 @@ def main():
             raise ValueError('Local Linux build requires snapshot-vmlx-source.py recursive capture.')
         snapshot_source = V.load_snapshot(args.runtime_snapshot)
         snapshot_copy = work / 'scratch/runtime-snapshot'
-        import shutil
         shutil.copytree(args.runtime_snapshot, snapshot_copy, symlinks=True)
         if V.load_snapshot(snapshot_copy) != snapshot_source:
             raise ValueError('Recursive runtime snapshot changed during transfer.')
@@ -175,6 +232,8 @@ def main():
     runtime_checkout = work / 'scratch/checkouts/vmlx-swift'
     runtime_source = (snapshot_source['runtimeSource'] if snapshot_source else
                       V.capture(runtime_checkout, args.runtime_source, package / 'Package.resolved'))
+    if args.doclang_v2_qualified:
+        B.MAC.runtime_source_payload(runtime_source, 'documents', 'linux', B.ARCH[args.arch][0])
     selected_checkout = snapshot_copy / 'vmlx-swift' if snapshot_source else runtime_checkout
     graph = json.loads(compile_child([swift, 'package', *common, 'show-dependencies', '--format', 'json'],
                        work, environment, args.max_work_bytes, timeout=args.build_timeout_seconds, capture=True))
@@ -190,9 +249,15 @@ def main():
                          'lock': B.read_json(package / 'Package.resolved')}
     source_inputs.update(runtimeSource=runtime_source, executionSource=execution_source,
                          consumerResolved=consumer_resolved)
+    if retained_source is not None:
+        source_inputs['priorCompilerSourceInputsSHA256'] = retained_source
     P.write_json(work / 'source-inputs.json', source_inputs)
     environment['VMLX_LINUX_PROFILE'] = '1'
-    command = build_arguments(swift, common, args.arch, product, args.build_os)
+    V.configure_document_features(environment, args.component, selected_checkout)
+    if doclang_v2 and environment.get('TRACTANDA_DOCLING_V2') != '1':
+        raise ValueError('The selected source does not contain the pinned Docling V2 runtime.')
+    command = build_arguments(swift, common, args.arch, product, args.build_os,
+                              doclang_v2_private=args.doclang_v2_private)
     compile_child(command, work, environment, args.max_work_bytes, timeout=args.build_timeout_seconds)
     bin_path = compile_child([*command, '--show-bin-path'], work, environment,
                              args.max_work_bytes, timeout=args.build_timeout_seconds, capture=True)
@@ -212,12 +277,19 @@ def main():
                 V.capture(runtime_checkout, args.runtime_source, package / 'Package.resolved'))
     if observed != runtime_source:
         raise ValueError('Selected runtime changed during compilation.')
+    artifact_receipt = {'path': str(artifact), 'sha256': B.digest(artifact), 'size': artifact.stat().st_size}
+    if doclang_v2:
+        bundles = sorted(path.name for path in artifact.parent.glob('*.resources'))
+        if not bundles or any((artifact.parent / path).is_symlink() or not (artifact.parent / path).is_dir()
+                              for path in bundles):
+            raise ValueError('Private DocLang compiler resource output is missing or symbolic.')
+        artifact_receipt['resources'] = P.rows(artifact.parent, roots=bundles)
     P.write_json(work / 'result.json', {'status': 'NATIVE_HELPER_COMPILED_NOT_RUNTIME_ADMITTED_NOT_MODEL_EXECUTED',
                  'component': args.component, 'arch': args.arch, 'toolchain': tools, 'baseline': baseline,
                  'sourceInputsSHA256': B.digest(work / 'source-inputs.json'), 'buildFlags': build_flags,
                  'executionSource': execution_source, 'consumerResolved': consumer_resolved,
                  'selectedDependencyGraph': selected_graph,
-                 'artifact': {'path': str(artifact), 'sha256': B.digest(artifact), 'size': artifact.stat().st_size},
+                 'artifact': artifact_receipt,
                  'runtimeSource': runtime_source, 'registryUpdated': False, 'documentIdentityAdmitted': False})
     print(json.dumps({'component': args.component, 'result': str(work / 'result.json'), 'runtimeAdmitted': False}))
 

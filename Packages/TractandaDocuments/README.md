@@ -27,7 +27,8 @@ checks remain required, along with behavior qualification.
 Historical poc.20 and earlier descriptors retain their
 `tractanda.docling-native.v2-idefics3-gelu-f32` identity and exact patch provenance.
 Their binaries must not be relabelled as shared-runtime builds. The selected shared
-runtime supplies SafeGELU directly; the earlier private patch is not applied.
+runtime supplies SafeGELU directly. The historical patches, manifests and notices are
+available at Git commit `19314cd869c8d6a37af089221a83eabcd08516b1`.
 
 No build here installs, restarts or modifies the deployed application. Model
 configuration remains unchanged until an explicitly authorized deployment.

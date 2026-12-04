@@ -1,10 +1,32 @@
 # Offline Linux ML component export
 
-`python3 scripts/export-linux-ml-component.py --arch amd64 --component documents --manifest debian/components/amd64/documents.json --component-root <verified-artifact-root> --output <fresh-export-root>` exports an already built and behavior-verified component. Use the corresponding architecture/component for embeddings. It does not compile, relocate, execute, download, copy models, install or update the approval registry.
+The tracked `debian/components/<arch>/{documents,embeddings}.json` files
+and their Debian 13 registry entries preserve the exact historical supplier
+inventories. They lack the selected runtime compiler receipt required by the
+current component validator. Commit `95a94c9` retains all four exact manifests,
+their registry commitments and both byte-bound export and assembly recipes.
+Use that source revision and its corresponding supplier inputs for a historical
+export. The historical exporter projected six tracked notice, model and patch
+files for Docling.
+The current exporter rejects those old manifests before creating an output.
+Kali preparation still checks the exact historical supplier manifest, descriptor
+and provenance commitments when reusing the independently built raster libraries.
 
-This exporter and the existing Docling binding and assembly recipes are for the approved Debian 13 components. They use the Debian 13 registry entries and retain their original recipe bytes and ABI checks. Export requires the approved normalized wrapper digest, verifies the entire input inventory, copies unchanged artifact bytes and modes, adds the six tracked outer Docling files, and reruns the component validator. An interrupted export remains an unapproved partial directory. Each output has an 8 GiB allocation cap and preserves a 10 GiB free reserve.
+A receipt-bound export requires a reviewed normalized wrapper and a complete
+input tree, including upstream notices. The exporter checks every path, byte hash,
+size and mode, copies the exact tree, and runs the component validator. Its
+default build baseline is Kali rolling. Use `--build-os debian13` for a separately
+approved, receipt-bound Debian 13 wrapper. Both the registry lookup and final
+validation use the selected baseline. New wrappers reject paths belonging to the
+retired vMLX patch set. An interrupted export leaves a partial output directory.
+Each output has an 8 GiB allocation cap and preserves a 10 GiB free reserve.
 
-The wrapper's `recipe` commits this projection recipe. `sourceInputsSHA256` and the component's existing provenance retain the actual compiler/source/patch/ABI/model commitments that built its bytes. A later tracked build-script timeout fix does not retroactively become the recipe of an older artifact. New builds still need exact new artifact and behavior approval; this exporter provides no broad admission.
+```sh
+python3 -B scripts/export-linux-ml-component.py \
+  --arch arm64 --component documents \
+  --manifest /inputs/approved/component.json --component-root /inputs/approved/artifacts \
+  --output /work/exported-documents
+```
 
 The finite current identities correspond to the verified AMD64/ARM64 descriptor bytes. Historical readability follows supported stored schemas and parser/preprocessing semantics rather than a finite build-fingerprint list; it never selects a historical runtime for execution. Setup accepts only the current finite identity for the declared platform/architecture and the exact native closure inventory entry; converter/Core checks still verify private file bytes at runtime. OS provider hashes remain build/test evidence, not deployed OS security-update pins.
 

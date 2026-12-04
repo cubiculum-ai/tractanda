@@ -14,6 +14,7 @@ from unittest import mock
 spec = importlib.util.spec_from_file_location('producer', Path(__file__).with_name('produce-linux-payload.py'))
 P = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(P)
+V = P.selected_runtime_module()
 
 
 class ProducerTests(unittest.TestCase):
@@ -21,6 +22,14 @@ class ProducerTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix='tractanda-producer-unit-')
         self.root = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
+        self.runtime_source = dict(schema=V.SCHEMA, mode='local', repository='local-shared',
+                                   path='/canonical/shared/vmlx-swift', stacks=[],
+                                   revision='a' * 40, tree='b' * 40, runtimeCodeSHA256='9' * 64,
+                                   submodules=[{'path': 'Source/Cmlx/mlx', 'revision': 'c' * 40}],
+                                   behaviorSources=[{'path': name, 'sha256': 'd' * 64} for name in
+                                                    ('Libraries/MLXVLM/Models/Idefics3.swift',
+                                                     'Libraries/MLXLMCommon/SwitchLayers.swift')])
+        self.runtime_source['receiptSHA256'] = P.sha(V.canonical(self.runtime_source))
 
     def put(self, path, data=b'tiny', mode=0o644):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -30,23 +39,26 @@ class ProducerTests(unittest.TestCase):
 
     def fixture(self):
         recipe = self.put(self.root / 'scripts/component.py')
-        for name in P.EXECUTION_RECIPES:
+        for name in (*P.EXECUTION_RECIPES, 'scripts/vmlx-source.py', 'scripts/build-vmlx-helper.py',
+                     'scripts/snapshot-vmlx-source.py'):
             self.put(self.root / name)
-        self.put(self.root / 'Packages/TractandaDocuments/RuntimePatches/manifest.json')
         package = self.root / 'Packages/TractandaEmbeddings'
         self.put(package / 'Package.swift', b'let dependencies = [.package(path: "ListenerRuntime")]')
         self.put(package / 'Package.resolved', b'{"pins": []}')
         self.put(package / 'Sources/Helper/HTTPServer.swift', b'listener with reuse address')
+        self.put(package / 'Sources/TractandaEmbeddingsHost/RuntimeBuildIdentity.swift',
+                 V.template_bytes(package))
         self.put(package / 'ListenerRuntime/Package.swift', b'let dependencies = []')
         self.put(package / 'ListenerRuntime/Package.resolved', b'{"pins": []}')
         self.put(package / 'ListenerRuntime/Sources/Listener/LoopbackListener.swift', b'listener implementation')
         tree = self.root / 'artifacts'
         self.put(tree / 'bin/tractanda-embeddings', b'fixture-executable', 0o755)
         self.put(tree / 'licenses/runtime/LICENSE')
-        value = dict(profile='tractanda.linux-component-artifacts.v2', component='embeddings', arch='amd64',
+        value = dict(profile='tractanda.linux-component-artifacts.v3', component='embeddings', arch='amd64',
                      baseline={'buildOS': 'debian13', 'minimumCPU': 'x86-64', 'swiftABI': '6.4'},
-                     modelRevision=P.MODELS['embeddings'], runtimeRevision=P.RUNTIME,
-                     sourceInputsSHA256='1' * 64, executionSource=P.execution_source(self.root, 'embeddings'),
+                     modelRevision=P.MODELS['embeddings'], runtimeRevision=self.runtime_source['revision'],
+                     runtimeSource=self.runtime_source,
+                     sourceInputsSHA256='1' * 64, executionSource=P.execution_source(self.root, 'embeddings', runtime_source=self.runtime_source),
                      recipe={'path': 'scripts/component.py', 'sha256': P.B.digest(recipe)},
                      patches=[], toolchain={'version': 'Swift version 6.4.1', 'swiftSHA256': '2' * 64,
                      'swiftFrontendSHA256': '3' * 64, 'clangSHA256': '4' * 64}, files=P.rows(tree),
@@ -56,8 +68,27 @@ class ProducerTests(unittest.TestCase):
         return manifest, tree, value
 
     def admit(self, path, tree, value):
-        with mock.patch.object(P, 'ROOT', self.root):
+        with (mock.patch.object(P, 'ROOT', self.root),
+              mock.patch.object(P, 'selected_runtime_module', return_value=V),
+              mock.patch.object(P.B.MAC, 'runtime_source_payload')):
             return P.component(path, tree, 'embeddings', 'amd64', P.sha(P.B.canonical(value)))
+
+    def test_exact_tokenizer_resource_admits_read_only_regular_file(self):
+        manifest, tree, value = self.fixture()
+        resource = self.put(tree / P.COMPONENT_TOKENIZER_RESOURCES[0], b'{}', 0o444)
+        value['files'] = P.rows(tree)
+        manifest.write_bytes(P.B.canonical(value))
+        self.assertEqual(self.admit(manifest, tree, value), value)
+        row = next(item for item in value['files'] if item['path'] == P.COMPONENT_TOKENIZER_RESOURCES[0])
+        for mode in (0o664, 0o646, 0o755, 0o555):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'closed payload entry shape'):
+                P.file_entry(dict(row, mode=mode))
+        with self.assertRaisesRegex(ValueError, 'closed payload entry shape'):
+            P.file_entry(dict(row, path='bin/other.resources/tokenizer.json'))
+        resource.unlink()
+        resource.symlink_to(tree / 'licenses/runtime/LICENSE')
+        with self.assertRaisesRegex(ValueError, 'links/special files'):
+            self.admit(manifest, tree, value)
 
     def test_legacy_opaque_source_hash_cannot_admit_old_helper(self):
         path, tree, value = self.fixture()
@@ -67,8 +98,33 @@ class ProducerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'execution source binding is missing'):
             self.admit(path, tree, value)
 
+    def test_historical_execution_binding_requires_a_new_selected_runtime_receipt(self):
+        path, tree, value = self.fixture()
+        del value['runtimeSource']
+        value['profile'] = 'tractanda.linux-component-artifacts.v2'
+        path.write_bytes(P.B.canonical(value))
+        with self.assertRaisesRegex(ValueError, 'Selected runtime source receipt is required'):
+            self.admit(path, tree, value)
+
     def test_same_compiled_closure_is_accepted(self):
         path, tree, value = self.fixture()
+        self.assertEqual(self.admit(path, tree, value), value)
+
+    def test_selected_component_rejects_retired_patch_commitment(self):
+        path, tree, value = self.fixture()
+        retired = 'Packages/TractandaDocuments/RuntimePatches/vmlx-61a4b20-linux-docling.patch'
+        patch = self.put(self.root / retired)
+        value['patches'] = [{'path': retired, 'sha256': P.B.digest(patch)}]
+        path.write_bytes(P.B.canonical(value))
+        with self.assertRaisesRegex(ValueError, 'Retired vMLX patch paths'):
+            self.admit(path, tree, value)
+
+    def test_selected_component_retains_independent_patch_commitment(self):
+        path, tree, value = self.fixture()
+        independent = 'Packages/TractandaDocuments/NativeDependencies/pdfium-f512-x64-sse2.patch'
+        patch = self.put(self.root / independent)
+        value['patches'] = [{'path': independent, 'sha256': P.B.digest(patch)}]
+        path.write_bytes(P.B.canonical(value))
         self.assertEqual(self.admit(path, tree, value), value)
 
     def test_helper_and_nested_local_dependency_changes_reject_artifact(self):
@@ -96,12 +152,12 @@ class ProducerTests(unittest.TestCase):
     def test_execution_binding_requires_actual_frozen_compiler_rows(self):
         _, _, value = self.fixture()
         captured = P.rows(self.root, skip=P.SKIP)
-        self.assertEqual(P.execution_source(self.root, 'embeddings', captured), value['executionSource'])
+        self.assertEqual(P.execution_source(self.root, 'embeddings', captured, runtime_source=self.runtime_source), value['executionSource'])
         for altered in ([row for row in captured if not row['path'].endswith('HTTPServer.swift')],
                         [{**row, 'sha256': 'f' * 64} if row['path'].endswith('HTTPServer.swift') else row
                          for row in captured], captured + [captured[0]]):
             with self.assertRaisesRegex(ValueError, 'actual frozen compiler input receipt'):
-                P.execution_source(self.root, 'embeddings', altered)
+                P.execution_source(self.root, 'embeddings', altered, runtime_source=self.runtime_source)
 
     def test_retained_shared_execution_requires_exact_arch_artifact_and_two_reviewed_closures(self):
         path = 'scripts/produce-linux-payload.py'
@@ -261,11 +317,11 @@ class ProducerTests(unittest.TestCase):
                          b'.package /* hidden local dependency */ (path: "ListenerRuntime")'):
             self.put(package / 'Package.swift', manifest)
             with self.subTest(manifest=manifest), self.assertRaises(ValueError):
-                P.execution_source(self.root, 'embeddings')
+                P.execution_source(self.root, 'embeddings', runtime_source=self.runtime_source)
         self.put(package / 'Package.swift', b'.package(path: "Alias")')
         (package / 'Alias').symlink_to(package / 'ListenerRuntime')
         with self.assertRaisesRegex(ValueError, 'escapes the real repository'):
-            P.execution_source(self.root, 'embeddings')
+            P.execution_source(self.root, 'embeddings', runtime_source=self.runtime_source)
 
     def test_unadmitted_stops_before_heavy_or_environment_work(self):
         registry = P.B.read_json(P.REGISTRY)
@@ -355,20 +411,22 @@ class ProducerTests(unittest.TestCase):
 
     def test_compiler_storage_accepts_disappearing_temporary_directory(self):
         root = (self.root / 'work').resolve()
-        transient = root / 'tmp/TemporaryDirectory.fixture'
-        transient.mkdir(parents=True)
+        transient = (root / 'tmp/TemporaryDirectory.fixture', root / 'scratch/checkouts/swift-nio-http2')
+        for path in transient:
+            path.mkdir(parents=True)
         data = self.put(root / 'source/input', b'input')
         original_scandir = os.scandir
 
         def scan(path):
-            if Path(path) == transient:
-                transient.rmdir()
+            candidate = Path(path)
+            if candidate in transient:
+                candidate.rmdir()
             return original_scandir(path)
 
         with mock.patch.object(P.B, 'capacity'), mock.patch.object(P.os, 'scandir', side_effect=scan):
             used = P.build_storage(root, 1024**2)
         self.assertGreaterEqual(used, data.stat().st_blocks * 512)
-        self.assertFalse(transient.exists())
+        self.assertFalse(any(path.exists() for path in transient))
 
     def test_compiler_storage_rejects_other_walk_errors(self):
         root = (self.root / 'work').resolve()
@@ -540,12 +598,13 @@ class ProducerTests(unittest.TestCase):
         mirror = self.root / 'mirror.git'
         mirror.mkdir()
         contract = self.put(self.root / 'mirrors.json', json.dumps({'x': str(mirror)}).encode())
-        def run(command):
+        def run(command, **kwargs):
             return '' if 'fsck' in command else revision + '\n'
         with mock.patch.object(P.B, 'run', side_effect=run) as checked:
             result = P.mirrored_pins(self.root, contract)
         self.assertEqual(result['object'], [{'original': pin['location'], 'mirror': mirror.as_uri()}])
-        self.assertTrue(any('fsck' in call.args[0] and '--strict' in call.args[0] for call in checked.call_args_list))
+        self.assertTrue(any('fsck' in call.args[0] and '--strict' in call.args[0] and call.kwargs == {'timeout_seconds': None}
+                            for call in checked.call_args_list))
         with mock.patch.object(P.B, 'run', side_effect=ValueError('corrupt object')):
             with self.assertRaisesRegex(ValueError, 'corrupt object'):
                 P.mirrored_pins(self.root, contract)
@@ -567,7 +626,7 @@ class ProducerTests(unittest.TestCase):
             with self.subTest(original=original):
                 raw = json.dumps({'pins': [{**dependency, 'location': original}, runtime_pin]}).encode()
                 lock = self.put(self.root / 'Package.resolved', raw)
-                with mock.patch.object(P.B, 'run', side_effect=lambda command: '' if 'fsck' in command else revision):
+                with mock.patch.object(P.B, 'run', side_effect=lambda command, **kwargs: '' if 'fsck' in command else revision):
                     config = P.mirrored_pins(self.root, contract)
                 lookup = {row['original']: row['mirror'] for row in config['object']}
                 rewritten = location if original.endswith('.git') else location + '.git'
@@ -588,7 +647,7 @@ class ProducerTests(unittest.TestCase):
         for directory in mirrors.values():
             directory.mkdir()
         contract = self.put(self.root / 'mirrors.json', json.dumps({name: str(path) for name, path in mirrors.items()}).encode())
-        with mock.patch.object(P.B, 'run', side_effect=lambda command: '' if 'fsck' in command else revision):
+        with mock.patch.object(P.B, 'run', side_effect=lambda command, **kwargs: '' if 'fsck' in command else revision):
             with self.assertRaisesRegex(ValueError, 'aliases refer to different'):
                 P.mirrored_pins(self.root, contract)
 
@@ -760,6 +819,14 @@ class ModelModeProjectionTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix='tractanda-model-projection-')
         self.root = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
+        self.runtime_source = dict(schema=V.SCHEMA, mode='local', repository='local-shared',
+                                   path='/canonical/shared/vmlx-swift', stacks=[],
+                                   revision='a' * 40, tree='b' * 40, runtimeCodeSHA256='9' * 64,
+                                   submodules=[{'path': 'Source/Cmlx/mlx', 'revision': 'c' * 40}],
+                                   behaviorSources=[{'path': name, 'sha256': 'd' * 64} for name in
+                                                    ('Libraries/MLXVLM/Models/Idefics3.swift',
+                                                     'Libraries/MLXLMCommon/SwitchLayers.swift')])
+        self.runtime_source['receiptSHA256'] = P.sha(V.canonical(self.runtime_source))
 
     def test_private_input_stays_private_and_package_tree_is_readable(self):
         source = self.root / 'private-model'

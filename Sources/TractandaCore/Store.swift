@@ -13042,6 +13042,7 @@ extension ItemStore {
         }
         try requireEdit(current)
         try identity.validateCurrent()
+        try documentContents.requireProducerFeature(for: identity)
         guard current.revisionID == request.expectedRevisionID else {
             throw TractandaError(
                 "revisionConflict", "Reconcile the current item before starting a document job.")
@@ -13443,11 +13444,11 @@ extension ItemStore {
         let oldCounts = [
             record.checkpoint.coverage.converted, record.checkpoint.coverage.unsupported,
             record.checkpoint.coverage.truncated, record.checkpoint.coverage.timedOut,
-            record.checkpoint.coverage.failed,
+            record.checkpoint.coverage.failed, record.checkpoint.coverage.partial,
         ]
         let newCounts = [
             seal.coverage.converted, seal.coverage.unsupported, seal.coverage.truncated,
-            seal.coverage.timedOut, seal.coverage.failed,
+            seal.coverage.timedOut, seal.coverage.failed, seal.coverage.partial,
         ]
         guard zip(oldCounts, newCounts).allSatisfy({ $1 >= $0 }),
             !sameCount || seal.coverage == record.checkpoint.coverage
@@ -13483,10 +13484,17 @@ extension ItemStore {
 
 extension ItemStore {
     /// Startup enumerates compact records only; the detached producer rebuilds/authenticates frontiers.
-    func recoverDocumentJobAdmissions(configurationSHA256: String?) throws -> [DocumentJobAdmission] {
+    func recoverDocumentJobAdmissions(
+        configurationSHA256: String?, modelReady: Bool = true, waitingForModelOnly: Bool = false
+    ) throws -> [DocumentJobAdmission] {
         var admissions: [DocumentJobAdmission] = []
         for id in documentJobs.keys.sorted() {
             guard let record = documentJobs[id] else { continue }
+            if waitingForModelOnly {
+                guard modelReady, record.checkpoint.state == "paused",
+                    record.checkpoint.reasonCode == "modelUnavailable", !record.checkpoint.discarded
+                else { continue }
+            }
             if record.checkpoint.state == "completed" {
                 try archiveDocumentJob(record)
             } else if record.checkpoint.discarded {
@@ -13499,8 +13507,21 @@ extension ItemStore {
                     record.checkpoint.state)
                     || [
                         "serverShutdown", "storeMaintenance", "producerInterrupted", "indexProjectionPending",
+                        "modelUnavailable",
                     ].contains(record.checkpoint.reasonCode ?? "")
             {
+                if !modelReady {
+                    if record.checkpoint.reasonCode == "modelUnavailable" { continue }
+                    if try !documentContents.permitsEmbeddedPDFText(mediaType: record.intent.source.mediaType)
+                    {
+                        var paused = record
+                        try paused.checkpoint.fence()
+                        paused.checkpoint.state = "paused"
+                        paused.checkpoint.reasonCode = "modelUnavailable"
+                        try saveDocumentJob(paused)
+                        continue
+                    }
+                }
                 do {
                     _ = try withAccess(forUID: record.intent.actorUID) {
                         try controlDocumentJob(
@@ -13525,6 +13546,21 @@ extension ItemStore {
         }
         return admissions
     }
+    func permitsEmbeddedPDFText(for request: DocumentJobStart) throws -> Bool {
+        let revision = try get(request.itemID, revisionID: request.expectedRevisionID)
+        guard
+            let descriptor = try AttachmentDescriptor.descriptors(in: revision.fields).first(where: {
+                $0.attachmentID == request.attachmentID
+            })
+        else { return false }
+        return try documentContents.permitsEmbeddedPDFText(mediaType: descriptor.mediaType)
+    }
+
+    func permitsEmbeddedPDFText(jobID: String) throws -> Bool {
+        try documentContents.permitsEmbeddedPDFText(
+            mediaType: documentJobAuthority(jobID).intent.source.mediaType)
+    }
+
     func documentJobAdmission(_ id: String, discard: Bool = false) throws -> DocumentJobAdmission {
         let record = try documentJobAuthority(id)
         return DocumentJobAdmission(

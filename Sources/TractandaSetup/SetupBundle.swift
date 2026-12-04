@@ -29,10 +29,8 @@ extension SetupEngine {
                     || receipt.release == packagePayload.path
                         && receiptCommitments.contains(where: {
                             receipt.manifestSHA256 == $0.manifestSHA256 && receipt.embedding == $0.embedding
-                                && receipt.documentExtraction?.compatibilityTransport == $0.documentExtraction
-                                && (receipt.documentExtraction?.workerPoolProtocol == nil
-                                    || receipt.documentExtraction?.workerPoolProtocol
-                                        == "tractanda.native-document-pool.v1")
+                                && DocumentExtractionPayload.matchesCompatibilityBaseline(
+                                    receipt.documentExtraction, baseline: $0.documentExtraction)
                         })
             }),
             try sha256(packagePayload.appendingPathComponent("bundle-manifest.json"))
@@ -45,7 +43,7 @@ extension SetupEngine {
         guard
             receipts.allSatisfy({ receipt in
                 receipt.state == .removed || receipt.manifestSHA256 != committed.manifestSHA256
-                    || receipt.documentExtraction == manifest.documentExtraction
+                    || manifest.containsDocumentSelection(receipt.documentExtraction)
             })
         else { throw SetupError("Historical installed manifest differs from its full receipt.") }
         return manifest
@@ -140,20 +138,24 @@ extension SetupEngine {
         let catalog = try manifest.modelProvisioningManifestPath.map {
             try ModelProvisioningCatalog.load(bundle.appendingPathComponent($0).path)
         }
+        let documentArtifacts = Dictionary(
+            uniqueKeysWithValues: DocumentModelProfile.allCases.compactMap { profile in
+                manifest.document(for: profile).map { (profile.artifactIdentifier, $0) }
+            })
         if let catalog {
-            let expectedIDs = [
-                manifest.embedding.map { _ in "granite-embedding-311m-multilingual-r2" },
-                manifest.documentExtraction.map { _ in "granite-docling-258m-mlx" },
-            ].compactMap { $0 }
-            guard Set(catalog.artifacts.map(\.identifier)) == Set(expectedIDs) else {
+            var expectedIDs = Set(documentArtifacts.keys)
+            if manifest.embedding != nil { expectedIDs.insert("granite-embedding-311m-multilingual-r2") }
+            guard Set(catalog.artifacts.map(\.identifier)) == expectedIDs else {
                 throw SetupError("Model catalog differs from configured artifacts.")
             }
             for artifact in catalog.artifacts {
-                let expectedRevision =
-                    artifact.identifier == "granite-docling-258m-mlx"
-                    ? manifest.documentExtraction!.identity.modelRevision
-                    : "44399559930365213510b1ee2eb15ded83374f0e"
-                guard artifact.revision == expectedRevision else {
+                if let document = documentArtifacts[artifact.identifier] {
+                    guard artifact.revision == document.identity.modelRevision,
+                        artifact.repository == document.identity.model
+                    else {
+                        throw SetupError("Model repository or revision differs from the configured model.")
+                    }
+                } else if artifact.revision != "44399559930365213510b1ee2eb15ded83374f0e" {
                     throw SetupError("Model revision differs from the configured model.")
                 }
                 let bundled = manifest.files.filter {
@@ -175,8 +177,9 @@ extension SetupEngine {
             }
         }
         try manifest.embedding?.runtimeSource?.verifyManifest(at: bundle)
+        // Every alternate descriptor points to the same runtime source as the baseline.
         try manifest.documentExtraction?.runtimeSource?.verifyManifest(at: bundle)
-        if let document = manifest.documentExtraction {
+        for (identifier, document) in documentArtifacts {
             struct Assets: Decodable {
                 struct Asset: Decodable {
                     let file: String
@@ -189,13 +192,19 @@ extension SetupEngine {
             let assets = try JSONDecoder().decode(
                 Assets.self, from: Data(contentsOf: bundle.appendingPathComponent(document.modelManifestPath))
             )
-            guard assets.revision == document.identity.modelRevision, assets.files.count == 14,
-                Set(assets.files.map(\.file)) == DocumentExtractionPayload.assetNames
+            guard let profile = document.modelProfile else {
+                throw SetupError("Pinned document model is unknown.")
+            }
+            let expected = DocumentExtractionPayload.requiredAssets(for: profile)
+            guard assets.revision == document.identity.modelRevision,
+                assets.files.count == expected.count, Set(assets.files.map(\.file)) == expected
             else { throw SetupError("Pinned document asset manifest differs.") }
+            let artifact = catalog?.artifacts.first(where: { $0.identifier == identifier })
+            if let artifact, artifact.files.count != expected.count {
+                throw SetupError("Document catalog has unexpected model assets.")
+            }
             for asset in assets.files {
-                if let artifact = catalog?.artifacts.first(where: {
-                    $0.identifier == "granite-docling-258m-mlx"
-                }) {
+                if let artifact {
                     guard
                         artifact.files.contains(where: {
                             $0.path == asset.file && UInt64($0.size) == asset.bytes

@@ -197,11 +197,16 @@ extension SetupEngine {
         return try installedPackageCompatibility()
     }
 
-    func installedPackageCompatibility() throws -> SetupPackageCompatibility {
+    func installedPackageCompatibility(checkingDocumentSelection receipt: InstallationReceipt? = nil) throws
+        -> SetupPackageCompatibility
+    {
         guard roots.platform == .linux else { throw SetupError("Linux package custody is required.") }
         try requirePackageRelease(packagePayload.path)
         if trustedOwnership { try requireTrustedAncestry(of: packagePayload) }
         let manifest = try verifyBundle(at: packagePayload)
+        if let receipt, !manifest.containsDocumentSelection(receipt.documentExtraction) {
+            throw SetupError("Configured document profile differs from the verified package payload.")
+        }
         #if os(Linux)
             guard (manifest.linuxBuildOS ?? .debian13) == .compiled else {
                 throw SetupError("Installed Linux bundle and Setup build baseline differ.")

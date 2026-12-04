@@ -1,6 +1,6 @@
 # Canonical document content v2
 
-Document extraction is versioned content on an ordinary item. Original payloads remain immutable. New saved extraction uses `tractanda.attachment-document.v2`; known v1 inline representations remain readable in immutable history. The current native converter bridge still has its older input/page limits until the paged job integration is completed. Storage support alone does not establish OCR accuracy or full search coverage.
+Document extraction is versioned content on an ordinary item. Original payloads remain immutable. New saved extraction uses `tractanda.attachment-document.v2`; known v1 inline representations remain readable in immutable history. Durable extraction jobs process pages individually. Their coverage records which pages supplied readable content.
 
 ## Item reference
 
@@ -65,6 +65,47 @@ clients that decode the block-kind enum. To replace an earlier unsupported
 page outcome, start a new extraction after upgrading. The original attachment and worker
 model identity retain their usual meanings.
 
+## DocLang page projection
+
+Development readers project a single [DocLang 0.9](https://github.com/doclang-project/doclang/blob/v0.9.0/spec.md)
+page from Granite Docling V2 into searchable text. Headings, paragraphs, lists,
+captions, code, formula text and tables retain their positions in the reading
+order. Merged cells carry `rowSpan` or `columnSpan` on their anchor, so their
+text enters search once. A ragged or oversized grid can still contribute its
+readable cell text and its outer box. Its page is marked partial. Syntax and
+page-size limits still apply. A genuinely blank page can be complete.
+
+Block locations use the existing 500-unit document grid. The parser scales
+from the transcript's declared coordinate resolutions, with 512 as the model
+default. Text offsets are UTF-8 bytes in the joined page text. Saved pages
+carry `parsed.rawDocLang` and `textSource` (`docLang` or `partialDocLang`).
+Readback, transfer and rebuild verify the projection against the exact
+retained transcript.
+
+The `doclang-v1` parser identifier pins the projection used by stored revisions.
+If a future parser changes the text, geometry, spans or partial status of the
+same transcript, give it a new profile and retain the old interpretation for
+historical reads and rebuilds.
+
+A V2 worker page carries `pageNumber`, `geometry`, `rasterSHA256`,
+`generatedTokens`, `stopReason`, and the exact `rawDocLang`. The bound document
+identity specifies the parser. The reader derives the blocks, spans and text,
+and checks the reported `converted` or `partial` status against that result.
+A successful generation must have reached its normal stop. A current 258M
+worker cannot return a V2 transcript under its DocTags identity.
+
+The cluster feature is `tractanda.document-doclang.v1`. Its reader requirement
+covers the converter identity in the manifest even when all pages failed.
+The local [transcript inspector](attachment-cli.md#inspecting-a-doclang-transcript)
+works independently of cluster activation. New managed installations default to Granite V2 500M. Earlier installations retain their configured producer. Both V2 profiles can be selected using
+`--document-profile`. Both consume the original RGB dimensions of admitted
+PNG and JPEG pages and determine the available generation budget after image
+and prompt preparation. The 500M model has 32,768 context positions and
+the 2B model has 131,072. Each V2 result covers one page. If it fills the
+context before reaching its end token, the job records a truncated page in its
+coverage. Regional retries are available with the 258M producer. See the
+[converter configuration](attachment-cli.md#selecting-a-document-model).
+
 ## Canonical files and proofs
 
 The UUIDv1 content identity is assigned after preparing the extraction, during publication. Its UTC timestamp determines:
@@ -77,7 +118,9 @@ documents/content/YYYY/MM/DD/HH/mm/<contentID>/nodes/<level>/<floor(ordinal/128)
 
 `tractanda.document-manifest.v2` stores content/publication IDs, original provenance, converter identity, extraction date, root level/encoded length/hash, page count, page-byte total and coverage. `publicationID` binds the unique private stage to its immutable candidate and prevents an identity collision from becoming a shared copy.
 
-Each `tractanda.document-page.v2` file contains one 1-based page number, original SHA-256, terminal status, optional converted page, and optional failure code. Converted pages retain raw DocTags, parsed blocks/text, cropped raster SHA-256, geometry and generation-stop metadata. Core reparses raw output and validates its source units. Other outcomes contain no fabricated parsed output. Page bytes contain neither a current owner ID nor the local content/representation IDs, so copies retain exact page bytes and original provenance.
+Each `tractanda.document-page.v2` file contains one 1-based page number, original SHA-256, terminal status, optional converted page, and optional failure code. Converted pages retain raw DocTags, parsed blocks/text, cropped raster SHA-256, geometry and generation-stop metadata. Core reparses generated output and validates its source units. Unsupported, truncated, timed-out and failed outcomes contain no parsed payload. Page bytes contain neither a current owner ID nor the local content/representation IDs, so copies retain exact page bytes and original provenance.
+
+With `tractanda.document-searchable-blocks.v1`, the page can instead carry positioned PDF lines (`textSource: "pdfTextLayer"`, zero tokens, empty raw DocTags) or an independently validated subset of a completed OCR transcript (`textSource: "partialDocTags"`). For embedded text, the document-level converter identity records the configured producer. The page-level source and zero tokens establish how those lines were obtained. A partial OCR page retains its original raw DocTags, reports status `partial` and contributes to the optional `partial` coverage count. Both provide located text blocks to the saved-page search corpus. Unsupported blocks are omitted from text projection; the immutable original and page provenance remain available.
 
 Each `tractanda.document-node.v2` file contains its level, ordinal and 1–128 entries. An entry has ordinal, first/last page, encoded length and SHA-256. Level zero authenticates page files; higher levels authenticate child nodes. Ranges and ordinals are contiguous. The compact manifest authenticates the root; a random page verifies at most nine bounded nodes and that page. Full closure verification visits each node/page in order with a bounded recursion stack. No all-pages hash array, raster array or whole-document string is required.
 
@@ -115,4 +158,4 @@ This is a selected-current export, not a full-store backup or an import/roundtri
 
 Paged converter/jobs, page FTS/semantic projection and export/client completion remain explicit integration boundaries until their respective units pass.
 
-Rebuild status and its latest-job private journal are implemented in `Sources/TractandaCore/StoreRebuild.swift`, using portable `StoreRebuildStatus` in `Packages/TractandaClient/Sources/TractandaClient/StoreRebuild.swift`. The controller checks explicit GCD cancellation between bounded work units and file/directory synchronization entries; a separate durability-entry counter records that productive phase. HTTP session identity/admission bypasses the occupied Store queue with fresh OS lookup against the unchanged admitted policy. Shutdown requests cooperative stop before awaiting maintenance. The controller does not rely on a parent Task's cancellation state. Status writes are at most 16 KiB. A cancelled dirty rebuild requires restreaming recovery, while cancellation during the initial producer/reader drain can leave the prior index trusted. An uninterruptible syscall or SQLite statement remains stopping until it returns. The journal is operational recovery metadata, not canonical user content or a resumable SQL cursor.
+Rebuild status and its latest-job private journal are implemented in `Sources/TractandaCore/StoreRebuild.swift`, using portable `StoreRebuildStatus` in `Packages/TractandaClient/Sources/TractandaClient/StoreRebuild.swift`. The controller checks explicit cancellation between bounded work units and file and directory synchronization entries. A separate durability-entry counter records that work. A long quiet operation can raise the advisory `noProgressWarning` in live status while the scan continues. HTTP session identity and admission bypass the occupied Store queue with fresh OS lookup against the admitted policy. Shutdown requests a cooperative stop before awaiting maintenance. Status writes are bounded to 16 KiB. A cancelled dirty rebuild requires restreaming recovery, while cancellation during the initial producer and reader drain can leave the prior index trusted. An uninterruptible syscall or SQLite statement remains stopping until it returns. The journal records operational recovery metadata and rebuild progress.

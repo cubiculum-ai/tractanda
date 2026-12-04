@@ -1202,7 +1202,7 @@ class Pipeline:
         pointer = self.directory / 'runtime-helper-paths.json'
         paths = json.loads(pointer.read_text()) if pointer.exists() else {}
         if role not in paths:
-            mode = self.environment.get('TRACTANDA_VMLX_SOURCE', 'local')
+            mode = self.environment.get('TRACTANDA_VMLX_SOURCE', 'public')
             if mode == 'local':
                 spec = importlib.util.spec_from_file_location('release_vmlx_source', ROOT / 'scripts/vmlx-source.py')
                 module = importlib.util.module_from_spec(spec)
@@ -1240,7 +1240,7 @@ class Pipeline:
     def build_runtime_helper(self, role):
         directory = self.helper_build_directory(role)
         if not (directory / 'result.json').exists():
-            mode = self.environment.get('TRACTANDA_VMLX_SOURCE', 'local')
+            mode = self.environment.get('TRACTANDA_VMLX_SOURCE', 'public')
             if mode not in ('local', 'public', 'upstream'):
                 raise RuntimeError('Choose local, public or upstream runtime source explicitly.')
             args = [sys.executable, 'scripts/build-vmlx-helper.py', '--component', role,
@@ -1457,8 +1457,27 @@ class Pipeline:
                     '--manifest-sha256', self.state['steps']['bundle']['result']['manifestSHA256'],
                     '--package', str(staging / 'release.pkg'), '--package-sha256',
                     self.state['steps']['artifacts']['result'][self.package.name]]
-            script = 'on run argv\n do shell script (item 1 of argv) with administrator privileges\nend run'
+            script = ('on run argv\n do shell script (item 1 of argv) with administrator privileges '
+                      'altering line endings false\nend run')
+            log = self.directory / 'install.log'
+            before = log.stat().st_size if log.exists() else 0
             self.run_command('install', ['/usr/bin/osascript', '-e', script, shlex.join(args)], cwd=staging)
+            with log.open('rb') as stream:
+                end = stream.seek(0, os.SEEK_END)
+                stream.seek(max(before, end - 128 * 1024))
+                lines = stream.read().strip().splitlines()
+            try:
+                proof = json.loads(lines[-1])
+                if (proof['status'] != 'passed' or proof['manifestSHA256'] !=
+                        self.state['steps']['bundle']['result']['manifestSHA256']):
+                    raise ValueError('Activation receipt differs from the signed bundle.')
+                if 'documentIdentity' in proof:
+                    return {'documentIdentity': proof['documentIdentity']}
+                if not read(self.bundle / 'bundle-manifest.json').get('documentProfiles'):
+                    return {}  # Earlier activation helpers did not report the selected profile.
+                raise ValueError('Activation receipt lacks a document profile.')
+            except (IndexError, KeyError, TypeError, ValueError) as error:
+                raise RuntimeError('The privileged installer did not report an owned document profile.') from error
 
     def health(self):
         base = Path(self.settings['softwareRoot'])
@@ -1482,16 +1501,26 @@ class Pipeline:
                                           env=environment))
             if not semantic.get('enabled') or semantic.get('model') != manifest['embedding']['model']:
                 raise RuntimeError('The live semantic configuration does not match the bundled model.')
-        document = manifest.get('documentExtraction')
-        if document:
-            observed = info.get('documentExtraction', {})
+        observed = info.get('documentExtraction') or {}
+        installation = self.state['steps'].get('install', {}).get('result') or {}
+        if 'documentIdentity' in installation and observed.get('identity') != installation['documentIdentity']:
+            raise RuntimeError('Running document identity differs from the selected installation profile.')
+        if 'documentIdentity' in installation and installation['documentIdentity'] is None:
+            if observed.get('state') != 'unavailable' or observed.get('executableSHA256') is not None:
+                raise RuntimeError('The installed instance does not report its preserved disabled document profile.')
+        elif manifest.get('documentExtraction'):
+            documents = [manifest['documentExtraction'], *manifest.get('documentProfiles', {}).values()]
+            document = next((entry for entry in documents if entry['identity'] == observed.get('identity')), None)
+            if document is None:
+                raise RuntimeError('Running document identity is absent from the signed payload.')
             expected_converter = next(f['sha256'] for f in manifest['files']
                                       if f['path'] == document['converterPath'])
-            if (observed.get('state') != 'configured' or observed.get('identity') != document['identity']
+            if (observed.get('state') not in ('configured', 'awaitingModel')
                     or observed.get('executableSHA256') != expected_converter
                     or observed.get('requiresPreparedInput') is not False
                     or info.get('documentJobs', {}).get('protocol') != document['workerProtocol']
-                    or info.get('documentJobs', {}).get('workerPoolProtocol') != document['workerPoolProtocol']):
+                    or (document.get('workerPoolProtocol') is not None
+                        and info.get('documentJobs', {}).get('workerPoolProtocol') != document['workerPoolProtocol'])):
                 raise RuntimeError('Running document configuration differs from the signed payload.')
         return {'documentExtraction': info.get('documentExtraction'), 'server': info['server'], 'features': info.get('features'),
                 'release': str(release.resolve()), 'semantic': semantic}

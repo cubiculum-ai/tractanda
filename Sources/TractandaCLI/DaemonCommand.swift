@@ -9,7 +9,6 @@ func daemonCommand(_ arguments: [String]) async throws {
         print(usage)
         return
     }
-    let configuration = try daemonConfiguration(from: arguments)
     guard tractanda_start_signals() == 0 else {
         throw TractandaError("signal", "Cannot install shutdown signals.")
     }
@@ -30,6 +29,7 @@ func daemonCommand(_ arguments: [String]) async throws {
     tractanda_startup_shutdown_guard_begin()
     let daemon: SharedDaemon
     do {
+        let configuration = try daemonConfiguration(from: arguments, resolveDocumentProducer: true)
         daemon = try await SharedDaemon.start(
             configuration: configuration,
             claimStartupReadiness: { tractanda_startup_shutdown_guard_ready() != 0 })
@@ -54,7 +54,9 @@ func daemonCommand(_ arguments: [String]) async throws {
     }
 }
 
-func daemonConfiguration(from arguments: [String]) throws -> DaemonConfiguration {
+func daemonConfiguration(from arguments: [String], resolveDocumentProducer: Bool = false) throws
+    -> DaemonConfiguration
+{
     guard arguments.count >= 3, arguments.first == "daemon" else { throw TractandaError("usage", usage) }
     let store = arguments[1]
     let socket = arguments[2]
@@ -66,6 +68,7 @@ func daemonConfiguration(from arguments: [String]) throws -> DaemonConfiguration
     var project: String?
     var indexDirectory: String?
     var documentExecutable: String?
+    var documentModelProfile: DocumentModelProfile?
     var documentModel: String?
     var documentScratch: String?
     var documentResourceValues: [String: Double] = [:]
@@ -93,7 +96,8 @@ func daemonConfiguration(from arguments: [String]) throws -> DaemonConfiguration
             managed = true
             index += 1
         case "--http-port", "--view", "--project-root", "--status-root", "--project", "--index-directory",
-            "--document-converter", "--document-model-directory", "--document-scratch-directory",
+            "--document-converter", "--document-profile", "--document-model-directory",
+            "--document-scratch-directory",
             "--document-inspect-seconds", "--document-model-load-seconds", "--document-page-seconds",
             "--document-worker-idle-seconds", "--document-no-progress-seconds",
             "--document-termination-grace-seconds",
@@ -130,6 +134,11 @@ func daemonConfiguration(from arguments: [String]) throws -> DaemonConfiguration
             case "--document-converter":
                 guard documentExecutable == nil else { throw TractandaError("usage", usage) }
                 documentExecutable = value
+            case "--document-profile":
+                guard documentModelProfile == nil, let profile = DocumentModelProfile(rawValue: value) else {
+                    throw TractandaError("usage", "Choose document profile 258m, v2-500m or v2-2b.")
+                }
+                documentModelProfile = profile
             case "--document-model-directory":
                 guard documentModel == nil else { throw TractandaError("usage", usage) }
                 documentModel = value
@@ -187,8 +196,11 @@ func daemonConfiguration(from arguments: [String]) throws -> DaemonConfiguration
         default: throw TractandaError("usage", usage)
         }
     }
+    let selectedProfile = documentModelProfile ?? .granite258M
     let documentValues = [documentExecutable, documentModel, documentScratch].compactMap { $0 }
-    guard documentValues.isEmpty || documentValues.count == 3 else { throw TractandaError("usage", usage) }
+    guard documentValues.count == 3 || (documentValues.isEmpty && documentModelProfile == nil) else {
+        throw TractandaError("usage", usage)
+    }
     guard (modelManifest == nil) == (modelStorage == nil), modelAdoption == nil || modelManifest != nil else {
         throw TractandaError("usage", usage)
     }
@@ -197,16 +209,28 @@ func daemonConfiguration(from arguments: [String]) throws -> DaemonConfiguration
             manifestPath: $0, storageDirectory: modelStorage!, adoptionDirectory: modelAdoption)
     }
     let documentArtifact =
-        try modelManifest.map {
-            try ModelProvisioningCatalog.load($0).artifacts.first {
-                $0.identifier == "granite-docling-258m-mlx"
+        try modelManifest.map { path in
+            let artifact = try ModelProvisioningCatalog.load(path).artifacts.first {
+                $0.identifier == selectedProfile.artifactIdentifier
             }
+            if selectedProfile.isDocLang, let artifact {
+                guard artifact.repository == selectedProfile.modelRepository,
+                    artifact.revision == selectedProfile.modelRevision
+                else {
+                    throw TractandaError(
+                        "invalidDocumentConfiguration",
+                        "Document catalog entry differs from the selected profile.")
+                }
+            }
+            return artifact
         } ?? nil
-    let converter = documentExecutable.map {
-        DocumentConverterConfiguration(
+    let converter = try documentExecutable.map {
+        let config = DocumentConverterConfiguration(
             executablePath: $0, modelDirectory: documentModel!, scratchDirectory: documentScratch!,
             modelArtifact: documentArtifact,
-            modelStorageDirectory: documentArtifact == nil ? nil : modelStorage)
+            modelStorageDirectory: documentArtifact == nil ? nil : modelStorage, modelProfile: selectedProfile
+        )
+        return resolveDocumentProducer ? try config.resolvingProducerIdentity() : config
     }
     let documentResources: DocumentJobResources? =
         documentResourceValues.isEmpty

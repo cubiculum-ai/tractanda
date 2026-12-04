@@ -369,6 +369,8 @@ class ReleaseTests(unittest.TestCase):
                     "import runpy; m=runpy.run_path('activate.py', run_name='staging_import_probe'); "
                     "assert callable(m['format_guard'].require_owned_reader)"],
                     cwd=stage, check=True, capture_output=True, text=True)
+                (Path(temporary) / 'install.log').write_text('Installer information\n' + json.dumps({
+                    'status': 'passed', 'manifestSHA256': 'manifest', 'documentIdentity': None}) + '\n')
 
             temporary_directory = tempfile.TemporaryDirectory
             def portable_stage(*args, **kwargs):
@@ -380,7 +382,7 @@ class ReleaseTests(unittest.TestCase):
                     patch.object(release.delivery, 'active', return_value=True), \
                     patch.object(release.delivery, 'verify_install', return_value={'fixture': 'authorized'}), \
                     patch.object(pipeline, 'run_command', side_effect=run_command):
-                pipeline.install()
+                self.assertEqual(pipeline.install(), {'documentIdentity': None})
             notarization.assert_called_once_with()
             self.assertEqual(observed, ['install'])
 
@@ -1016,10 +1018,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[1].args[1], ['sh', 'scripts/validate-granite-runtime.sh',
                                                        '/built/immutable/TractandaEmbeddingsHost', '/model'])
 
-    def test_release_helper_uses_explicit_public_driver_and_resumes_owned_resolution(self):
+    def test_release_helper_defaults_to_public_driver_and_resumes_owned_resolution(self):
         with tempfile.TemporaryDirectory() as temporary:
             pipeline = release.Pipeline({'directory': temporary, 'configuration': {}, 'version': 'test', 'steps': {}})
-            pipeline.environment['TRACTANDA_VMLX_SOURCE'] = 'public'
+            pipeline.environment.pop('TRACTANDA_VMLX_SOURCE', None)
             with patch.object(pipeline, 'run_command') as run, \
                     patch.object(pipeline, 'helper_build_result', return_value=('result', 'source')):
                 self.assertEqual(pipeline.build_runtime_helper('documents'), ('result', 'source'))
@@ -1109,6 +1111,36 @@ class ReleaseTests(unittest.TestCase):
                         pipeline.health()
             with patch.object(release, 'command', side_effect=[native, json.dumps({'enabled': True, 'model': 'granite'})]):
                 self.assertEqual(pipeline.health()['semantic']['model'], 'granite')
+
+    def test_health_binds_the_owner_selected_document_profile(self):
+        legacy = {'identity': {'model': 'legacy'}, 'converterPath': 'libexec/documents',
+                  'workerProtocol': 'worker', 'workerPoolProtocol': 'pool'}
+        picked = dict(legacy, identity={'model': 'picked'})
+        manifest = {'files': [{'path': 'bin/tractanda', 'sha256': 'server'},
+                             {'path': 'libexec/documents', 'sha256': 'document'}],
+                    'documentExtraction': legacy, 'documentProfiles': {'v2-500m': picked},
+                    'canonicalFormats': {'profile': 'test-fixture'}}
+        installed = {'documentIdentity': picked['identity']}
+        pipeline = release.Pipeline({'directory': '/unused', 'version': 'test',
+            'steps': {'install': {'result': installed}},
+            'configuration': {'softwareRoot': '/installed', 'instance': 'production'}})
+        info = {'server': {'executableSHA256': 'server'}, 'canonicalFormats': manifest['canonicalFormats'],
+                'documentJobs': {'protocol': 'worker', 'workerPoolProtocol': 'pool'},
+                'documentExtraction': {'state': 'awaitingModel', 'identity': picked['identity'],
+                                       'executableSHA256': 'document', 'requiresPreparedInput': False}}
+        with patch.object(release, 'read', return_value=manifest), patch.object(release, 'sha', return_value='same'):
+            with patch.object(release, 'command', side_effect=lambda *a, **k: json.dumps(info)):
+                self.assertEqual(pipeline.health()['documentExtraction']['identity'], picked['identity'])
+                info['documentExtraction']['identity'] = legacy['identity']
+                with self.assertRaisesRegex(RuntimeError, 'selected installation profile'):
+                    pipeline.health()
+                installed['documentIdentity'] = legacy['identity']
+                self.assertEqual(pipeline.health()['documentExtraction']['identity'], legacy['identity'])
+                info['documentExtraction'] = {'state': 'unavailable', 'identity': None, 'executableSHA256': None}
+                with self.assertRaisesRegex(RuntimeError, 'selected installation profile'):
+                    pipeline.health()
+                installed['documentIdentity'] = None
+                self.assertEqual(pipeline.health()['documentExtraction']['state'], 'unavailable')
 
     def test_signing_preflight_requires_both_valid_identities_for_expected_team(self):
         settings = {'applicationIdentity': 'A' * 40, 'installerIdentity': 'B' * 40,

@@ -12,6 +12,7 @@ public struct DaemonConfiguration: Codable, Sendable {
     public let projectRootID: String?
     public let statusRootID: String?
     public let initialProjectID: String?
+    /// Advisory interval. The configuration key retains its original spelling.
     public let rebuildNoProgressTimeoutSeconds: Double?
     public let attachmentUploadPolicy: AttachmentUploadPolicy?
     public let documentConverter: DocumentConverterConfiguration?
@@ -57,7 +58,7 @@ public struct DaemonConfiguration: Codable, Sendable {
                 || (rebuildNoProgressTimeoutSeconds!.isFinite && rebuildNoProgressTimeoutSeconds! > 0)
         else {
             throw TractandaError(
-                "invalidConfiguration", "Rebuild no-progress timeout must be positive and finite.")
+                "invalidConfiguration", "Rebuild no-progress warning interval must be positive and finite.")
         }
         guard storePath.hasPrefix("/"), storePath != "/", !storePath.contains("\0") else {
             throw TractandaError("invalidConfiguration", "Choose a dedicated absolute store path.")

@@ -106,7 +106,7 @@ Run operator commands as the existing `daemon` service account so files keep the
 ownership. `status` reads local artifact state and progress; it is not a full content rehash.
 `prefetch` verifies all expected bytes and downloads missing files; `import` verifies a complete
 local copy without network access. The source directory given to `--adopt` or `--from` must
-contain the model directories named by artifact ID.
+contain the model directories named by artifact ID. An optional OCR profile can appear as unavailable until selected or explicitly prefetched. Use `documentExtraction.identity` in `tractanda info` to identify the profile currently configured for the daemon.
 
 ```sh
 # macOS
@@ -133,10 +133,7 @@ parent directory must contain `<artifact-identifier>/<relative-file>` for every 
 selected artifact. Run the importer as the service account. Its source must be a symlink-free,
 root- or service-owned tree with regular files and no group/other write access; an administrator
 must stage user-owned downloads accordingly. A full/offline package supplies suitable files
-without this manual staging. To select one artifact, add
-`--artifact granite-embedding-311m-multilingual-r2` or
-`--artifact granite-docling-258m-mlx`. The `--include-model-weights` packaging option builds a
-full/offline bundle containing both complete pinned artifacts.
+without this manual staging for the artifacts bundled there. Select the artifact for your instance with `--artifact`, for example `--artifact granite-docling-v2-500m-mlx`. [Document model selection](attachment-cli.md#selecting-a-document-model) lists all three OCR identifiers. Embedding uses `granite-embedding-311m-multilingual-r2`.
 
 The `models status` command above inspects the selected model storage. To ask a running
 daemon for its status, use the read-only, locally authenticated native method

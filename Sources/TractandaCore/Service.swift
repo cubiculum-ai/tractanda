@@ -379,8 +379,10 @@ public final class ItemService {
     ) throws {
         try documentConverter.validate(storeRoot: store.root, indexDirectory: store.indexDirectory)
         self.init(store: store, extractedTextUnitRouting: extractedTextUnitRouting)
+        let digest = try DocumentProcess.executableSHA256(documentConverter.executablePath)
+        try documentConverter.requireResolvedExecutable(digest)
         self.documentConverter = documentConverter
-        documentExecutableSHA256 = try DocumentProcess.executableSHA256(documentConverter.executablePath)
+        documentExecutableSHA256 = digest
     }
 
     static func semanticLifecycleMethod(_ call: NativeMethodInvocation) -> String? {
@@ -402,11 +404,13 @@ public final class ItemService {
         return DocumentJobNativeCall(method: method, callID: call.callID, arguments: arguments)
     }
     var documentModelIsAwaiting: Bool { documentConverter.map { !$0.modelIsReady } ?? false }
-    func documentJobRuntime(requireModelReady: Bool = true) throws -> DocumentJobRuntime? {
+    func documentJobRuntime(
+        requireModelReady: Bool = true, permitsPDFInspection: () throws -> Bool = { false }
+    ) throws -> DocumentJobRuntime? {
         guard let configuration = documentConverter, let executableSHA256 = documentExecutableSHA256 else {
             return nil
         }
-        guard !requireModelReady || configuration.modelIsReady else {
+        if requireModelReady && !configuration.modelIsReady, try !permitsPDFInspection() {
             throw TractandaError(
                 "modelUnavailable",
                 "The pinned document model is being provisioned; ordinary item access remains available.")
@@ -414,7 +418,7 @@ public final class ItemService {
         let identity: [String: Any] = [
             "executableSHA256": executableSHA256,
             "modelDirectory": configuration.modelDirectory,
-            "identity": try object(DocumentConverterIdentity()),
+            "identity": try object(configuration.producerIdentity),
         ]
         let bytes = try JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys])
         return DocumentJobRuntime(
@@ -433,13 +437,18 @@ public final class ItemService {
             switch action {
             case "start":
                 try check(args, allowed: ["itemID", "expectedRevisionID", "attachmentID", "operationID"])
-                guard let runtime = try documentJobRuntime() else {
+                let request = try decode(DocumentJobStart.self, args)
+                guard
+                    let runtime = try documentJobRuntime(permitsPDFInspection: {
+                        try store.permitsEmbeddedPDFText(for: request)
+                    })
+                else {
                     throw TractandaError(
                         "documentConverterUnavailable", "Configure the native document producer.")
                 }
-                let request = try decode(DocumentJobStart.self, args)
                 let status = try store.startDocumentJob(
-                    request, identity: .init(), configurationSHA256: runtime.configurationSHA256)
+                    request, identity: runtime.configuration.producerIdentity,
+                    configurationSHA256: runtime.configurationSHA256)
                 result = try object(status)
                 if status.state == "queued" { admission = try store.documentJobAdmission(status.jobID) }
             case "list":
@@ -458,7 +467,8 @@ public final class ItemService {
                 try check(args, allowed: action == "rebase" ? ["jobID", "expectedRevisionID"] : ["jobID"])
                 let id = try string(args, "jobID")
                 let runtime = try documentJobRuntime(
-                    requireModelReady: ["resume", "rebase"].contains(action))
+                    requireModelReady: ["resume", "rebase"].contains(action),
+                    permitsPDFInspection: { try store.permitsEmbeddedPDFText(jobID: id) })
                 if ["resume", "rebase"].contains(action), runtime == nil {
                     throw TractandaError(
                         "documentConverterUnavailable",
@@ -2224,6 +2234,7 @@ public final class ItemService {
         case "TractandaStore/info":
             try check(args, allowed: [])
             let stateObservation = store.protocolStateObservation()
+            let profile = documentConverter?.selectedProfile ?? .granite258M
             return [
                 "features": [
                     ServerFeature.revisionProjection.rawValue,
@@ -2244,6 +2255,7 @@ public final class ItemService {
                     ServerFeature.attachmentDocument.rawValue,
                     ServerFeature.attachmentDocumentContent.rawValue,
                     ServerFeature.documentCodeBlocks.rawValue, ServerFeature.documentContextualPages.rawValue,
+                    ServerFeature.documentSearchableBlocks.rawValue, ServerFeature.documentDocLang.rawValue,
                     ServerFeature.documentJobs.rawValue,
                 ].filter {
                     if $0 == ServerFeature.itemChanges.rawValue { return store.supportsItemChanges }
@@ -2294,21 +2306,24 @@ public final class ItemService {
                 "documentExtraction": [
                     "state": documentConverter == nil
                         ? "unavailable" : (documentConverter!.modelIsReady ? "configured" : "awaitingModel"),
-                    "identity": documentConverter == nil ? NSNull() : try object(DocumentConverterIdentity()),
+                    "identity": try documentConverter.map { try object($0.producerIdentity) } ?? NSNull(),
                     "executableSHA256": documentExecutableSHA256 as Any? ?? NSNull(),
                     "requiresPreparedInput": false,
                     "mediaTypes": ["image/png", "image/jpeg", "application/pdf"],
                     "inputBytes": "checked Int64 originals through resumable uploads",
                     "pageCounts": "checked Int64 durable jobs; no whole-document page ceiling",
-                    "maximumTokensPerPage": DocumentGenerationLimits.maximumPageTokens,
+                    "maximumTokensPerPage": profile.isDocLang
+                        ? profile.maximumContext : DocumentGenerationLimits.maximumPageTokens,
                     "legacyMaximumTokensPerPage": DocumentGenerationLimits.legacyLimit,
-                    "maximumContextPositions": DocumentGenerationLimits.maximumContext,
-                    "maximumRegionsPerPage": DocumentGenerationLimits.maximumRegions,
-                    "generationBudget": "per region: model context less image and prompt positions",
+                    "maximumContextPositions": profile.maximumContext,
+                    "maximumRegionsPerPage": profile.isDocLang ? 1 : DocumentGenerationLimits.maximumRegions,
+                    "generationBudget": profile.isDocLang
+                        ? "model context less the routed image and prompt positions"
+                        : "per region: model context less image and prompt positions",
                     "maximumGeneratedPageBytes": DoclingParsedPage.maximumRawBytes,
-                    "unsupported": [
-                        "nonidentity image orientation", "OTSL spans", "unknown or nested DocTags",
-                    ],
+                    "unsupported": profile.isDocLang
+                        ? ["nonidentity image orientation", "incomplete DocLang page"]
+                        : ["nonidentity image orientation", "OTSL spans", "unknown or nested DocTags"],
                 ],
                 "itemTextExcludedRootFields": ItemTextContent.excludedRootFields.sorted(),
                 "itemTextAttachmentLimit":
@@ -2889,8 +2904,13 @@ public final class ItemService {
                 args,
                 allowed: call.method == "TractandaDocumentJob/rebase"
                     ? ["jobID", "expectedRevisionID"] : ["jobID"])
-            _ = try store.documentJobStatus(string(args, "jobID"))
-            guard try documentJobRuntime() != nil else {
+            let jobID = try string(args, "jobID")
+            _ = try store.documentJobStatus(jobID)
+            guard
+                try documentJobRuntime(permitsPDFInspection: {
+                    try store.permitsEmbeddedPDFText(jobID: jobID)
+                }) != nil
+            else {
                 throw TractandaError(
                     "documentConverterUnavailable",
                     "Configure the native document producer before resuming.")

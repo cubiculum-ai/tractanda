@@ -39,6 +39,49 @@ Each document-job command makes one request. List returns one window (default 32
 On poc.25, a contextual-page job uses the model context left after preparing each page's image and prompt. A saved page reconstructed from regions includes `regionBreaks`, interior horizontal seams measured in content-raster pixels, and `generatedTokens` from the accepted regional outputs. If the worker cannot separate regions safely, the coverage records an incomplete page. Keep the original document available when exact OCR or table structure matters. For a cluster, see the [installation guide](install.md) for rolling feature activation.
 
 
+With `tractanda.document-searchable-blocks.v1` enabled, a PDF page with a trustworthy text layer can finish even before the OCR weights are installed. The saved page identifies embedded text with `textSource: "pdfTextLayer"`. Scanned or ambiguous pages use OCR. A page marked `partial` can still appear in search. Open the saved page or original when an unsupported table or formula matters.
+
+## Inspecting a DocLang transcript
+
+The local `inspect-doclang` command parses one Granite single-page DocLang
+transcript using the same text projection as the saved-page reader. It accepts
+a UTF-8 file or standard input, enforces the page byte limit, and does not
+connect to a daemon, write data or run a model.
+
+```text
+tractanda inspect-doclang FILE
+tractanda inspect-doclang - [--json]
+```
+
+Plain output is the projected page text. For a partially supported transcript,
+the command also reports incomplete coverage on standard error. Use `--json`
+to inspect the preserved transcript and individual blocks. A blank page yields
+
+```json
+{"isPartial":false,"parsed":{"rawDocLang":"<doclang></doclang>","blocks":[],"text":""}}
+```
+
+The parser targets the single-page text projection described in
+[document-content.md](document-content.md), not full visual rendering or the
+complete DocLang format. Stored DocLang pages require the reader capability
+`tractanda.document-doclang.v1` and are revalidated when read and indexed.
+
+## Selecting a document model
+
+Managed Setup uses `v2-500m` for new installations with document extraction. An upgrade preserves the selected profile, including `258m` for earlier installations that predate a profile option. An operator can select `v2-2b` for a larger model, or switch an existing instance to `v2-500m` deliberately. For example, on a Mac with a configured `production` instance, run:
+
+```sh
+sudo /Library/Tractanda/Software/current/bin/tractanda-setup upgrade --name production --document-profile v2-500m
+```
+
+On Kali, use `/opt/tractanda/current/bin/tractanda-setup` with the same arguments. Use `--document-profile` on `install` to choose another initial profile. `tractanda --profile production --no-start info` reports the selected producer in `documentExtraction.identity` and its model readiness in `documentExtraction.state`.
+
+The service fetches the selected checkpoint on demand. To prefetch or import verified weights for offline operation, use the installed `models/manifest.json` and the matching artifact identifier. V2 500M uses `granite-docling-v2-500m-mlx` (1.10 GB), V2 2B uses `granite-docling-v2-2b` (5.38 GB), and 258M uses `granite-docling-258m-mlx` (0.64 GB). The [model guide](embedding-runtime.md#model-files-and-status) explains service-account ownership, storage and offline import.
+
+A profile switch applies to future extractions. Existing saved pages retain their original revision, producer identity and searchable text. Re-extract only the documents you want to update. For a cluster, upgrade every member to a supporting release and enable `tractanda.document-doclang.v1` before saving new V2 results. The receiving peer can read and search a replicated saved page with document extraction disabled.
+
+For an unmanaged daemon, pass `--document-profile v2-500m` or `--document-profile v2-2b` alongside `--document-converter`, `--document-model-directory` and `--document-scratch-directory`. Omitting the flag on this low-level command keeps its legacy `258m` behavior.
+
 ## Native Docling worker lifetime and controls
 
 As in poc.18, the native worker starts on demand when document work is inspected, and model weights load lazily on the first page conversion. Poc.19 adds a daemon-local pool with one serialized worker process. Across documents handled by the same warm process, the pinned model and tokenizer context are reused. Source binding, raster/decoder state, page/request IDs, processor input and generation/KV-cache state are fresh for each document. No worker or model process starts merely because the daemon starts.

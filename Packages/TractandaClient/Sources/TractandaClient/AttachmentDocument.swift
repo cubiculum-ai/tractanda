@@ -1,6 +1,56 @@
 import CoreFoundation
 import Foundation
 
+/// Operator-selected producer. Omitted profiles retain the original 258M producer.
+public enum DocumentModelProfile: String, Codable, Equatable, CaseIterable, Sendable {
+    case granite258M = "258m"
+    case granite500mV2 = "v2-500m"
+    case granite2bV2 = "v2-2b"
+
+    public var isDocLang: Bool { self != .granite258M }
+
+    public var modelRepository: String {
+        switch self {
+        case .granite258M: "ibm-granite/granite-docling-258M-mlx"
+        case .granite500mV2: "ibm-granite/granite-docling-v2-500m-mlx"
+        case .granite2bV2: "ibm-granite/granite-docling-v2-2b"
+        }
+    }
+
+    public var modelRevision: String {
+        switch self {
+        case .granite258M: "a8b999991fe8c521a0cec749973414eaaf823731"
+        case .granite500mV2: "e3039ddaed7428f7ce76cc17b6f55c116fd273fe"
+        case .granite2bV2: "1a542535d21bf6cc423f9b0fa96e94641b65217a"
+        }
+    }
+
+    public var artifactIdentifier: String {
+        String(modelRepository.dropFirst("ibm-granite/".count)).lowercased()
+    }
+
+    public var maximumContext: Int {
+        switch self {
+        case .granite258M: 8192
+        case .granite500mV2: 32768
+        case .granite2bV2: 131072
+        }
+    }
+
+    public var identityOnDocLangRuntime: DocumentConverterIdentity {
+        DocumentConverterIdentity(
+            profile: self, runtimeRevision: DocumentConverterIdentity.graniteV2RuntimeCodeSHA256)
+    }
+
+    public var identity: DocumentConverterIdentity {
+        DocumentConverterIdentity(
+            profile: self,
+            runtimeRevision: isDocLang
+                ? DocumentConverterIdentity.graniteV2RuntimeCodeSHA256
+                : DocumentConverterIdentity.currentRuntimeCodeSHA256)
+    }
+}
+
 public struct DocumentConverterIdentity: Codable, Equatable, Sendable {
     public let converter: String
     public let model: String
@@ -13,6 +63,15 @@ public struct DocumentConverterIdentity: Codable, Equatable, Sendable {
     public static let currentRuntimeCodeSHA256 =
         "41b8b2b299d50909928dea01a7b6c1b06dde4f5131334fd7d1929c2e4ca5e136"
 
+    /// Recursive compiler source digest at the V2 port, independent of the installed 258M package.
+    public static let graniteV2RuntimeCodeSHA256 =
+        "59aaa96c65aef345f30fbba2e36278f7e51baf8fbb48cb4e1fd7f71fd78f3c20"
+    #if os(Linux)
+        public static let graniteDocLangConverter = "tractanda.docling-native.v5-granite-doclang-linux-fp32"
+    #else
+        public static let graniteDocLangConverter = "tractanda.docling-native.v5-granite-doclang"
+    #endif
+
     public static let sharedSourceConverter = "tractanda.docling-native.v3-shared-source"
     public static let linuxFP32Converter = "tractanda.docling-native.v4-linux-fp32"
     #if os(Linux)
@@ -22,12 +81,17 @@ public struct DocumentConverterIdentity: Codable, Equatable, Sendable {
     #endif
 
     public init() {
-        converter = Self.currentConverterName
-        model = "ibm-granite/granite-docling-258M-mlx"
-        modelRevision = "a8b999991fe8c521a0cec749973414eaaf823731"
-        runtimeRevision = Self.currentRuntimeCodeSHA256
-        preprocessing = "opaque-rgb-content-crop-hf4561-pillow123-grid-v2"
-        parser = "doctags-strict-v1"
+        self.init(profile: .granite258M, runtimeRevision: Self.currentRuntimeCodeSHA256)
+    }
+
+    public init(profile: DocumentModelProfile, runtimeRevision: String) {
+        converter = profile.isDocLang ? Self.graniteDocLangConverter : Self.currentConverterName
+        model = profile.modelRepository
+        modelRevision = profile.modelRevision
+        self.runtimeRevision = runtimeRevision
+        preprocessing =
+            profile.isDocLang ? Self.docLangPreprocessing : "opaque-rgb-content-crop-hf4561-pillow123-grid-v2"
+        parser = profile.isDocLang ? Self.docLangParser : "doctags-strict-v1"
     }
 
     /// Actual selected helper source. This does not admit a runtime for installation.
@@ -38,6 +102,22 @@ public struct DocumentConverterIdentity: Codable, Equatable, Sendable {
         self.runtimeRevision = runtimeRevision
         preprocessing = "opaque-rgb-content-crop-hf4561-pillow123-grid-v2"
         parser = "doctags-strict-v1"
+    }
+
+    public static let docLangParser = "doclang-v1"
+    public static let docLangPreprocessing = "upright-content-raster-doclang512-v1"
+
+    /// Identifies an already produced DocLang representation. Execution admission is separate.
+    public init(docLangConverter: String, model: String, modelRevision: String, runtimeRevision: String)
+        throws
+    {
+        self.converter = docLangConverter
+        self.model = model
+        self.modelRevision = modelRevision
+        self.runtimeRevision = runtimeRevision
+        preprocessing = Self.docLangPreprocessing
+        parser = Self.docLangParser
+        try validate()
     }
 
     /// Finite registered native artifact profile; current source selection is separate.
@@ -64,12 +144,12 @@ public struct DocumentConverterIdentity: Codable, Equatable, Sendable {
     /// never encoded: changing a build fingerprint must not rewrite history.
     public func storedSemanticProfile() throws -> DocumentStoredSemanticProfile {
         guard Self.provenanceIdentifier(converter), Self.provenanceIdentifier(model),
-            Self.provenanceRevision(modelRevision), Self.provenanceRevision(runtimeRevision),
-            parser == "doctags-strict-v1"
+            Self.provenanceRevision(modelRevision), Self.provenanceRevision(runtimeRevision)
         else { throw Self.unsupportedStoredIdentity() }
-        switch preprocessing {
-        case "opaque-rgb-content-crop-hf4561-pillow123-grid-v2": return .contentCropV2
-        case "opaque-rgb2048-17tiles-v1": return .legacyCanvasV1
+        switch (parser, preprocessing) {
+        case ("doctags-strict-v1", "opaque-rgb-content-crop-hf4561-pillow123-grid-v2"): return .contentCropV2
+        case ("doctags-strict-v1", "opaque-rgb2048-17tiles-v1"): return .legacyCanvasV1
+        case (Self.docLangParser, Self.docLangPreprocessing): return .docLangPageV1
         default: throw Self.unsupportedStoredIdentity()
         }
     }
@@ -101,8 +181,21 @@ public struct DocumentConverterIdentity: Codable, Equatable, Sendable {
 
     /// Saved provenance remains readable. New subprocess results must
     /// use the active profile; there is no legacy image-generation path.
+    public var nativeModelProfile: DocumentModelProfile? {
+        DocumentModelProfile.allCases.first { self == $0.identity || self == $0.identityOnDocLangRuntime }
+    }
+
+    public func generationProgressTotal(contextualPage: Bool) throws -> Int {
+        guard let profile = nativeModelProfile else {
+            throw TractandaError("unsupportedDocumentConverter", "Unrecognized native document producer.")
+        }
+        if profile.isDocLang { return profile.maximumContext }
+        return contextualPage
+            ? DocumentGenerationLimits.maximumProgressTokens : DoclingParsedPage.maximumRawBytes
+    }
+
     public func validateCurrent() throws {
-        guard self == Self() else {
+        guard nativeModelProfile != nil else {
             throw TractandaError(
                 "unsupportedDocumentConverter", "Unsupported active document converter identity.")
         }
@@ -166,6 +259,53 @@ public enum DocumentGenerationLimits {
     }
 }
 
+/// A line read from the PDF's own character mapping, located on the upright page raster.
+public struct DocumentPDFTextBlock: Codable, Equatable, Sendable {
+    public let text: String
+    public let location: DoclingBoundingBox
+
+    public init(text: String, location: DoclingBoundingBox) {
+        self.text = text
+        self.location = location
+    }
+
+    public static func parse(_ lines: [Self]) throws -> DoclingParsedPage {
+        guard (1...DoclingParsedPage.maximumBlocks).contains(lines.count) else {
+            throw TractandaError("invalidDocumentOutput", "Invalid embedded PDF line count.")
+        }
+        var blocks: [DoclingBlock] = []
+        var offset = 0
+        for line in lines {
+            try line.location.validate()
+            guard line.location.left < line.location.right, line.location.top < line.location.bottom,
+                !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                !line.text.unicodeScalars.contains(where: {
+                    ($0.value < 32 && $0.value != 9) || (127...159).contains($0.value)
+                        || [0x2028, 0x2029, 0xFFFD].contains($0.value)
+                }), line.text.utf8.count <= DoclingParsedPage.maximumTextBytes - offset
+            else { throw TractandaError("invalidDocumentOutput", "Invalid embedded PDF line.") }
+            let end = offset + line.text.utf8.count
+            blocks.append(
+                try DoclingBlock(
+                    kind: .text, location: line.location, text: line.text, textByteStart: offset,
+                    textByteEnd: end))
+            offset = end + 1
+        }
+        return try DoclingParsedPage(
+            rawDocTags: "", blocks: blocks, text: lines.map(\.text).joined(separator: "\n"))
+    }
+}
+
+public enum DocumentPageTextSource: String, Codable, Equatable, Sendable {
+    case pdfTextLayer
+    case partialDocTags
+    case docLang
+    case partialDocLang
+
+    public var isDocLang: Bool { self == .docLang || self == .partialDocLang }
+    public var isPartial: Bool { self == .partialDocTags || self == .partialDocLang }
+}
+
 public struct AttachmentDocumentPage: Codable, Equatable, Sendable {
     public let pageNumber: Int
     public let geometry: DocumentPageGeometry
@@ -175,10 +315,12 @@ public struct AttachmentDocumentPage: Codable, Equatable, Sendable {
     public let stopReason: String
     /// Interior horizontal seams, in content-raster pixels from the top of the original page.
     public let regionBreaks: [Int]?
+    public let textSource: DocumentPageTextSource?
 
     public init(
         pageNumber: Int, geometry: DocumentPageGeometry, rasterSHA256: String,
-        parsed: DoclingParsedPage, generatedTokens: Int, stopReason: String, regionBreaks: [Int]? = nil
+        parsed: DoclingParsedPage, generatedTokens: Int, stopReason: String, regionBreaks: [Int]? = nil,
+        textSource: DocumentPageTextSource? = nil
     ) throws {
         self.pageNumber = pageNumber
         self.geometry = geometry
@@ -187,20 +329,79 @@ public struct AttachmentDocumentPage: Codable, Equatable, Sendable {
         self.generatedTokens = generatedTokens
         self.stopReason = stopReason
         self.regionBreaks = regionBreaks
+        self.textSource = textSource
         try validate()
     }
 
+    /// Materialize a completed, single-page V2 transcript against its actual upright input raster.
+    public init(
+        pageNumber: Int, geometry: DocumentPageGeometry, rasterSHA256: String, rawDocLang: String,
+        generatedTokens: Int, stopReason: String
+    ) throws {
+        let projection = try DocLangParser.parse(rawDocLang)
+        try self.init(
+            pageNumber: pageNumber, geometry: geometry, rasterSHA256: rasterSHA256,
+            parsed: projection.parsed, generatedTokens: generatedTokens, stopReason: stopReason,
+            textSource: projection.isPartial ? .partialDocLang : .docLang)
+    }
+
     public var requiresContextualPages: Bool {
-        generatedTokens >= DocumentGenerationLimits.legacyLimit || regionBreaks != nil
+        textSource?.isDocLang != true
+            && (generatedTokens >= DocumentGenerationLimits.legacyLimit || regionBreaks != nil)
     }
 
     public func validate() throws {
         guard pageNumber > 0, DocumentValue.isSHA256(rasterSHA256) else {
             throw TractandaError("invalidDocumentOutput", "Invalid document page identity.")
         }
-        try DocumentGenerationLimits.validate(
-            generatedTokens: generatedTokens, stopReason: stopReason, regionBreaks: regionBreaks,
-            contentHeight: geometry.contentHeight, contextualPage: true)
+        guard (textSource?.isDocLang == true) == (parsed.rawDocLang != nil) else {
+            throw TractandaError("invalidDocumentOutput", "Page source and transcript format disagree.")
+        }
+        if textSource == .pdfTextLayer {
+            guard stopReason == "embeddedText", generatedTokens == 0, regionBreaks == nil,
+                geometry.sourceUnit == "pdfPoint", parsed.rawDocTags.isEmpty
+            else {
+                throw TractandaError("invalidDocumentOutput", "Invalid embedded PDF text provenance.")
+            }
+            let lines = try parsed.blocks.map { block -> DocumentPDFTextBlock in
+                guard block.kind == .text, let location = block.location else {
+                    throw TractandaError("invalidDocumentOutput", "Invalid embedded PDF text block.")
+                }
+                return DocumentPDFTextBlock(text: block.text, location: location)
+            }
+            guard try DocumentPDFTextBlock.parse(lines) == parsed else {
+                throw TractandaError("invalidDocumentOutput", "Embedded PDF text and ranges disagree.")
+            }
+        } else if let textSource, textSource.isDocLang {
+            guard let raw = parsed.rawDocLang, stopReason == "stop", generatedTokens > 0, regionBreaks == nil
+            else {
+                throw TractandaError(
+                    "invalidDocumentOutput", "DocLang requires a completed single-page generation.")
+            }
+            try geometry.validateContentCrop(requireMaximumEdge: false)
+            let recovered = try DocLangParser.parse(raw)
+            guard recovered.isPartial == textSource.isPartial, recovered.parsed == parsed,
+                recovered.parsed.text.utf8.elementsEqual(parsed.text.utf8)
+            else {
+                throw TractandaError(
+                    "invalidDocumentOutput", "Saved DocLang differs from its retained transcript.")
+            }
+        } else {
+            try DocumentGenerationLimits.validate(
+                generatedTokens: generatedTokens, stopReason: stopReason, regionBreaks: regionBreaks,
+                contentHeight: geometry.contentHeight, contextualPage: true)
+            if textSource == .partialDocTags {
+                guard regionBreaks == nil else {
+                    throw TractandaError(
+                        "invalidDocumentOutput", "Partial OCR must retain its source transcript.")
+                }
+                let recovered = try DoclingDocTagsParser.parseReadableBlocks(parsed.rawDocTags)
+                guard recovered == parsed, recovered.text.utf8.elementsEqual(parsed.text.utf8) else {
+                    throw TractandaError(
+                        "invalidDocumentOutput", "Partial OCR differs from its retained blocks.")
+                }
+            }
+        }
         try geometry.validate()
         try parsed.validate()
     }
@@ -217,10 +418,13 @@ public struct DocumentGeneratedPage: Codable, Equatable, Sendable {
     public let stopReason: String
     /// Interior horizontal seams, in content-raster pixels from the top of the original page.
     public let regionBreaks: [Int]?
+    public let pdfTextBlocks: [DocumentPDFTextBlock]?
+    public let partialBlocks: Bool?
 
     public init(
         pageNumber: Int, geometry: DocumentPageGeometry, rasterSHA256: String,
-        rawDocTags: String, generatedTokens: Int, stopReason: String, regionBreaks: [Int]? = nil
+        rawDocTags: String, generatedTokens: Int, stopReason: String, regionBreaks: [Int]? = nil,
+        pdfTextBlocks: [DocumentPDFTextBlock]? = nil, partialBlocks: Bool? = nil
     ) {
         self.pageNumber = pageNumber
         self.geometry = geometry
@@ -229,6 +433,53 @@ public struct DocumentGeneratedPage: Codable, Equatable, Sendable {
         self.generatedTokens = generatedTokens
         self.stopReason = stopReason
         self.regionBreaks = regionBreaks
+        self.pdfTextBlocks = pdfTextBlocks
+        self.partialBlocks = partialBlocks
+    }
+
+    public func validateWorkerEvidence(
+        status: String, mediaType: String, contextualPage: Bool, searchableBlocks: Bool
+    ) throws {
+        guard status == (partialBlocks == true ? "partial" : "converted"),
+            partialBlocks != false, searchableBlocks || (pdfTextBlocks == nil && partialBlocks == nil)
+        else { throw TractandaError("invalidDocumentOutput", "Unexpected page evidence for this request.") }
+        if pdfTextBlocks != nil {
+            guard mediaType == "application/pdf", partialBlocks == nil else {
+                throw TractandaError("invalidDocumentOutput", "Embedded text requires a PDF original.")
+            }
+            _ = try materialize()
+        } else {
+            try DocumentGenerationLimits.validate(
+                generatedTokens: generatedTokens, stopReason: stopReason, regionBreaks: regionBreaks,
+                contentHeight: geometry.contentHeight, contextualPage: contextualPage)
+            if partialBlocks == true { _ = try materialize() }
+        }
+    }
+
+    /// Derive search text from the worker evidence. The worker cannot provide trusted ranges.
+    public func materialize() throws -> AttachmentDocumentPage {
+        let parsed: DoclingParsedPage
+        let method: DocumentPageTextSource?
+        if let pdfTextBlocks {
+            guard rawDocTags.isEmpty, partialBlocks == nil else {
+                throw TractandaError("invalidDocumentOutput", "Contradictory PDF and OCR evidence.")
+            }
+            parsed = try DocumentPDFTextBlock.parse(pdfTextBlocks)
+            method = .pdfTextLayer
+        } else if let partialBlocks {
+            guard partialBlocks else {
+                throw TractandaError("invalidDocumentOutput", "Invalid partial marker.")
+            }
+            parsed = try DoclingDocTagsParser.parseReadableBlocks(rawDocTags)
+            method = .partialDocTags
+        } else {
+            parsed = try DoclingDocTagsParser.parse(rawDocTags)
+            method = nil
+        }
+        return try AttachmentDocumentPage(
+            pageNumber: pageNumber, geometry: geometry, rasterSHA256: rasterSHA256, parsed: parsed,
+            generatedTokens: generatedTokens, stopReason: stopReason, regionBreaks: regionBreaks,
+            textSource: method)
     }
 }
 
@@ -349,9 +600,12 @@ public struct AttachmentDocumentRepresentation: Codable, Equatable, Sendable {
                 throw TractandaError("invalidDocumentOutput", "Invalid stored document representation.")
             }
         } else {
-            guard schema == Self.schemaName, state == "complete", (1...2).contains(pages.count),
+            guard schema == Self.schemaName, state == "complete",
+                identity.parser != DocumentConverterIdentity.docLangParser, (1...2).contains(pages.count),
                 pages.map(\.pageNumber) == Array(1...pages.count),
-                !pages.contains(where: { $0.parsed.requiresExtendedDocTags || $0.requiresContextualPages }),
+                !pages.contains(where: {
+                    $0.parsed.requiresExtendedDocTags || $0.requiresContextualPages || $0.textSource != nil
+                }),
                 source.mediaType == "application/pdf" || pages.count == 1
             else {
                 throw TractandaError("invalidDocumentOutput", "Invalid historical document representation.")

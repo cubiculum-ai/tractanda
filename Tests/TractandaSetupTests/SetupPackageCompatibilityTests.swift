@@ -8,11 +8,24 @@ final class SetupPackageCompatibilityTests: XCTestCase {
     private let semanticProfile = "tractanda.peer-exchange.v2"
     private let storeID = "00000000-0000-1000-8000-000000000001"
     private static let installed = CanonicalFormatSupport.current
+    static var poc25Support: CanonicalFormatSupport {
+        let later = [
+            CanonicalFormatSupport.searchableBlocks, CanonicalFormatSupport.searchableBlocksReaderFence,
+            CanonicalFormatSupport.docLang, CanonicalFormatSupport.docLangReaderFence,
+        ]
+        return CanonicalFormatSupport(
+            readerLevel: installed.readerLevel, writerLevel: installed.writerLevel,
+            read: installed.read, write: installed.write,
+            capabilities: installed.capabilities.filter { !later.contains($0) },
+            writeCapabilities: installed.writeCapabilities.filter { !later.contains($0) })
+    }
+
     private static let initial = CanonicalFormatSupport(
         readerLevel: installed.readerLevel, writerLevel: installed.writerLevel,
         read: installed.read, write: installed.write, capabilities: installed.capabilities,
         writeCapabilities: installed.writeCapabilities.filter {
             $0 != CanonicalFormatSupport.extendedDocTags && $0 != CanonicalFormatSupport.contextualPages
+                && $0 != CanonicalFormatSupport.searchableBlocks && $0 != CanonicalFormatSupport.docLang
         }
     )
 
@@ -260,7 +273,7 @@ final class SetupPackageCompatibilityTests: XCTestCase {
     }
 
     func testReaderFirstPackageRollsBeforeActivationWithoutRelaxingRetainedReaderFence() throws {
-        let current = Self.installed
+        let current = Self.poc25Support
         let contextual = CanonicalFormatSupport.contextualPages
         let contextualFence = CanonicalFormatSupport.contextualPagesReaderFence
         let full = CanonicalFormatSupport(
@@ -311,7 +324,7 @@ final class SetupPackageCompatibilityTests: XCTestCase {
     }
 
     func testPoc25PackageProjectsContextualWritesAndKeepsPoc24DocTagsReadable() throws {
-        let full = Self.installed
+        let full = Self.poc25Support
         let contextual = CanonicalFormatSupport.contextualPages
         let fence = CanonicalFormatSupport.contextualPagesReaderFence
         let retained = [CanonicalFormatSupport.extendedDocTags, SetupCanonicalPublishing.readerFence].sorted()
@@ -320,7 +333,12 @@ final class SetupPackageCompatibilityTests: XCTestCase {
             capabilities: full.capabilities.filter { $0 != contextual && $0 != fence },
             writeCapabilities: Self.initial.writeCapabilities)
         let predecessor = declaration(support: predecessorSupport, version: "0.1.0-poc.24")
-        let newer = declaration(version: "0.1.0-poc.25")
+        let newer = declaration(
+            support: CanonicalFormatSupport(
+                readerLevel: full.readerLevel, writerLevel: full.writerLevel, read: full.read,
+                write: full.write,
+                capabilities: full.capabilities, writeCapabilities: Self.initial.writeCapabilities),
+            version: "0.1.0-poc.25")
         XCTAssertEqual(
             try SetupCanonicalPublishing.initialPackageSupport(full, version: "0.1.0-poc.25"),
             newer.canonicalFormats)
@@ -338,4 +356,37 @@ final class SetupPackageCompatibilityTests: XCTestCase {
         XCTAssertThrowsError(try predecessorSupport.require(after))
         try newer.canonicalFormats.require(after)
     }
+    func testSearchableBlocksWaitForReadersAndPreserveOlderInitialWrites() throws {
+        let old = try SetupCanonicalPublishing.initialPackageSupport(
+            Self.poc25Support, version: "0.1.0-poc.25")
+        let current = try SetupCanonicalPublishing.initialPackageSupport(
+            Self.installed, version: "development")
+        XCTAssertEqual(old.writeCapabilities, current.writeCapabilities)
+        let feature = CanonicalFormatSupport.searchableBlocks
+        let fence = CanonicalFormatSupport.searchableBlocksReaderFence
+        XCTAssertTrue(current.capabilities.contains(feature) && current.capabilities.contains(fence))
+        let required = CanonicalReaderRequirement(
+            storeID: storeID, minimumReaderLevel: current.readerLevel, recordFormats: current.write,
+            capabilities: [feature, fence].sorted())
+        XCTAssertThrowsError(try old.require(required))
+        try current.require(required)
+    }
+
+    func testDocLangPackageAdvertisesReaderBeforeEnablingWrites() throws {
+        let old = try SetupCanonicalPublishing.initialPackageSupport(
+            Self.poc25Support, version: "0.1.0-poc.25")
+        let current = try SetupCanonicalPublishing.initialPackageSupport(
+            Self.installed, version: "development")
+        XCTAssertEqual(old.writeCapabilities, current.writeCapabilities)
+        let feature = CanonicalFormatSupport.docLang
+        let fence = CanonicalFormatSupport.docLangReaderFence
+        XCTAssertTrue(current.capabilities.contains(feature) && current.capabilities.contains(fence))
+        XCTAssertFalse(current.writeCapabilities.contains(feature))
+        let required = CanonicalReaderRequirement(
+            storeID: storeID, minimumReaderLevel: current.readerLevel,
+            recordFormats: current.read, capabilities: [feature, fence].sorted())
+        XCTAssertThrowsError(try old.require(required))
+        try current.require(required)
+    }
+
 }

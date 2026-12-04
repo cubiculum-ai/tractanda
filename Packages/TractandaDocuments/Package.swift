@@ -25,6 +25,9 @@ let runtimeDependency: Package.Dependency = {
     }
 }()
 
+let docLangEnabled = Context.environment["TRACTANDA_DOCLING_V2"] == "1"
+let docLangSettings: [SwiftSetting] = docLangEnabled ? [.define("TRACTANDA_DOCLING_V2")] : []
+
 let package = Package(
     name: "TractandaDocuments",
     platforms: [.macOS(.v14)],
@@ -57,7 +60,12 @@ let package = Package(
                 .product(name: "VMLXTokenizers", package: "vmlx-swift"),
                 .product(name: "MLXNN", package: "vmlx-swift"),
                 .product(name: "MLX", package: "vmlx-swift"),
-            ], resources: [.copy("Resources/ModelAssets.json")]),
+            ],
+            resources: [
+                .copy("Resources/ModelAssets.json"),
+                .copy("Resources/DocLang500MAssets.json"), .copy("Resources/DocLang2BAssets.json"),
+            ],
+            swiftSettings: docLangSettings),
     ],
     swiftLanguageModes: [.v6]
 )
@@ -82,13 +90,14 @@ let package = Package(
                 "internal.h",
             ],
             sources: ["module.c"], publicHeadersPath: "include",
+            cSettings: docLangEnabled ? [.define("TRACTANDA_DOCLING_V2")] : [],
             linkerSettings: [
                 .unsafeFlags([
                     "-L" + native + "/lib", "-Xlinker", "-rpath", "-Xlinker",
                     "$ORIGIN/../lib/tractanda/document-native",
                 ]),
                 .linkedLibrary("tractanda_docling_pdf"),
-            ]))
+            ] + (docLangEnabled ? [.linkedLibrary("tractanda_docling_images")] : [])))
     for target in package.targets where ["DoclingRaster", "TractandaDocumentConverter"].contains(target.name)
     {
         target.dependencies.append(.product(name: "Crypto", package: "swift-crypto"))
@@ -99,10 +108,18 @@ let package = Package(
     package.products.removeAll { $0.name == "docling-raster-check" }
     package.targets.removeAll { $0.name == "DoclingRasterCheck" }
 #endif
+var rasterTestDependencies: [Target.Dependency] = [
+    "DoclingRaster", "DoclingRGB", .product(name: "TractandaClient", package: "TractandaClient"),
+]
+#if os(Linux)
+    rasterTestDependencies.append(.product(name: "Crypto", package: "swift-crypto"))
+#endif
 package.targets.append(
     .testTarget(
         name: "DoclingRasterTests",
-        dependencies: [
-            "DoclingRaster", "DoclingRGB", .product(name: "TractandaClient", package: "TractandaClient"),
-        ],
-        resources: [.copy("Fixtures")]))
+        dependencies: rasterTestDependencies,
+        resources: [.copy("Fixtures")], swiftSettings: docLangSettings))
+package.targets.append(
+    .testTarget(
+        name: "DoclingConverterAssetTests",
+        dependencies: ["TractandaDocumentConverter"]))
