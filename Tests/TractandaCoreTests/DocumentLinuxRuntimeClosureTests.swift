@@ -156,26 +156,46 @@
             descriptor["files"] = files
             descriptor["modelProfiles"] = profiles
             let executableHash = try XCTUnwrap(executable["sha256"] as? String)
-            func verifyDocLang(_ profile: DocumentModelProfile, executableSHA256: String) throws {
+            func verifyDocLang(
+                _ profile: DocumentModelProfile, executableSHA256: String
+            ) throws -> (verified: String, commitment: String) {
                 let bytes = try JSONSerialization.data(withJSONObject: descriptor, options: [.sortedKeys])
                 try bytes.write(to: descriptorPath)
-                XCTAssertEqual(
-                    try DocumentLinuxRuntimeClosure.verify(
-                        prefix: value.0.path, expected: digest(bytes), architecture: value.2, owner: getuid(),
-                        profile: profile, executableSHA256: executableSHA256),
-                    digest(bytes))
+                let commitment = digest(bytes)
+                let verified = try DocumentLinuxRuntimeClosure.verify(
+                    prefix: value.0.path, expected: commitment, architecture: value.2, owner: getuid(),
+                    profile: profile, executableSHA256: executableSHA256)
+                return (verified, commitment)
             }
-            for (model, _) in models { try verifyDocLang(model, executableSHA256: executableHash) }
+            for (model, _) in models {
+                let result = try verifyDocLang(model, executableSHA256: executableHash)
+                XCTAssertEqual(result.verified, result.commitment, model.rawValue)
+            }
             XCTAssertThrowsError(
-                try verifyDocLang(.granite500mV2, executableSHA256: String(repeating: "f", count: 64)))
+                try verifyDocLang(.granite500mV2, executableSHA256: String(repeating: "f", count: 64))
+            ) {
+                XCTAssertEqual(
+                    $0 as? TractandaError,
+                    TractandaError("documentConverter", "Linux DocLang executable hash differs"))
+            }
             let allProfiles = profiles
             profiles.removeValue(forKey: DocumentModelProfile.granite2bV2.rawValue)
             descriptor["modelProfiles"] = profiles
-            XCTAssertThrowsError(try verifyDocLang(.granite500mV2, executableSHA256: executableHash))
+            XCTAssertThrowsError(try verifyDocLang(.granite500mV2, executableSHA256: executableHash)) {
+                XCTAssertEqual(
+                    $0 as? TractandaError,
+                    TractandaError("documentConverter", "Linux DocLang profile set differs"))
+            }
             descriptor["modelProfiles"] = allProfiles
             source["runtimeCodeSHA256"] = DocumentConverterIdentity.currentRuntimeCodeSHA256
             descriptor["runtimeSource"] = source
-            XCTAssertThrowsError(try verifyDocLang(.granite500mV2, executableSHA256: executableHash))
+            XCTAssertThrowsError(try verifyDocLang(.granite500mV2, executableSHA256: executableHash)) {
+                XCTAssertEqual(
+                    $0 as? TractandaError,
+                    TractandaError(
+                        "documentConverter",
+                        "Selected native source provenance differs from the compiled current profile"))
+            }
         }
         func testHistoricalAndMismatchedSourceCannotReplaceSelectedSource() throws {
             let value = try fixture()
