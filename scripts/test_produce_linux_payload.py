@@ -90,6 +90,23 @@ class ProducerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'links/special files'):
             self.admit(manifest, tree, value)
 
+    def test_shared_tokenizer_keeps_document_mode_and_checks_exact_bytes(self):
+        relative = P.COMPONENT_TOKENIZER_RESOURCES[0]
+        embedding, documents = self.root / 'embedding', self.root / 'documents'
+        self.put(embedding / relative, b'{}', 0o644)
+        document_file = self.put(documents / relative, b'{}', 0o444)
+        with mock.patch.object(P.B, 'capacity'):
+            for index, sources in enumerate(((embedding, documents), (documents, embedding))):
+                payload = self.root / f'payload-{index}'
+                for source in sources:
+                    P.merge_files(source, payload, P.rows(source), 1024**2)
+                self.assertEqual((payload / relative).stat().st_mode & 0o777, 0o444)
+                self.assertEqual((payload / relative).read_bytes(), b'{}')
+            document_file.chmod(0o644)
+            self.put(document_file, b'[]', 0o444)
+            with self.assertRaisesRegex(ValueError, 'Conflicting final payload path'):
+                P.merge_files(documents, payload, P.rows(documents), 1024**2)
+
     def test_legacy_opaque_source_hash_cannot_admit_old_helper(self):
         path, tree, value = self.fixture()
         del value['executionSource']

@@ -537,9 +537,18 @@ def merge_files(source, target, entries, maximum):
     for row in entries:
         destination = target / row['path']
         if destination.exists() or destination.is_symlink():
-            if (destination.is_symlink() or not destination.is_file() or B.digest(destination) != row['sha256']
-                    or destination.stat().st_size != row['size'] or destination.stat().st_mode & 0o777 != row['mode']):
+            if destination.is_symlink() or not destination.is_file():
                 raise ValueError('Conflicting final payload path: ' + row['path'])
+            info = destination.stat()
+            mode = info.st_mode & 0o777
+            shared_tokenizer = (row['path'] in COMPONENT_TOKENIZER_RESOURCES
+                                and {mode, row['mode']} == {0o444, 0o644})
+            if (info.st_size != row['size'] or B.digest(destination) != row['sha256']
+                    or (mode != row['mode'] and not shared_tokenizer)):
+                raise ValueError('Conflicting final payload path: ' + row['path'])
+            if shared_tokenizer and mode != 0o444:
+                # The document closure commits the read-only mode of this shared JSON.
+                destination.chmod(0o444)
         else:
             B.copy_verified(source / row['path'], destination, row, maximum)
         B.owned_storage(target, maximum)
