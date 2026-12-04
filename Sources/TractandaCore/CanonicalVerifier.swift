@@ -26,6 +26,7 @@ struct CanonicalVerifier: Sendable {
         let path: String
         let revisionID: String?
         let detail: String
+        var directoryMetadata: FileMetadata? = nil
     }
 
     enum Status: String, Sendable { case complete, incomplete, cancelled }
@@ -143,7 +144,8 @@ struct CanonicalVerifier: Sendable {
                                 batch.append(
                                     .init(
                                         kind: .unsafe, path: relative, revisionID: nil,
-                                        detail: "Directory ownership or permissions changed"))
+                                        detail: "Directory ownership or permissions changed",
+                                        directoryMetadata: metadata))
                             }
                             guard directory.depth < directoryDepthLimit,
                                 directories.count < pendingDirectoryLimit

@@ -1806,7 +1806,7 @@ public final class ItemStore {
             try accessConfiguration!.validate(
                 using: PrincipalResolver(directory: accounts, configuration: accessConfiguration))
             replicaID = record.replicaID
-            try ensureDirectory(root.appendingPathComponent("items"))
+            try canonicalItemDirectory(root.appendingPathComponent("items"), create: true)
             try ensureDirectory(indexDirectory)
             try rejectIndexInsideCanonicalSubtrees()
             if usesExternalIndexDirectory { try bindExternalIndexDirectory() }
@@ -2343,7 +2343,7 @@ public final class ItemStore {
                                 storeID: prep.commonStoreID, replicaID: prep.targetReplicaID)),
                         path: [ReplicaIdentity.name], maximumBytes: 4096)
                 }
-                try ensureDirectory(self.root.appendingPathComponent("items"))
+                try canonicalItemDirectory(self.root.appendingPathComponent("items"), create: true)
                 try CanonicalReaderRequirement.beforeTargetEnrollmentPublication(
                     root: self.root, ownerUID: ownerUID, support: canonicalFormatSupport)
                 if targetProvisioningPending, canWriteAtomicAuthority {
@@ -2360,7 +2360,7 @@ public final class ItemStore {
                 }
                 try targetProvisioningProgress?("identitiesCommitted")
             }
-            try ensureDirectory(self.root.appendingPathComponent("items"))
+            try canonicalItemDirectory(self.root.appendingPathComponent("items"), create: true)
             try rejectIndexInsideCanonicalSubtrees()
             try ensureDirectory(indexDirectory)
             try rejectIndexInsideCanonicalSubtrees()
@@ -2742,6 +2742,64 @@ public final class ItemStore {
                 "Store directories must be owned by the service user and private (0700): \(url.path)")
         }
     }
+
+    /// Create each component with private permissions before the detached verifier can see it.
+    @discardableResult
+    private func canonicalItemDirectory(_ url: URL, create: Bool) throws -> stat {
+        let prefix = root.path + "/"
+        guard url.path.hasPrefix(prefix) else { throw FileMetadataError.invalidPath }
+        let components = url.path.dropFirst(prefix.count).split(
+            separator: "/", omittingEmptySubsequences: false)
+        guard components.first == "items",
+            components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") })
+        else { throw FileMetadataError.invalidPath }
+
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        func unsafe(_ path: URL) -> TractandaError {
+            TractandaError(
+                "unsafeStore",
+                "Store directories must be owned by the service user and private (0700): \(path.path)")
+        }
+        func checkOpen(_ descriptor: Int32, path: URL) throws {
+            guard descriptor < 0 else { return }
+            let failure = errno
+            if failure == ENOTDIR || failure == ELOOP { throw unsafe(path) }
+            throw FileMetadataError.posix(failure)
+        }
+        func privateMetadata(_ descriptor: Int32, path: URL) throws -> stat {
+            var value = stat()
+            guard fstat(descriptor, &value) == 0 else { throw FileMetadataError.posix(errno) }
+            guard value.st_uid == ownerUID, value.st_mode & 0o077 == 0 else { throw unsafe(path) }
+            return value
+        }
+
+        var descriptor = open(root.path, flags)
+        try checkOpen(descriptor, path: root)
+        defer { close(descriptor) }
+        var metadata = try privateMetadata(descriptor, path: root)
+        var current = root
+        var relative: [String] = []
+        for component in components.map(String.init) {
+            relative.append(component)
+            current.appendPathComponent(component)
+            var child = openat(descriptor, component, flags)
+            if child < 0, errno == ENOENT, create {
+                if maintenanceContext != nil {
+                    try CanonicalMaintenanceContext.deny(
+                        root: root, path: relative, operation: "unplanned directory creation")
+                }
+                guard mkdirat(descriptor, component, 0o700) == 0 || errno == EEXIST else {
+                    throw FileMetadataError.posix(errno)
+                }
+                child = openat(descriptor, component, flags)
+            }
+            try checkOpen(child, path: current)
+            close(descriptor)
+            descriptor = child
+            metadata = try privateMetadata(descriptor, path: current)
+        }
+        return metadata
+    }
     private func operationKey(actor: String, id: String) -> String { actor + "\0" + id }
 
     /// No suspension is permitted inside this scope; ItemService runs on the store's serial executor.
@@ -3091,7 +3149,7 @@ public final class ItemStore {
         let folder = root.appendingPathComponent(
             "items/" + part(0..<4) + "/" + part(5..<7) + "/"
                 + part(8..<10) + "/" + part(11..<13) + "/" + part(14..<16))
-        try ensureDirectory(folder)
+        try canonicalItemDirectory(folder, create: true)
         let file = folder.appendingPathComponent(revision.itemID + "." + revision.revisionID + ".tractanda")
         let localAuthorityPackage = try sealLocalAuthority(
             revision, data: data, path: file.path, index: index, additionalControls: authorityControls,
@@ -4297,6 +4355,19 @@ public final class ItemStore {
         var confirmed: [CanonicalVerifier.Finding] = []
         var metadataIndicators = 0
         for finding in findings {
+            if let observed = finding.directoryMetadata {
+                // Reopen through the checked chain so an unsafe ancestor or an I/O error
+                // keeps the finding in force even if the leaf has private permissions.
+                if let current = try? canonicalItemDirectory(
+                    root.appendingPathComponent(finding.path), create: false),
+                    current.st_ino == observed.inode,
+                    UInt64(truncatingIfNeeded: current.st_dev) == observed.device
+                {
+                    continue
+                }
+                confirmed.append(finding)
+                continue
+            }
             if let coordinator = peerIntake, currentRow(for: finding.path) == nil, let index {
                 let name = CanonicalRecordPath.identities(finding.path)?.revisionID ?? ""
                 if let retained = try index.retainedAuthorityObject(id: name), retained.path == finding.path,
@@ -7146,7 +7217,7 @@ public final class ItemStore {
         let folder = root.appendingPathComponent(
             String(
                 format: "items/%04d/%02d/%02d/%02d/%02d", c.year!, c.month!, c.day!, c.hour!, c.minute!))
-        try ensureDirectory(folder)
+        try canonicalItemDirectory(folder, create: true)
         let path = folder.appendingPathComponent(revision.itemID + "." + revision.revisionID + ".tractanda")
             .path
         if revisionProjectionEnabled || personalProfile != nil {

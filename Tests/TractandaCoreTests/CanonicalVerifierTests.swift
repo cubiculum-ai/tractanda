@@ -297,6 +297,50 @@ final class CanonicalVerifierTests: XCTestCase {
             (store.canonicalVerificationStatus["findings"] as? [[String: String]])?.count, 2)
     }
 
+    func testFirstCommitUsesPrivateDirectoriesAndRechecksStaleDirectoryPermissions() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(
+            "tractanda-verifier-first-\(Identifier.make())")
+        defer { try? fm.removeItem(at: root) }
+        let store = try ItemStore.initializeFresh(root: root)
+        let snapshot = try store.verificationSnapshot()
+        try store.beginVerificationScan(generation: snapshot.generation)
+        let commit = try store.commit(CommitRequest(classID: "Item", changes: [:], operationID: "first"))
+        XCTAssertTrue(commit.isIndexReady)
+        let canonicalPath = try XCTUnwrap(store.exportCatalogueForVerification().first?.path)
+        let parts = canonicalPath.split(separator: "/")
+        for limit in 1..<parts.count {
+            let directory = root.appendingPathComponent(parts.prefix(limit).joined(separator: "/"))
+            let metadata = try FileMetadata.read(at: directory)
+            XCTAssertEqual(metadata.mode & 0o777, 0o700, directory.path)
+            XCTAssertEqual(metadata.uid, tractanda_uid(), directory.path)
+        }
+
+        let relative = parts.prefix(2).joined(separator: "/")
+        let directory = root.appendingPathComponent(relative)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        let found = FindingCollector()
+        let scan = await CanonicalVerifier.scan(snapshot) { await found.append($0) }
+        XCTAssertEqual(scan.status, .complete)
+        let findings = await found.all()
+        let unsafe = try XCTUnwrap(findings.first { $0.kind == .unsafe && $0.path == relative })
+        XCTAssertNotNil(unsafe.directoryMetadata)
+
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try store.applyVerification(findings, scannedGeneration: snapshot.generation)
+        store.finishVerificationScan(scan, scannedGeneration: snapshot.generation)
+        XCTAssertEqual(store.canonicalVerificationStatus["state"] as? String, "clean")
+        XCTAssertEqual(store.canonicalVerificationStatus["snapshotWasStale"] as? Bool, true)
+        XCTAssertEqual(try store.get(commit.revision.itemID).revisionID, commit.revision.revisionID)
+
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        try store.applyVerification([unsafe], scannedGeneration: snapshot.generation)
+        XCTAssertEqual(store.canonicalVerificationStatus["state"] as? String, "inconsistent")
+        XCTAssertThrowsError(try store.get(commit.revision.itemID)) {
+            XCTAssertEqual(($0 as? TractandaError)?.code, "recoveryRequired")
+        }
+    }
+
     func testCoordinatorVerificationDrainsOnCleanShutdown() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             "tractanda-verifier-coordinator-\(Identifier.make())")
